@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/db"
 	"github.com/windoze95/cantinarr-server/internal/httpx"
 	"github.com/windoze95/cantinarr-server/internal/instance"
@@ -58,6 +63,17 @@ func TestLiveDisposableCatalogDelivery(t *testing.T) {
 			proxy := httputil.NewSingleHostReverseProxy(target)
 			proxy.Transport = httpx.Internal()
 			var outage atomic.Bool
+			var dropSearchReply atomic.Bool
+			var searchPosts atomic.Int32
+			proxy.ModifyResponse = func(res *http.Response) error {
+				if serviceType == "lidarr" && res.Request.Method == "POST" && res.Request.URL.Path == "/api/v1/command" {
+					searchPosts.Add(1)
+					if res.StatusCode == 201 && dropSearchReply.Swap(false) {
+						return errors.New("disposable proxy lost the accepted command response")
+					}
+				}
+				return nil
+			}
 			outage.Store(serviceType == "lidarr")
 			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if outage.Load() {
@@ -97,7 +113,7 @@ func TestLiveDisposableCatalogDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := NewService(database, instance.NewRegistry(store), nil, nil)
-			req := &CreateRequest{MediaType: "music", Title: "Nevermind", InstanceID: inst.ID, ForeignID: "1b022e01-4da6-387b-8658-8678046e4cef"}
+			req := &CreateRequest{MediaType: "music", Title: "SOUR", InstanceID: inst.ID, ForeignID: "2ae2e504-7116-4b4f-b632-9748bb18ccd2"}
 			if serviceType == "chaptarr" {
 				req = &CreateRequest{MediaType: "book", Title: "The Subtle Art of Not Giving a Fuck", BookFormat: "both", InstanceID: inst.ID, ForeignID: "gr:48297245", SearchTerm: "The Subtle Art of Not Giving a Fuck"}
 			}
@@ -127,10 +143,22 @@ func TestLiveDisposableCatalogDelivery(t *testing.T) {
 				if e != nil || len(albums) != 0 {
 					t.Fatal("canary music library is not empty or readable")
 				}
+				for _, path := range []string{"artist", "indexer", "downloadclient"} {
+					var rows []json.RawMessage
+					readCanaryLidarr(t, cfg, path, &rows)
+					if len(rows) != 0 {
+						t.Fatalf("disposable Lidarr must have no %s records", path)
+					}
+				}
 			}
 			outage.Store(serviceType == "lidarr")
 			started := time.Now()
-			out, err := s.CreateMediaRequest(uid, req)
+			var out *CreateResponse
+			if serviceType == "lidarr" {
+				out = requestCanaryAlbum(t, s, uid, req)
+			} else {
+				out, err = s.CreateMediaRequest(uid, req)
+			}
 			{
 				t.Logf("native acknowledgement: %s", time.Since(started))
 				if time.Since(started) > time.Second {
@@ -158,17 +186,14 @@ func TestLiveDisposableCatalogDelivery(t *testing.T) {
 				s = NewService(database, instance.NewRegistry(instance.NewStore(database, cipher)), nil, nil)
 				outage.Store(false)
 				database.Exec(`UPDATE request_dispatch SET next_attempt_at=0`)
-				s.SweepDispatch(context.Background())
-				states, _ = s.deliveryStates(out.RequestID)
-				if states[0].State != "complete" {
-					t.Fatalf("live Lidarr delivery did not complete: %+v", states)
-				}
+				verifyCanaryAlbumSearch(t, s, cfg, out.RequestID)
 				client, _, _ := s.resolveLidarr(uid, inst.ID)
 				albums, e := client.GetAllAlbums()
 				if e != nil {
 					t.Fatal(e)
 				}
 				matches := 0
+				var guts string
 				for _, album := range albums {
 					if album.ForeignAlbumID == req.ForeignID {
 						matches++
@@ -177,12 +202,33 @@ func TestLiveDisposableCatalogDelivery(t *testing.T) {
 						}
 					} else if album.Monitored {
 						t.Fatalf("sibling release was monitored: %s", album.ForeignAlbumID)
+					} else if album.Title == "GUTS" {
+						guts = album.ForeignAlbumID
 					}
 				}
 				if matches != 1 {
 					t.Fatalf("expected one exact live album, got %d", matches)
 				}
-				t.Log("saved through HTTP 503, reopened database, delivered one exact release group to live Lidarr with every sibling unmonitored")
+				if guts == "" {
+					t.Fatal("metadata fixture did not hydrate GUTS as an unmonitored sibling")
+				}
+				req.ForeignID, req.Title = guts, "GUTS"
+				next := requestCanaryAlbum(t, s, uid, req)
+				verifyCanaryAlbumSearch(t, s, cfg, next.RequestID)
+				// The default album-only metadata profile leaves singles absent.
+				// Both album siblings are already monitored. Drop the accepted
+				// search response to exercise native command-history correlation.
+				req.ForeignID, req.Title = "b6085650-a88d-43a3-9b63-d907a33a1cc0", "drivers license"
+				singles, err := client.FindAlbums(req.ForeignID)
+				if err != nil || len(singles) != 0 {
+					t.Fatal("expected the drivers license single to be absent; use an album-only metadata profile")
+				}
+				dropSearchReply.Store(true)
+				single := requestCanaryAlbum(t, s, uid, req)
+				verifyCanaryAlbumSearch(t, s, cfg, single.RequestID)
+				if dropSearchReply.Load() || searchPosts.Load() != 3 {
+					t.Fatalf("expected three command submissions, one accepted reply lost; total=%d", searchPosts.Load())
+				}
 			} else {
 				deadline := time.Now().Add(5 * time.Minute)
 				previous := ""
@@ -232,5 +278,96 @@ func TestLiveDisposableCatalogDelivery(t *testing.T) {
 				t.Log("delivered one eBook and one audiobook for gr:48297245 to real Chaptarr")
 			}
 		})
+	}
+}
+
+func requestCanaryAlbum(t *testing.T, s *Service, uid int64, req *CreateRequest) *CreateResponse {
+	t.Helper()
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("POST", "/api/requests", bytes.NewReader(body))
+	request = request.WithContext(context.WithValue(request.Context(), auth.ClaimsKey, &auth.Claims{UserID: uid, Role: auth.RoleUser}))
+	response := httptest.NewRecorder()
+	NewHandler(s).Create(response, request)
+	var out CreateResponse
+	if response.Code/100 != 2 || json.Unmarshal(response.Body.Bytes(), &out) != nil || out.RequestID == 0 {
+		t.Fatalf("canary request: HTTP %d %s", response.Code, response.Body)
+	}
+	return &out
+}
+
+func readCanaryLidarr(t *testing.T, cfg catalogCanaryInstance, path string, out any) {
+	t.Helper()
+	req, err := http.NewRequest("GET", strings.TrimRight(cfg.URL, "/")+"/api/v1/"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", cfg.Key)
+	client := http.Client{Transport: httpx.Internal(), Timeout: 10 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(out) != nil {
+		t.Fatalf("cannot read native %s (HTTP %d)", path, resp.StatusCode)
+	}
+}
+
+func verifyCanaryAlbumSearch(t *testing.T, s *Service, cfg catalogCanaryInstance, requestID int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Minute)
+	for {
+		s.SweepDispatch(context.Background())
+		states, err := s.deliveryStates(requestID)
+		if err != nil || len(states) != 1 {
+			t.Fatalf("missing delivery: %+v %v", states, err)
+		}
+		if states[0].State == "complete" {
+			break
+		}
+		if states[0].Code != "music_metadata_refresh" || time.Now().After(deadline) {
+			t.Fatalf("album delivery: %+v", states)
+		}
+		time.Sleep(time.Second)
+	}
+	var album, command int
+	var attempt string
+	if err := s.db.QueryRow(`SELECT book_record_id,music_search_command,music_search_attempt FROM request_dispatch WHERE request_id=?`, requestID).Scan(&album, &command, &attempt); err != nil || command <= 0 || album <= 0 || attempt == "" {
+		t.Fatalf("missing album search receipt: album=%d command=%d err=%v", album, command, err)
+	}
+	request, _, err := s.loadRequest(requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var native struct {
+		ForeignAlbumID string
+		Monitored      bool
+		Statistics     struct{ TotalTrackCount int }
+	}
+	readCanaryLidarr(t, cfg, fmt.Sprintf("album/%d", album), &native)
+	if native.ForeignAlbumID != request.foreignID || !native.Monitored || native.Statistics.TotalTrackCount <= 0 {
+		t.Fatalf("wrong native target: %+v", native)
+	}
+	for {
+		var receipt struct {
+			ID                            int
+			Name, Status, ClientUserAgent string
+			Body                          struct{ AlbumIDs []int }
+		}
+		readCanaryLidarr(t, cfg, fmt.Sprintf("command/%d", command), &receipt)
+		if receipt.ID != command || receipt.Name != "AlbumSearch" || receipt.ClientUserAgent != "Cantinarr-AlbumSearch/"+attempt || !slices.Equal(receipt.Body.AlbumIDs, []int{album}) {
+			t.Fatalf("wrong native command: %+v", receipt)
+		}
+		if receipt.Status == "completed" {
+			t.Logf("native command %d completed: AlbumSearch albumIds=[%d]", command, album)
+			return
+		}
+		if (receipt.Status != "queued" && receipt.Status != "started") || time.Now().After(deadline) {
+			t.Fatalf("native command %d: %s", command, receipt.Status)
+		}
+		time.Sleep(time.Second)
 	}
 }

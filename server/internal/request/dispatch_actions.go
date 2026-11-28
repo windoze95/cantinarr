@@ -83,6 +83,13 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 	if _, err = tx.Exec(`UPDATE request_dispatch SET state='queued',next_attempt_at=0,message='' WHERE request_id=? AND state='approval'`, id); err != nil {
 		return nil, err
 	}
+	if r.mediaType == "music" {
+		// A legacy pending approval can predate request_dispatch. Only an
+		// explicit approval enrolls it, in the same decision transaction.
+		if _, err := tx.Exec(`INSERT INTO request_dispatch(request_id,format,state) VALUES (?,'','queued') ON CONFLICT(request_id,format) DO NOTHING`, id); err != nil {
+			return nil, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}

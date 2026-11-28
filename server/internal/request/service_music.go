@@ -85,34 +85,44 @@ func (s *Service) resolveLidarr(userID int64, instanceID string) (*lidarr.Client
 // addToLidarr adds an album to the resolved Lidarr instance. Music has no TMDB
 // id, so the request carries a canonical MusicBrainz release-group id in
 // foreign_id. Unlike books there is no format axis: one album is one record,
-// and the add itself is synchronous (Lidarr finds-or-adds the artist inline),
-// so there is no parked import state to watch afterwards.
-func (s *Service) addToLidarr(r *resolvedRequest) (string, string, error) {
+// and Lidarr finds-or-adds the artist inline. Album releases and tracks may
+// arrive later, so the delivery that adds or monitors it owns its first search.
+func (s *Service) addToLidarr(r *resolvedRequest, d *musicDelivery) (string, string, error) {
 	r.foreignID = strings.TrimSpace(r.foreignID)
 	r.title = strings.TrimSpace(r.title)
 	if r.foreignID == "" {
 		return "", "", fmt.Errorf("foreign_id is required for music requests")
 	}
-	actorID := r.actorID
-	if actorID == 0 {
-		actorID = r.userID
-	}
-	client, instanceID, err := s.resolveLidarr(actorID, r.instanceID)
+	base, instanceID, err := s.resolveLidarr(r.userID, r.instanceID)
 	r.instanceID = instanceID
 	if err != nil {
 		return "", "", err
 	}
-	if client == nil {
+	if base == nil {
 		return "", "", fmt.Errorf("lidarr is not configured for you")
 	}
 
-	client = client.WithMutationGuard(func() error {
-		_, _, err := s.resolveLidarr(actorID, instanceID)
-		if err == nil && r.beforeMutation != nil {
-			return r.beforeMutation()
+	client := base.WithContext(d.ctx)
+	d.client = client
+	d.beforeWrite = func() error {
+		current, _, err := s.resolveLidarr(r.userID, instanceID)
+		if err != nil {
+			return err
 		}
-		return err
-	})
+		if current != base {
+			return ErrLidarrInstanceInvalid
+		}
+		return r.beforeMutation()
+	}
+	if d.phase != "" {
+		if d.group != r.foreignID {
+			r.canonicalForeignID = d.group
+			r.foreignID = d.group
+		}
+		if d.phase != "adding" {
+			return d.search(r)
+		}
+	}
 
 	// Preflight the live library before lookup/add. The request boundary is
 	// the idempotency boundary: a complete album is already available, a
@@ -124,6 +134,17 @@ func (s *Service) addToLidarr(r *resolvedRequest) (string, string, error) {
 	}
 	title, existing := albumsForForeignID(albums, r.foreignID)
 	title = strings.TrimSpace(title)
+	if d.phase == "adding" && len(existing) != 0 {
+		// Lidarr may have inserted the album before its add response was lost.
+		if len(existing) != 1 || existing[0].ID <= 0 || !existing[0].Monitored {
+			return "", "", errMusicTargetChanged
+		}
+		d.albumID = existing[0].ID
+		if err := d.save("ready", "", 0); err != nil {
+			return "", "", err
+		}
+		return d.search(r)
+	}
 
 	// One memoized id fetch serves both the alias probe below and the add-time
 	// lookup's first term — the identical query must not run twice per request.
@@ -163,44 +184,7 @@ func (s *Service) addToLidarr(r *resolvedRequest) (string, string, error) {
 	}
 
 	if len(existing) > 0 {
-		queued := s.queuedAlbumIDs(client)
-		available := false
-		monitored := false
-		anyFile := false
-		ids := make([]int, 0, len(existing))
-		best := existing[0]
-		for _, rec := range existing {
-			ids = append(ids, rec.ID)
-			available = available || albumComplete(rec)
-			anyFile = anyFile || rec.Statistics.TrackFileCount > 0
-			monitored = monitored || rec.Monitored
-			// The record that proves the state is the one worth remembering: a
-			// complete album outranks a bare monitored record outranks the rest.
-			if albumComplete(rec) && !albumComplete(best) {
-				best = rec
-			} else if rec.Monitored && !albumComplete(best) && !best.Monitored {
-				best = rec
-			}
-		}
-		status := ""
-		switch {
-		case available:
-			status = StatusAvailable
-		case monitored:
-			status = musicIncompleteStatus(anyFile, queued, ids)
-		default:
-			if err := client.SetAlbumMonitored(ids, true); err != nil {
-				return "", "", fmt.Errorf("monitor album: %w", err)
-			}
-			// Monitoring is the durable request contract; the immediate search
-			// is a best-effort accelerator. A failed command must not make the
-			// now-monitored record requestable again.
-			_ = client.TriggerAlbumSearch(ids)
-			status = musicIncompleteStatus(anyFile, queued, ids)
-		}
-		r.noteBookRecord("", best.ID, best.ForeignAlbumID)
-		s.InvalidateMusicDigests(r.instanceID)
-		return status, title, nil
+		return d.existingAlbum(r, title, existing)
 	}
 
 	match, lookupErr := lookupAlbumForAdd(func(term string) ([]lidarr.Album, error) {
@@ -239,7 +223,9 @@ func (s *Service) addToLidarr(r *resolvedRequest) (string, string, error) {
 		Monitored:      true,
 		AnyReleaseOk:   true,
 	}
-	addReq.AddOptions.SearchForNewAlbum = true
+	// The worker submits exactly one album ID after hydration. Retaining a
+	// native search flag would ask a later artist scan to search again.
+	addReq.AddOptions.SearchForNewAlbum = false
 	addReq.Artist = lidarr.AddArtistRequest{
 		ArtistName:        match.Artist.ArtistName,
 		ForeignArtistID:   match.Artist.ForeignArtistID,
@@ -261,29 +247,97 @@ func (s *Service) addToLidarr(r *resolvedRequest) (string, string, error) {
 	// album becomes wanted.
 	addReq.Artist.AddOptions.SearchForMissingAlbums = false
 
-	created, err := client.AddAlbum(addReq)
+	d.group = match.ForeignAlbumID
+	latest, err := client.FindAlbums(d.group)
 	if err != nil {
 		return "", "", err
 	}
-	if created != nil {
-		r.noteBookRecord("", created.ID, created.ForeignAlbumID)
+	if _, records := albumsForForeignID(latest, d.group); len(records) > 0 {
+		return d.existingAlbum(r, title, records)
 	}
-	s.InvalidateMusicDigests(r.instanceID)
-	return StatusRequested, title, nil
-}
-
-// queuedAlbumIDs reads the album ids currently downloading, best-effort: an
-// unreadable queue degrades to "not downloading", exactly like the projection.
-func (s *Service) queuedAlbumIDs(client *lidarr.Client) map[int]bool {
-	queued := make(map[int]bool)
-	if queue, err := client.GetQueueDetailed(); err == nil {
-		for _, item := range queue {
-			if item.AlbumID != 0 && musicQueueItemDownloading(item) {
-				queued[item.AlbumID] = true
+	created, err := d.writer("adding", "").AddAlbum(addReq)
+	if err != nil {
+		// The native uniqueness validator may reject a concurrent add after
+		// the last check. It was not our add: do not claim its first search.
+		if rejectedMusicWrite(err) {
+			if e := d.clearLibraryIntent(); e != nil {
+				return "", "", e
+			}
+			if latest, e := client.FindAlbums(match.ForeignAlbumID); e == nil {
+				if _, records := albumsForForeignID(latest, match.ForeignAlbumID); len(records) > 0 {
+					return d.existingAlbum(r, title, records)
+				}
 			}
 		}
+		return "", "", err
 	}
-	return queued
+	s.InvalidateMusicDigests(instanceID)
+	if created == nil || created.ID <= 0 || created.ForeignAlbumID != d.group {
+		return "", "", errMusicTargetChanged
+	}
+	d.albumID = created.ID
+	if err := d.save("ready", "", 0); err != nil {
+		return "", "", err
+	}
+	return d.search(r)
+}
+
+func (d *musicDelivery) existingAlbum(r *resolvedRequest, title string, records []lidarr.Album) (string, string, error) {
+	defer d.s.InvalidateMusicDigests(r.instanceID)
+	best := records[0]
+	ids := make([]int, 0, len(records))
+	anyFile := false
+	for _, album := range records {
+		ids = append(ids, album.ID)
+		anyFile = anyFile || album.Statistics.TrackFileCount > 0
+		if !albumComplete(best) && (albumComplete(album) || !best.Monitored && album.Monitored) {
+			best = album
+		}
+	}
+	r.noteBookRecord("", best.ID, best.ForeignAlbumID)
+	if albumComplete(best) {
+		return StatusAvailable, title, nil
+	}
+	queue, err := d.client.GetQueueDetailed()
+	queued := make(map[int]bool)
+	for _, item := range queue {
+		if musicQueueItemDownloading(item) {
+			queued[item.AlbumID] = true
+		}
+	}
+	status := musicIncompleteStatus(anyFile, queued, ids)
+	if best.Monitored || status == StatusDownloading {
+		return status, title, nil
+	}
+	if err != nil {
+		return "", "", err // queue blindness cannot authorize a write
+	}
+	if len(records) != 1 || best.ID <= 0 {
+		return "", "", errMusicTargetChanged
+	}
+	current, err := d.client.GetAlbum(best.ID)
+	if err != nil {
+		return "", "", err
+	}
+	if current == nil || current.ID != best.ID || current.ForeignAlbumID != r.foreignID {
+		return "", "", errMusicTargetChanged
+	}
+	if albumComplete(*current) {
+		return StatusAvailable, title, nil
+	}
+	if current.Monitored {
+		return musicIncompleteStatus(current.Statistics.TrackFileCount > 0, queued, ids), title, nil
+	}
+	d.group, d.albumID = r.foreignID, best.ID
+	if err := d.writer("ready", "").SetAlbumMonitored(ids, true); err != nil {
+		if rejectedMusicWrite(err) {
+			if e := d.clearLibraryIntent(); e != nil {
+				return "", "", e
+			}
+		}
+		return "", "", err
+	}
+	return d.search(r)
 }
 
 // musicIncompleteStatus is the status of a monitored album that is not

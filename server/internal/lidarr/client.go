@@ -30,6 +30,7 @@ var ErrCustomFormatsNotFound = errors.New("lidarr: the custom format endpoint re
 type Client struct {
 	ctx           context.Context
 	mutationCheck func() error
+	userAgent     string
 	baseURL       string
 	apiKey        string
 	httpClient    *http.Client
@@ -350,6 +351,12 @@ func (c *Client) doWith(client *http.Client, method, path string, body, out any)
 		return err
 	}
 	req.Header.Set("X-Api-Key", c.apiKey)
+	if c.userAgent != "" {
+		// Lidarr 3.1 CommandController reads Request.Headers["UserAgent"]
+		// literally. Keep the standard spelling for other provider versions.
+		req.Header.Set("UserAgent", c.userAgent)
+		req.Header.Set("User-Agent", c.userAgent)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -380,7 +387,11 @@ func (c *Client) doWith(client *http.Client, method, path string, body, out any)
 }
 
 func (c *Client) doRequest(method, path string) (*http.Response, error) {
-	return c.doRequestContext(context.Background(), method, path)
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return c.doRequestContext(ctx, method, path)
 }
 
 func (c *Client) doRequestContext(ctx context.Context, method, path string) (*http.Response, error) {
@@ -475,6 +486,14 @@ func (c *Client) GetAllAlbums() ([]Album, error) {
 		return nil, fmt.Errorf("lidarr albums: %w", err)
 	}
 	return albums, nil
+}
+
+// FindAlbums reads the live release-group binding without loading the full
+// discography again after configuration and metadata lookup.
+func (c *Client) FindAlbums(foreignID string) ([]Album, error) {
+	var albums []Album
+	err := c.do("GET", "/api/v1/album?foreignAlbumId="+url.QueryEscape(foreignID), nil, &albums)
+	return albums, err
 }
 
 // GetAlbum returns a single album by id, or (nil, nil) when the record no

@@ -208,6 +208,9 @@ CREATE TABLE IF NOT EXISTS request_dispatch (
     state TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     delivery_started_at INTEGER NOT NULL DEFAULT 0,
+    music_search_phase TEXT NOT NULL DEFAULT '',
+    music_search_attempt TEXT NOT NULL DEFAULT '',
+    music_search_command INTEGER NOT NULL DEFAULT 0,
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     last_attempt_at INTEGER NOT NULL DEFAULT 0,
     lease_until INTEGER NOT NULL DEFAULT 0,
@@ -1098,6 +1101,9 @@ func Open(dbPath string) (*sql.DB, error) {
 		{alter: "ALTER TABLE service_instances ADD COLUMN auto_add_users BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN tag_requests BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE request_dispatch ADD COLUMN delivery_started_at INTEGER NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE request_dispatch ADD COLUMN music_search_phase TEXT NOT NULL DEFAULT ''"},
+		{alter: "ALTER TABLE request_dispatch ADD COLUMN music_search_attempt TEXT NOT NULL DEFAULT ''"},
+		{alter: "ALTER TABLE request_dispatch ADD COLUMN music_search_command INTEGER NOT NULL DEFAULT 0"},
 		{
 			// Old request intake cached client hints without verification. Clear
 			// that cache once; subsequent bridge entries retain their normal TTL.
