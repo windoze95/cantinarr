@@ -258,7 +258,7 @@ func TestMusicFirstSearchWaitsForRequestedAlbumsTracks(t *testing.T) {
 	}
 	duplicate, err := svc.CreateMediaRequest(uid, &CreateRequest{MediaType: "music", InstanceID: inst, ForeignID: group, Title: "SOUR"})
 	if err != nil || duplicate.RequestID != out.RequestID {
-		t.Fatalf("double tap: %+v %v", duplicate, err)
+		t.Errorf("double tap: %+v %v", duplicate, err)
 	}
 	// A sibling became monitored while Lidarr loaded the requested album.
 	ready = true
