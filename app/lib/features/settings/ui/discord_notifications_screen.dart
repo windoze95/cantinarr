@@ -8,6 +8,7 @@ import '../../../core/network/backend_client.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
 import '../../../core/widgets/settings_save_action.dart';
 import '../data/discord_notifications_service.dart';
+import 'notification_destination_widgets.dart';
 
 class DiscordNotificationsScreen extends ConsumerStatefulWidget {
   const DiscordNotificationsScreen({super.key});
@@ -28,6 +29,7 @@ class _DiscordNotificationsScreenState
   Map<String, bool> _roleEvents = {};
   bool _mentions = false;
   bool _poster = false;
+  int _grouping = 1;
   final _draft = SettingsDraft();
   DiscordNotificationSettings? _settings;
   DiscordDelivery? _testResult;
@@ -47,6 +49,8 @@ class _DiscordNotificationsScreenState
         'username': _username.text.trim(),
         'avatar_url': _avatar.text.trim(),
         'role_events': _roleEvents,
+        // Servers with a fixed one-minute window reject the field.
+        if (_settings?.groupingMinutes != null) 'grouping_minutes': _grouping,
       };
   // Older servers reject unknown settings, so only a server that reports
   // events is sent (or shown) the newer options.
@@ -90,6 +94,7 @@ class _DiscordNotificationsScreenState
     };
     _mentions = settings.enableMentions;
     _poster = settings.embedPoster;
+    _grouping = settings.groupingMinutes ?? 1;
     _role.text = settings.roleId;
     _thread.text = settings.threadId;
     _username.text = settings.username;
@@ -305,48 +310,34 @@ class _DiscordNotificationsScreenState
                             Text(context.l10n
                                 .settingsPersonalMentionsMoreEventsThreadsAndAppearanceOptions),
                           ] else ...[
-                            ExpansionTile(
-                              key: const PageStorageKey('discord-events'),
-                              tilePadding: EdgeInsets.zero,
-                              title: Text(context.l10n.settingsEvents),
-                              subtitle: Text(context.l10n
-                                  .settingsMessageValue1EventCategoriesSelected(
-                                      (_selectedEvents.values
-                                              .where((value) => value)
-                                              .length)
-                                          .toString())),
-                              children: [
-                                for (final entry in discordEventLabels.entries)
-                                  SwitchListTile.adaptive(
-                                    contentPadding: EdgeInsets.zero,
-                                    title: Text(entry.key ==
-                                            'request_auto_approved'
-                                        ? context.l10n
-                                            .settingsIncludeAutomaticallyApprovedRequests
-                                        : entry.value),
-                                    subtitle: entry.key == 'request_available'
-                                        ? Text(context.l10n
-                                            .settingsTvEpisodesAreGroupedOver60SecondsExisting)
-                                        : null,
-                                    value: entry.key == 'request_auto_approved'
-                                        ? _includeAutoApproved
-                                        : _events[entry.key] == true,
-                                    onChanged: _busy || !_enabled
-                                        ? null
-                                        : (value) => setState(() {
-                                              if (entry.key ==
-                                                  'request_auto_approved') {
-                                                _includeAutoApproved = value;
-                                              } else {
-                                                _events = {
-                                                  ..._events,
-                                                  entry.key: value
-                                                };
-                                              }
-                                            }),
-                                  ),
-                              ],
+                            NotificationEventsTile(
+                              storageKey: 'discord-events',
+                              events: _events,
+                              includeAutoApproved: _includeAutoApproved,
+                              availabilityHint: _settings!.groupingMinutes ==
+                                      null
+                                  ? context.l10n
+                                      .settingsTvEpisodesAreGroupedOver60SecondsExisting
+                                  : context.l10n
+                                      .settingsTvEpisodesAreGroupedOverTheGroupingTime,
+                              onChanged: _busy || !_enabled
+                                  ? null
+                                  : (event, value) => setState(() {
+                                        if (event == 'request_auto_approved') {
+                                          _includeAutoApproved = value;
+                                        } else {
+                                          _events = {..._events, event: value};
+                                        }
+                                      }),
                             ),
+                            if (_settings!.groupingMinutes != null)
+                              NotificationGroupingField(
+                                minutes: _grouping,
+                                onChanged: _busy
+                                    ? null
+                                    : (value) =>
+                                        setState(() => _grouping = value),
+                              ),
                             SwitchListTile.adaptive(
                               contentPadding: EdgeInsets.zero,
                               title: Text(
@@ -454,29 +445,12 @@ class _DiscordNotificationsScreenState
                                             .toString())),
                                 subtitle: Text(_testResult!.detail)),
                           const SizedBox(height: 28),
-                          Text(context.l10n.settingsRecentDeliveries,
-                              style: Theme.of(context).textTheme.titleLarge),
-                          const SizedBox(height: 8),
-                          Text(context.l10n
-                              .settingsDiscordFailuresDoNotAffectMediaRequestsUnconfirmed),
-                          if (_settings!.error != null)
-                            Text(_settings!.error!,
-                                style: TextStyle(
-                                    color:
-                                        Theme.of(context).colorScheme.error)),
-                          if (_settings!.recent.isEmpty)
-                            Padding(
-                                padding: EdgeInsets.symmetric(vertical: 16),
-                                child: Text(context.l10n
-                                    .settingsNoNotificationsHaveBeenQueuedOnlySelectedEvents)),
-                          for (final delivery in _settings!.recent)
-                            ListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: Text(
-                                  '${settingsDiscordSubject(context, delivery)} · ${settingsModelLabel(context, delivery.label)}'),
-                              subtitle: Text(
-                                  '${delivery.detail}${delivery.updatedAt == null ? '' : '\n${delivery.updatedAt}'}'),
-                            ),
+                          NotificationDeliveries(
+                            note: context.l10n
+                                .settingsDiscordFailuresDoNotAffectMediaRequestsUnconfirmed,
+                            recent: _settings!.recent,
+                            error: _settings!.error,
+                          ),
                         ],
                       ])),
             ),

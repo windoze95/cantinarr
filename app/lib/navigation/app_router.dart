@@ -85,6 +85,8 @@ import '../features/settings/ui/devices_screen.dart';
 import '../features/settings/ui/discovery_settings_screen.dart';
 import '../features/settings/ui/discord_notifications_screen.dart';
 import '../features/settings/ui/discord_preferences_screen.dart';
+import '../features/settings/ui/telegram_notifications_screen.dart';
+import '../features/settings/ui/webhook_notifications_screen.dart';
 import '../features/settings/ui/seerr_api_screen.dart';
 import '../features/settings/ui/instance_edit_screen.dart';
 import '../features/settings/ui/pending_requests_screen.dart';
@@ -991,6 +993,18 @@ final appRouterProvider = Provider<GoRouter>((ref) {
                 const AppAmbientBackground(child: DiscordNotificationsScreen()),
           ),
           GoRoute(
+            path: '/settings/telegram-notifications',
+            onExit: confirmSettingsExit,
+            builder: (_, __) =>
+                const AppAmbientBackground(child: TelegramNotificationsScreen()),
+          ),
+          GoRoute(
+            path: '/settings/webhook-notifications',
+            onExit: confirmSettingsExit,
+            builder: (_, __) =>
+                const AppAmbientBackground(child: WebhookNotificationsScreen()),
+          ),
+          GoRoute(
             path: '/settings/seerr-api',
             builder: (_, __) =>
                 const AppAmbientBackground(child: SeerrApiScreen()),
@@ -1187,6 +1201,8 @@ bool _isAdminOnlyRoute(String path) {
     '/settings/request-settings',
     '/settings/tv-matches',
     '/settings/discord-notifications/server',
+    '/settings/telegram-notifications',
+    '/settings/webhook-notifications',
     '/settings/seerr-api',
     '/settings/push-notifications/server',
     '/settings/devices',
