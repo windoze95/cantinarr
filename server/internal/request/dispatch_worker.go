@@ -194,6 +194,14 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 		return
 	}
 	r.beforeMutation = func() error { return s.startDelivery(ctx, id, format, token) }
+	var music *musicDelivery
+	if r.mediaType == "music" {
+		music = &musicDelivery{s: s, ctx: ctx, requestID: id, lease: token}
+		if err = music.load(); err != nil {
+			s.finishDelivery(id, format, token, "attention", "request_unavailable", nil)
+			return
+		}
+	}
 	var provider, sourceID string
 	var confirmed bool
 	err = s.db.QueryRow(`SELECT COALESCE(catalog_provider,''),COALESCE(catalog_id,''),match_confirmed FROM request_log WHERE id=?`, id).Scan(&provider, &sourceID, &confirmed)
@@ -206,7 +214,7 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 			s.finishDelivery(id, format, token, "attention", "catalog_retired", nil)
 			return
 		}
-	} else if provider == "musicbrainz" || provider == "musicbrainz_release" {
+	} else if music != nil && music.phase == "" && (provider == "musicbrainz" || provider == "musicbrainz_release") {
 		album, e := s.MusicCatalog.ResolveAlbum(ctx, sourceID, provider == "musicbrainz_release")
 		if e != nil {
 			state := "attention"
@@ -296,7 +304,12 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 	if ctx.Err() != nil || s.db.QueryRow(`SELECT COUNT(*) FROM request_dispatch d JOIN request_dispatch_locks l ON l.instance_id=? AND l.lease_token=d.lease_token WHERE d.request_id=? AND d.format=? AND d.lease_token=? AND d.state='processing' AND d.lease_until>? AND l.lease_until>?`, instanceID, id, format, token, time.Now().Unix(), time.Now().Unix()).Scan(&held) != nil || held != 1 {
 		return
 	}
-	status, title, err := s.addToArr(r)
+	var status, title string
+	if music != nil {
+		status, title, err = s.addToLidarr(r, music)
+	} else {
+		status, title, err = s.addToArr(r)
+	}
 	if err != nil {
 		if _, accessErr := s.deliveryInstance(r.userID, r.mediaType, instanceID); accessErr != nil {
 			s.finishDelivery(id, format, token, "attention", "access_unavailable", nil)
@@ -304,6 +317,12 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 		}
 		var bookConfigErr *bookConfigurationError
 		switch {
+		case errors.Is(err, errMusicHydrating):
+			s.finishDelivery(id, format, token, "retry", "music_metadata_refresh", err)
+		case errors.Is(err, errMusicTargetChanged):
+			s.finishDelivery(id, format, token, "attention", "music_target_changed", err)
+		case errors.Is(err, errMusicSearchUncertain):
+			s.finishDelivery(id, format, token, "attention", "music_search_uncertain", err)
 		case errors.As(err, &bookConfigErr):
 			s.finishDelivery(id, format, token, "attention", "book_configuration", err)
 		case errors.Is(err, ErrBookAddUnconfirmed):
@@ -359,6 +378,8 @@ func (s *Service) finishDelivery(id int64, format, token, state, code string, ca
 		if attempts >= 50 {
 			state = "attention"
 			code = "retry_limit"
+		} else if code == "music_metadata_refresh" {
+			next = time.Now().Add(10 * time.Second).Unix()
 		} else {
 			delay := time.Minute
 			for i := 1; i < attempts && delay < 6*time.Hour; i++ {

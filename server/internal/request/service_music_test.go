@@ -2,8 +2,10 @@ package request
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/windoze95/cantinarr-server/internal/db"
 	"github.com/windoze95/cantinarr-server/internal/instance"
+	"github.com/windoze95/cantinarr-server/internal/lidarr"
 	"github.com/windoze95/cantinarr-server/internal/secrets"
 )
 
@@ -105,14 +108,41 @@ func (f *fakeLidarr) handler(t *testing.T) http.HandlerFunc {
 				return
 			}
 			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/album/"):
+			var albums []lidarr.Album
+			if err := json.Unmarshal([]byte(f.albums), &albums); err != nil {
+				t.Error(err)
+			}
+			for _, album := range albums {
+				if fmt.Sprint(album.ID) == strings.TrimPrefix(r.URL.Path, "/api/v1/album/") {
+					json.NewEncoder(w).Encode(album)
+					return
+				}
+			}
+			http.NotFound(w, r)
 		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/album/monitor":
 			body, _ := readAll(r)
 			f.monitorCalls = append(f.monitorCalls, body)
+			var albums []lidarr.Album
+			var req struct{ AlbumIDs []int }
+			if json.Unmarshal([]byte(f.albums), &albums) != nil || json.Unmarshal([]byte(body), &req) != nil {
+				t.Error("invalid monitor fixture or payload")
+			}
+			for _, id := range req.AlbumIDs {
+				for i := range albums {
+					if albums[i].ID == id {
+						albums[i].Monitored = true
+					}
+				}
+			}
+			updated, _ := json.Marshal(albums)
+			f.albums = string(updated)
 			w.WriteHeader(http.StatusAccepted)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/command":
 			body, _ := readAll(r)
 			f.commandCalls = append(f.commandCalls, body)
 			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"id":22,"name":"AlbumSearch","status":"queued","clientUserAgent":%q,"body":%s}`, r.Header.Get("UserAgent"), body)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/album":
 			body, _ := readAll(r)
 			f.addCalls = append(f.addCalls, body)
@@ -120,6 +150,16 @@ func (f *fakeLidarr) handler(t *testing.T) http.HandlerFunc {
 				http.Error(w, "unexpected add", http.StatusInternalServerError)
 				return
 			}
+			var album lidarr.Album
+			if err := json.Unmarshal([]byte(f.addResponse), &album); err != nil {
+				t.Error(err)
+			}
+			var albums []lidarr.Album
+			if err := json.Unmarshal([]byte(f.albums), &albums); err != nil {
+				t.Error(err)
+			}
+			library, _ := json.Marshal(append(albums, album))
+			f.albums = string(library)
 			_, _ = w.Write([]byte(f.addResponse))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/queue":
 			if f.queue == "" {
@@ -170,7 +210,7 @@ func TestMusicRequestCompleteAlbumIsAvailableWithoutMutation(t *testing.T) {
 }
 
 func TestMusicRequestMonitorsUnmonitoredRecordInPlace(t *testing.T) {
-	fake := &fakeLidarr{albums: `[{"id":7,"title":"Blue Album","foreignAlbumId":"mb-1","monitored":false,"statistics":{"trackFileCount":0,"trackCount":10}}]`}
+	fake := &fakeLidarr{albums: `[{"id":7,"title":"Blue Album","foreignAlbumId":"mb-1","monitored":false,"statistics":{"trackFileCount":0,"totalTrackCount":10}}]`}
 	server := httptest.NewServer(fake.handler(t))
 	t.Cleanup(server.Close)
 	svc, uid, _ := newLidarrMusicTestService(t, server.URL)
@@ -185,11 +225,50 @@ func TestMusicRequestMonitorsUnmonitoredRecordInPlace(t *testing.T) {
 	if len(fake.monitorCalls) != 1 || !strings.Contains(fake.monitorCalls[0], `"albumIds":[7]`) {
 		t.Fatalf("monitor calls = %v", fake.monitorCalls)
 	}
-	if len(fake.commandCalls) != 1 || !strings.Contains(fake.commandCalls[0], "AlbumSearch") {
+	if len(fake.commandCalls) != 1 || fake.commandCalls[0] != `{"albumIds":[7],"name":"AlbumSearch"}` {
 		t.Fatalf("command calls = %v", fake.commandCalls)
 	}
 	if len(fake.addCalls) != 0 {
 		t.Fatalf("existing record was re-added: %v", fake.addCalls)
+	}
+}
+
+func TestMusicFirstSearchWaitsForRequestedAlbumsTracks(t *testing.T) {
+	const group = "2ae2e504-7116-4b4f-b632-9748bb18ccd2"
+	fake := &fakeLidarr{
+		albums: `[]`, lookupByTerm: map[string]string{
+			"lidarr:" + group: `[{"title":"SOUR","foreignAlbumId":"` + group + `","artist":{"artistName":"Olivia Rodrigo","foreignArtistId":"artist"}}]`,
+		},
+		addResponse: `{"id":1,"title":"SOUR","foreignAlbumId":"` + group + `","monitored":true}`,
+	}
+	base := fake.handler(t)
+	ready := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/album/1" && !ready {
+			_, _ = w.Write([]byte(fake.addResponse))
+			return
+		}
+		base(w, r)
+	}))
+	defer server.Close()
+	svc, uid, inst := newLidarrMusicTestService(t, server.URL)
+	out, err := svc.createAndDispatchForTest(uid, &CreateRequest{MediaType: "music", InstanceID: inst, ForeignID: group, Title: "SOUR"})
+	if err != nil || len(fake.addCalls) != 1 || len(fake.commandCalls) != 0 {
+		t.Fatalf("initial add=%v search=%v err=%v", fake.addCalls, fake.commandCalls, err)
+	}
+	duplicate, err := svc.CreateMediaRequest(uid, &CreateRequest{MediaType: "music", InstanceID: inst, ForeignID: group, Title: "SOUR"})
+	if err != nil || duplicate.RequestID != out.RequestID {
+		t.Errorf("double tap: %+v %v", duplicate, err)
+	}
+	// A sibling became monitored while Lidarr loaded the requested album.
+	ready = true
+	fake.albums = `[{"id":2,"foreignAlbumId":"guts","monitored":true},{"id":1,"title":"SOUR","foreignAlbumId":"` + group + `","monitored":true,"statistics":{"totalTrackCount":11}}]`
+	svc.db.Exec(`UPDATE request_dispatch SET next_attempt_at=0 WHERE request_id=?`, out.RequestID)
+	restarted := NewService(svc.db, svc.registry, nil, nil)
+	restarted.SweepDispatch(context.Background())
+	restarted.SweepDispatch(context.Background())
+	if len(fake.commandCalls) != 1 || fake.commandCalls[0] != `{"albumIds":[1],"name":"AlbumSearch"}` || len(fake.addCalls) != 1 {
+		t.Fatalf("hydrated add count=%d, commands=%v; want one AlbumSearch for SOUR only", len(fake.addCalls), fake.commandCalls)
 	}
 }
 
@@ -219,7 +298,7 @@ func TestMusicRequestAddsNewAlbumWithRootFolderDefaults(t *testing.T) {
 		lookupByTerm: map[string]string{
 			"lidarr:mb-1": `[{"title":"Blue Album","foreignAlbumId":"mb-1","artist":{"artistName":"Weezer","foreignArtistId":"artist-9"}}]`,
 		},
-		addResponse: `{"id":77,"title":"Blue Album","foreignAlbumId":"mb-1","monitored":true}`,
+		addResponse: `{"id":77,"title":"Blue Album","foreignAlbumId":"mb-1","monitored":true,"statistics":{"totalTrackCount":10}}`,
 	}
 	server := httptest.NewServer(fake.handler(t))
 	t.Cleanup(server.Close)
@@ -261,7 +340,7 @@ func TestMusicRequestAddsNewAlbumWithRootFolderDefaults(t *testing.T) {
 		t.Fatalf("artist addOptions = %v", artistOptions)
 	}
 	options, _ := payload["addOptions"].(map[string]any)
-	if options["searchForNewAlbum"] != true {
+	if options["searchForNewAlbum"] != false {
 		t.Fatalf("album addOptions = %v", options)
 	}
 }
@@ -334,7 +413,7 @@ func TestMusicApprovalReplaysAddAndStampsRecordID(t *testing.T) {
 		lookupByTerm: map[string]string{
 			"lidarr:mb-2": `[{"title":"Pinkerton","foreignAlbumId":"mb-2","artist":{"artistName":"Weezer","foreignArtistId":"artist-9"}}]`,
 		},
-		addResponse: `{"id":88,"title":"Pinkerton","foreignAlbumId":"mb-2","monitored":true}`,
+		addResponse: `{"id":88,"title":"Pinkerton","foreignAlbumId":"mb-2","monitored":true,"statistics":{"totalTrackCount":10}}`,
 	}
 	server := httptest.NewServer(fake.handler(t))
 	t.Cleanup(server.Close)

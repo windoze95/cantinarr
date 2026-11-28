@@ -32,6 +32,12 @@ func dispatchMessage(state string) string {
 // URLs, credentials, or untrusted upstream error bodies.
 func deliveryMessage(state, code string) string {
 	switch code {
+	case "music_metadata_refresh":
+		return "Your album is saved. Waiting for its track list before the first search."
+	case "music_target_changed":
+		return "The selected album changed in the library. Check its identity and monitoring, then retry."
+	case "music_search_uncertain":
+		return "The album was added to your requests, but its first search could not be confirmed. Retry checks for the original search without starting another. Ask an administrator to check the album in Lidarr."
 	case "tv_match_changed":
 		return "The TV match changed. An admin must review the affected request in TV matches before delivery can continue."
 	case "tv_match_paused", "tv_seasons_unmapped", "tv_match_ambiguous", "tv_metadata_unavailable":

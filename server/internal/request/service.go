@@ -1501,8 +1501,6 @@ func (s *Service) addToArr(r *resolvedRequest) (status string, title string, err
 		status, title, err = s.addSeries(r)
 	case "book":
 		return s.addToChaptarr(r)
-	case "music":
-		return s.addToLidarr(r)
 	default:
 		return "", "", fmt.Errorf("unsupported media type: %s", r.mediaType)
 	}
@@ -4031,7 +4029,7 @@ func (s *Service) ApproveRequest(adminID, requestID int64, override *DecisionOve
 			return nil, err
 		}
 	}
-	if s.hasDispatch(requestID) {
+	if r.mediaType == "music" || s.hasDispatch(requestID) {
 		return s.approveDelivery(adminID, requestID, override)
 	}
 	resp, err := s.fulfillPendingRequest(adminID, requestID, override, false)
