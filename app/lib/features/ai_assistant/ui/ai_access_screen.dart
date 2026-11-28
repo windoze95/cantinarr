@@ -9,6 +9,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_panel.dart';
 import '../../../core/widgets/settings_highlight.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../../settings/settings_anchors.dart';
 import '../data/ai_provider_models.dart';
@@ -121,6 +122,7 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
   }
 
   Future<void> _saveAndUse(AiSettings settings, {bool saveKey = false}) async {
+    if (_saving || _clearing) return;
     final provider = _provider;
     final model = _selectedModel();
     if (provider == null || model == null) {
@@ -143,7 +145,7 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
             : null,
         apiKey: saveKey ? _apiKeyController.text.trim() : null,
       );
-      _apiKeyController.clear();
+      if (saveKey) _apiKeyController.clear();
       _draft.markSaved(_draftValues);
       await _refresh();
       _message(
@@ -287,55 +289,133 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
   Widget _buildSettings(AiSettings settings) {
     final includedActive = settings.effective.source == AiAccessSource.shared &&
         settings.effective.available;
-    return ListView(
-      // Build every child while a settings-search highlight needs to find
-      // its anchor (see SettingsHighlight).
-      cacheExtent: SettingsHighlight.cacheExtentFor(widget.highlightId),
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-      children: [
-        _EffectiveSourcePanel(settings: settings),
-        const SizedBox(height: 22),
-        SettingsHighlight(
-          anchorId: SettingsAnchors.aiAccessIncluded,
-          highlightId: widget.highlightId,
-          child: _IncludedSourcePanel(
-            settings: settings,
-            clearing: _clearing,
-            onUseIncluded: _useIncluded,
-          ),
-        ),
-        const SizedBox(height: 16),
-        SettingsHighlight(
-          anchorId: SettingsAnchors.aiAccessPersonal,
-          highlightId: widget.highlightId,
-          child: _PersonalSourcePanel(
-            settings: settings,
-            provider: _provider,
-            model: _model,
-            customModelValue: _customModel,
-            customModelController: _customModelController,
-            apiKeyController: _apiKeyController,
-            saving: _saving,
-            modelFallbackEnabled: _modelFallbackEnabled,
-            onFallbackChanged: (value) =>
-                setState(() => _modelFallbackEnabled = value),
-            collapsed: includedActive && !_personalExpanded,
-            onToggleCollapsed: includedActive
-                ? () => setState(() => _personalExpanded = !_personalExpanded)
-                : null,
-            onProviderSelected: (provider) =>
-                _selectProvider(settings, provider),
-            onModelSelected: (model) => setState(() => _model = model),
-            onSaveKeyAndUse: () => _saveAndUse(settings, saveKey: true),
-            onUseConfigured: () => _saveAndUse(settings),
-            onDeleteKey: (provider) => _deleteKey(settings, provider),
-            onManageOAuth: () => _openOAuth(_provider),
-          ),
-        ),
-      ],
+    final option = settings.provider(_provider ?? '');
+    final configured =
+        option != null && settings.personal.isConfigured(option.id);
+    final active = settings.effective.source == AiAccessSource.personal &&
+        settings.personal.config?.provider == option?.id;
+    // A replacement key and a model-only edit have different payloads.
+    // Listen to the key even when its editor has scrolled out of the list.
+    return ListenableBuilder(
+      listenable: _apiKeyController,
+      builder: (context, _) {
+        final _PersonalSave? action;
+        if (option == null ||
+            (includedActive && !_personalExpanded) ||
+            (option.usesOAuth && !configured)) {
+          action = null;
+        } else if (!option.usesOAuth &&
+            (_apiKeyController.text.isNotEmpty || !configured)) {
+          action = _PersonalSave.key;
+        } else if (active) {
+          action = _PersonalSave.settings;
+        } else {
+          action =
+              option.usesOAuth ? _PersonalSave.oauth : _PersonalSave.savedKey;
+        }
+        Widget button(_PersonalSave kind, FocusNode? focus) =>
+            _personalButton(settings, option!, configured, kind, focus);
+        return SettingsSaveAction(
+          hasChanges: () =>
+              action != null &&
+              (_apiKeyController.text.isNotEmpty ||
+                  _draft.hasChanges(_draftValues)),
+          edits: _customModelController,
+          button: (focus) =>
+              action == null ? const SizedBox.shrink() : button(action, focus),
+          content: (inline) => _sourceList(settings, includedActive,
+              (kind) => kind == action ? inline : button(kind, null)),
+        );
+      },
     );
   }
+
+  Widget _personalButton(AiSettings settings, AiProviderOption option,
+      bool configured, _PersonalSave kind, FocusNode? focus) {
+    final use = _saving
+        ? null
+        : () => _saveAndUse(settings, saveKey: kind == _PersonalSave.key);
+    return switch (kind) {
+      _PersonalSave.key => ElevatedButton.icon(
+          focusNode: focus,
+          onPressed: use,
+          icon: _saving
+              ? const SizedBox.square(
+                  dimension: 17,
+                  child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.lock_outline_rounded, size: 18),
+          label: Text(configured
+              ? context.l10n.settingsReplaceKeyUse
+              : context.l10n.settingsSaveKeyUse),
+        ),
+      _PersonalSave.settings => OutlinedButton(
+          focusNode: focus,
+          onPressed: use,
+          child: Text(context.l10n.settingsSavePersonalAiSettings)),
+      _PersonalSave.savedKey => OutlinedButton(
+          focusNode: focus,
+          onPressed: use,
+          child: Text(
+              context.l10n.settingsMessageUseSavedValue1Key(option.label))),
+      _PersonalSave.oauth => ElevatedButton(
+          focusNode: focus,
+          onPressed: use,
+          child: Text(context.l10n
+              .settingsMessageUsePersonalValue1(_oauthBrand(option)))),
+    };
+  }
+
+  Widget _sourceList(AiSettings settings, bool includedActive,
+          Widget Function(_PersonalSave) button) =>
+      ListView(
+        // Build every child while a settings-search highlight needs to find
+        // its anchor (see SettingsHighlight).
+        cacheExtent: SettingsHighlight.cacheExtentFor(widget.highlightId),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+        children: [
+          _EffectiveSourcePanel(settings: settings),
+          const SizedBox(height: 22),
+          SettingsHighlight(
+            anchorId: SettingsAnchors.aiAccessIncluded,
+            highlightId: widget.highlightId,
+            child: _IncludedSourcePanel(
+              settings: settings,
+              clearing: _clearing,
+              onUseIncluded: _useIncluded,
+            ),
+          ),
+          const SizedBox(height: 16),
+          SettingsHighlight(
+            anchorId: SettingsAnchors.aiAccessPersonal,
+            highlightId: widget.highlightId,
+            child: _PersonalSourcePanel(
+              settings: settings,
+              provider: _provider,
+              model: _model,
+              customModelValue: _customModel,
+              customModelController: _customModelController,
+              apiKeyController: _apiKeyController,
+              saving: _saving,
+              modelFallbackEnabled: _modelFallbackEnabled,
+              onFallbackChanged: (value) =>
+                  setState(() => _modelFallbackEnabled = value),
+              collapsed: includedActive && !_personalExpanded,
+              onToggleCollapsed: includedActive
+                  ? () => setState(() => _personalExpanded = !_personalExpanded)
+                  : null,
+              onProviderSelected: (provider) =>
+                  _selectProvider(settings, provider),
+              onModelSelected: (model) => setState(() => _model = model),
+              saveButton: button,
+              onDeleteKey: (provider) => _deleteKey(settings, provider),
+              onManageOAuth: () => _openOAuth(_provider),
+            ),
+          ),
+        ],
+      );
 }
+
+enum _PersonalSave { key, settings, savedKey, oauth }
 
 class _EffectiveSourcePanel extends StatelessWidget {
   final AiSettings settings;
@@ -458,8 +538,7 @@ class _PersonalSourcePanel extends StatelessWidget {
   final VoidCallback? onToggleCollapsed;
   final ValueChanged<String> onProviderSelected;
   final ValueChanged<String> onModelSelected;
-  final VoidCallback onSaveKeyAndUse;
-  final VoidCallback onUseConfigured;
+  final Widget Function(_PersonalSave) saveButton;
   final ValueChanged<String> onDeleteKey;
   final VoidCallback onManageOAuth;
 
@@ -477,8 +556,7 @@ class _PersonalSourcePanel extends StatelessWidget {
     required this.onToggleCollapsed,
     required this.onProviderSelected,
     required this.onModelSelected,
-    required this.onSaveKeyAndUse,
-    required this.onUseConfigured,
+    required this.saveButton,
     required this.onDeleteKey,
     required this.onManageOAuth,
   });
@@ -607,10 +685,10 @@ class _PersonalSourcePanel extends StatelessWidget {
               _OAuthActions(
                 brand: _oauthBrand(option),
                 configured: configured,
-                active: activeThisProvider,
-                saving: saving,
                 onManage: onManageOAuth,
-                onUse: onUseConfigured,
+                useButton: configured && !activeThisProvider
+                    ? saveButton(_PersonalSave.oauth)
+                    : null,
               )
             else ...[
               TextField(
@@ -632,19 +710,7 @@ class _PersonalSourcePanel extends StatelessWidget {
               Row(
                 children: [
                   Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: saving ? null : onSaveKeyAndUse,
-                      icon: saving
-                          ? const SizedBox(
-                              width: 17,
-                              height: 17,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.lock_outline_rounded, size: 18),
-                      label: Text(configured
-                          ? context.l10n.settingsReplaceKeyUse
-                          : context.l10n.settingsSaveKeyUse),
-                    ),
+                    child: saveButton(_PersonalSave.key),
                   ),
                   if (configured) ...[
                     const SizedBox(width: 8),
@@ -660,11 +726,7 @@ class _PersonalSourcePanel extends StatelessWidget {
               ),
               if (configured && !activeThisProvider) ...[
                 const SizedBox(height: 8),
-                OutlinedButton(
-                  onPressed: saving ? null : onUseConfigured,
-                  child: Text(context.l10n.settingsMessageUseSavedValue1Key(
-                      (option.label).toString())),
-                ),
+                saveButton(_PersonalSave.savedKey),
               ],
             ],
             ModelFallbackSetting(
@@ -673,10 +735,7 @@ class _PersonalSourcePanel extends StatelessWidget {
               onChanged: saving ? null : onFallbackChanged,
             ),
             if (configured && activeThisProvider)
-              OutlinedButton(
-                onPressed: saving ? null : onUseConfigured,
-                child: Text(context.l10n.settingsSavePersonalAiSettings),
-              ),
+              saveButton(_PersonalSave.settings),
             const SizedBox(height: 10),
             Text(
               context.l10n
@@ -704,18 +763,14 @@ String _oauthBrand(AiProviderOption option) => switch (option.id) {
 class _OAuthActions extends StatelessWidget {
   final String brand;
   final bool configured;
-  final bool active;
-  final bool saving;
   final VoidCallback onManage;
-  final VoidCallback onUse;
+  final Widget? useButton;
 
   const _OAuthActions({
     required this.brand,
     required this.configured,
-    required this.active,
-    required this.saving,
     required this.onManage,
-    required this.onUse,
+    required this.useButton,
   });
 
   @override
@@ -737,13 +792,9 @@ class _OAuthActions extends StatelessWidget {
           label: Text(context.l10n
               .settingsMessageManagePersonalValue1((brand).toString())),
         ),
-        if (!active) ...[
+        if (useButton != null) ...[
           const SizedBox(height: 8),
-          ElevatedButton(
-            onPressed: saving ? null : onUse,
-            child: Text(context.l10n
-                .settingsMessageUsePersonalValue1((brand).toString())),
-          ),
+          useButton!,
         ],
       ],
     );

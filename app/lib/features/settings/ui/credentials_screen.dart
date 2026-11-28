@@ -10,6 +10,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_panel.dart';
 import '../../../core/widgets/settings_highlight.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../ai_assistant/data/codex_oauth_service.dart';
 import '../../ai_assistant/data/grok_oauth_service.dart';
 import '../../ai_assistant/data/ai_settings_service.dart';
@@ -115,6 +116,7 @@ class _CredentialsScreenState extends ConsumerState<CredentialsScreen> {
   }
 
   Future<void> _save() async {
+    if (_isSaving) return;
     final creds = <String, String>{};
     var aiChanged = false;
     if (_anthropicController.text.isNotEmpty) {
@@ -454,318 +456,308 @@ class _CredentialsScreenState extends ConsumerState<CredentialsScreen> {
                         ],
                       ),
                     )
-                  : ListView(
-                      // Build every child while a settings-search highlight
-                      // needs to find its anchor (see SettingsHighlight).
-                      cacheExtent:
-                          SettingsHighlight.cacheExtentFor(widget.highlightId),
-                      padding: const EdgeInsets.all(16),
-                      children: [
-                        Text(
-                          context.l10n
-                              .settingsServerCredentialsAreWriteOnlyUsersYouInclude,
-                          style: TextStyle(
-                              color: AppTheme.textSecondary, fontSize: 13),
-                        ),
-                        const SizedBox(height: 24),
-                        _anchor(
-                          SettingsAnchors.credentialsAiModel,
-                          _AISelectionSection(
-                            providers: _status?.ai.providers ?? const [],
-                            selectedProvider: _selectedProvider,
-                            selectedModel: _selectedModel,
-                            customModelValue: _customModelValue,
-                            customModelController: _customModelController,
-                            isSelectedProviderConfigured: _status?.isConfigured(
-                                  _providerFor(
-                                        _selectedProvider,
-                                        _status?.ai.providers ?? const [],
-                                      )?.credentialKey ??
-                                      'anthropic_key',
-                                ) ??
-                                false,
-                            selectedProviderAuthType: _providerFor(
-                                  _selectedProvider,
-                                  _status?.ai.providers ?? const [],
-                                )?.authType ??
-                                'api_key',
-                            onProviderChanged: _selectProvider,
-                            onModelChanged: (value) =>
-                                setState(() => _selectedModel = value),
-                          ),
-                        ),
-                        ModelFallbackSetting(
-                          provider: _providerFor(_selectedProvider,
-                              _status?.ai.providers ?? const []),
-                          enabled: _modelFallbackEnabled,
-                          shared: true,
-                          onChanged: _isSaving
-                              ? null
-                              : (value) =>
-                                  setState(() => _modelFallbackEnabled = value),
-                        ),
-                        if (_showOpenAiReasoningEffort) ...[
-                          const SizedBox(height: 12),
-                          _anchor(
-                            SettingsAnchors.credentialsOpenAiReasoningEffort,
-                            DropdownButtonFormField<String>(
-                              key: const ValueKey('openai-reasoning-effort'),
-                              initialValue: _openaiReasoningEffort,
-                              decoration: InputDecoration(
-                                labelText:
-                                    context.l10n.settingsOpenaiReasoningEffort,
-                                helperText: context.l10n
-                                    .settingsHowMuchTheModelThinksBeforeAnsweringAuto,
-                                helperMaxLines: 3,
-                                isDense: true,
-                              ),
-                              items: [
-                                DropdownMenuItem(
-                                    value: '',
-                                    child: Text(context.l10n.settingsAuto)),
-                                DropdownMenuItem(
-                                    value: 'none',
-                                    child: Text(context.l10n.settingsNone)),
-                                DropdownMenuItem(
-                                    value: 'minimal',
-                                    child: Text(context.l10n.settingsMinimal)),
-                                DropdownMenuItem(
-                                    value: 'low',
-                                    child: Text(context.l10n.settingsLow)),
-                                DropdownMenuItem(
-                                    value: 'medium',
-                                    child: Text(context.l10n.settingsMedium)),
-                                DropdownMenuItem(
-                                    value: 'high',
-                                    child: Text(context.l10n.settingsHigh)),
-                              ],
-                              onChanged: (value) => setState(
-                                  () => _openaiReasoningEffort = value ?? ''),
-                            ),
-                          ),
-                        ],
-                        if (_localProviderSelected) ...[
-                          const SizedBox(height: 12),
-                          _anchor(
-                            SettingsAnchors.credentialsOpenAiBaseUrl,
-                            TextField(
-                              key: const ValueKey('local-openai-base-url'),
-                              controller: _localBaseUrlController,
-                              decoration: InputDecoration(
-                                labelText: context.l10n.settingsServerBaseUrl,
-                                hintText: 'http://llm-host:11434/v1',
-                                helperText: context.l10n
-                                    .settingsRequiredYourOpenaiCompatibleServerLlamaCppVllm,
-                                helperMaxLines: 3,
-                                isDense: true,
-                              ),
-                              keyboardType: TextInputType.url,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          _anchor(
-                            SettingsAnchors.credentialsOpenAiReasoningEffort,
-                            DropdownButtonFormField<String>(
-                              key: const ValueKey(
-                                  'local-openai-reasoning-effort'),
-                              initialValue: _localReasoningEffort,
-                              decoration: InputDecoration(
-                                labelText: context.l10n.settingsReasoningEffort,
-                                helperText: context.l10n
-                                    .settingsHowMuchTheModelThinksBeforeAnsweringNone,
-                                helperMaxLines: 3,
-                                isDense: true,
-                              ),
-                              items: [
-                                DropdownMenuItem(
-                                    value: '',
-                                    child: Text(context.l10n.settingsAuto)),
-                                DropdownMenuItem(
-                                    value: 'none',
-                                    child: Text(context.l10n.settingsNone)),
-                                DropdownMenuItem(
-                                    value: 'minimal',
-                                    child: Text(context.l10n.settingsMinimal)),
-                                DropdownMenuItem(
-                                    value: 'low',
-                                    child: Text(context.l10n.settingsLow)),
-                                DropdownMenuItem(
-                                    value: 'medium',
-                                    child: Text(context.l10n.settingsMedium)),
-                                DropdownMenuItem(
-                                    value: 'high',
-                                    child: Text(context.l10n.settingsHigh)),
-                              ],
-                              onChanged: (value) => setState(
-                                  () => _localReasoningEffort = value ?? ''),
-                            ),
-                          ),
-                          if (_showLocalProxyOptIn) ...[
-                            const SizedBox(height: 12),
-                            _LocalProxyOptInSection(
-                              enabled: _localUseProxy,
-                              proxyConfigured: ref
-                                      .watch(outboundProxyProvider)
-                                      ?.url
-                                      .isNotEmpty ??
-                                  false,
-                              onChanged: _isSaving
-                                  ? null
-                                  : (value) =>
-                                      setState(() => _localUseProxy = value),
-                            ),
-                          ],
-                        ],
-                        const SizedBox(height: 14),
-                        _anchor(
-                          SettingsAnchors.credentialsHealthCheck,
-                          _AIHealthCheckSection(
-                            enabled: _healthCheckEnabled,
-                            intervalHours:
-                                _status?.ai.healthCheckIntervalHours ?? 24,
-                            lastCheckedAt: _status?.ai.healthLastCheckedAt,
-                            onChanged: _isSaving
-                                ? null
-                                : (value) => setState(
-                                      () => _healthCheckEnabled = value,
-                                    ),
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        if (_selectedProvider == 'codex')
-                          _SharedCodexPanel(
-                            status: ref.watch(
-                              adminCodexConnectionStatusProvider,
-                            ),
-                            onManage: () => _manageSharedOAuth(
-                              '/settings/credentials/chatgpt',
-                            ),
-                          )
-                        else if (_selectedProvider == 'grok_oauth')
-                          _SharedGrokPanel(
-                            status: ref.watch(
-                              adminGrokConnectionStatusProvider,
-                            ),
-                            onManage: () => _manageSharedOAuth(
-                              '/settings/credentials/grok',
-                            ),
-                          )
-                        else
-                          _SharedApiCostNotice(
-                            provider: _providerFor(
-                                  _selectedProvider,
-                                  _status?.ai.providers ?? const [],
-                                )?.label ??
-                                _selectedProvider,
-                            selfHosted: _localProviderSelected,
-                          ),
-                        const SizedBox(height: 24),
-                        _anchor(
-                          SettingsAnchors.credentialsAnthropic,
-                          CredentialSection(
-                            title: context.l10n.settingsAnthropicAi,
-                            description: context.l10n
-                                .settingsSharedClaudeApiKeyForIncludedAiUsage,
-                            isConfigured:
-                                _status?.isConfigured('anthropic_key') ?? false,
-                            controller: _anthropicController,
-                            hint: context.l10n.settingsAnthropicApiKey,
-                            onDelete: () =>
-                                _deleteCredential('anthropic_key', 'Anthropic'),
-                          ),
-                        ),
-                        if (_status?.ai.providers.isNotEmpty ?? false) ...[
-                          const SizedBox(height: 20),
-                          _anchor(
-                            SettingsAnchors.credentialsOpenAi,
-                            CredentialSection(
-                              title: context.l10n.settingsOpenaiAi,
-                              description: context.l10n
-                                  .settingsSharedOpenaiApiKeyForIncludedAiUsage,
-                              isConfigured:
-                                  _status?.isConfigured('openai_key') ?? false,
-                              controller: _openAIController,
-                              hint: context.l10n.settingsOpenaiApiKey,
-                              onDelete: () =>
-                                  _deleteCredential('openai_key', 'OpenAI'),
-                            ),
-                          ),
-                          const SizedBox(height: 20),
-                          _anchor(
-                            SettingsAnchors.credentialsGemini,
-                            CredentialSection(
-                              title: context.l10n.settingsGoogleGeminiAi,
-                              description: context.l10n
-                                  .settingsSharedGeminiApiKeyForIncludedAiUsage,
-                              isConfigured:
-                                  _status?.isConfigured('gemini_key') ?? false,
-                              controller: _geminiController,
-                              hint: context.l10n.settingsGeminiApiKey,
-                              onDelete: () => _deleteCredential(
-                                  'gemini_key', 'Google Gemini'),
-                            ),
-                          ),
-                          const SizedBox(height: 20),
-                          _anchor(
-                            SettingsAnchors.credentialsGrok,
-                            CredentialSection(
-                              title: context.l10n.settingsXaiGrokAi,
-                              description: context.l10n
-                                  .settingsSharedXaiApiKeyForIncludedAiUsage,
-                              isConfigured:
-                                  _status?.isConfigured('grok_key') ?? false,
-                              controller: _grokController,
-                              hint: context.l10n.settingsXaiApiKey,
-                              onDelete: () =>
-                                  _deleteCredential('grok_key', 'xAI Grok'),
-                            ),
-                          ),
-                          const SizedBox(height: 20),
-                          CredentialSection(
-                            title: context.l10n.settingsLocalServerAi,
-                            description: context.l10n
-                                .settingsOptionalKeyOrProxyTokenForTheLocal,
-                            isConfigured:
-                                _status?.isConfigured('local_openai_key') ??
-                                    false,
-                            controller: _localKeyController,
-                            hint: context.l10n.settingsOptionalApiKey,
-                            onDelete: () => _deleteCredential(
-                                'local_openai_key',
-                                context.l10n.settingsLocalServer),
-                          ),
-                        ],
-                        const SizedBox(height: 32),
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton(
-                            onPressed: _isSaving ? null : _save,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (_isSaving) ...[
-                                  const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 9),
-                                ],
-                                Text(
-                                  _isTestingAI
-                                      ? context.l10n.settingsTestingSaving
-                                      : context.l10n.settingsSave,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
+                  : SettingsSaveAction(
+                      hasChanges: () =>
+                          _hasPendingKeys || _draft.hasChanges(_draftValues),
+                      edits: Listenable.merge([
+                        _anthropicController,
+                        _openAIController,
+                        _geminiController,
+                        _grokController,
+                        _localKeyController,
+                        _customModelController,
+                        _localBaseUrlController
+                      ]),
+                      button: _saveButton,
+                      content: _form,
                     )),
     );
   }
+
+  Widget _form(Widget save) => ListView(
+        // Build every child while a settings-search highlight
+        // needs to find its anchor (see SettingsHighlight).
+        cacheExtent: SettingsHighlight.cacheExtentFor(widget.highlightId),
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text(
+            context.l10n.settingsServerCredentialsAreWriteOnlyUsersYouInclude,
+            style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
+          ),
+          const SizedBox(height: 24),
+          _anchor(
+            SettingsAnchors.credentialsAiModel,
+            _AISelectionSection(
+              providers: _status?.ai.providers ?? const [],
+              selectedProvider: _selectedProvider,
+              selectedModel: _selectedModel,
+              customModelValue: _customModelValue,
+              customModelController: _customModelController,
+              isSelectedProviderConfigured: _status?.isConfigured(
+                    _providerFor(
+                          _selectedProvider,
+                          _status?.ai.providers ?? const [],
+                        )?.credentialKey ??
+                        'anthropic_key',
+                  ) ??
+                  false,
+              selectedProviderAuthType: _providerFor(
+                    _selectedProvider,
+                    _status?.ai.providers ?? const [],
+                  )?.authType ??
+                  'api_key',
+              onProviderChanged: _selectProvider,
+              onModelChanged: (value) => setState(() => _selectedModel = value),
+            ),
+          ),
+          ModelFallbackSetting(
+            provider: _providerFor(
+                _selectedProvider, _status?.ai.providers ?? const []),
+            enabled: _modelFallbackEnabled,
+            shared: true,
+            onChanged: _isSaving
+                ? null
+                : (value) => setState(() => _modelFallbackEnabled = value),
+          ),
+          if (_showOpenAiReasoningEffort) ...[
+            const SizedBox(height: 12),
+            _anchor(
+              SettingsAnchors.credentialsOpenAiReasoningEffort,
+              DropdownButtonFormField<String>(
+                key: const ValueKey('openai-reasoning-effort'),
+                initialValue: _openaiReasoningEffort,
+                decoration: InputDecoration(
+                  labelText: context.l10n.settingsOpenaiReasoningEffort,
+                  helperText: context
+                      .l10n.settingsHowMuchTheModelThinksBeforeAnsweringAuto,
+                  helperMaxLines: 3,
+                  isDense: true,
+                ),
+                items: [
+                  DropdownMenuItem(
+                      value: '', child: Text(context.l10n.settingsAuto)),
+                  DropdownMenuItem(
+                      value: 'none', child: Text(context.l10n.settingsNone)),
+                  DropdownMenuItem(
+                      value: 'minimal',
+                      child: Text(context.l10n.settingsMinimal)),
+                  DropdownMenuItem(
+                      value: 'low', child: Text(context.l10n.settingsLow)),
+                  DropdownMenuItem(
+                      value: 'medium',
+                      child: Text(context.l10n.settingsMedium)),
+                  DropdownMenuItem(
+                      value: 'high', child: Text(context.l10n.settingsHigh)),
+                ],
+                onChanged: (value) =>
+                    setState(() => _openaiReasoningEffort = value ?? ''),
+              ),
+            ),
+          ],
+          if (_localProviderSelected) ...[
+            const SizedBox(height: 12),
+            _anchor(
+              SettingsAnchors.credentialsOpenAiBaseUrl,
+              TextField(
+                key: const ValueKey('local-openai-base-url'),
+                controller: _localBaseUrlController,
+                decoration: InputDecoration(
+                  labelText: context.l10n.settingsServerBaseUrl,
+                  hintText: 'http://llm-host:11434/v1',
+                  helperText: context.l10n
+                      .settingsRequiredYourOpenaiCompatibleServerLlamaCppVllm,
+                  helperMaxLines: 3,
+                  isDense: true,
+                ),
+                keyboardType: TextInputType.url,
+              ),
+            ),
+            const SizedBox(height: 12),
+            _anchor(
+              SettingsAnchors.credentialsOpenAiReasoningEffort,
+              DropdownButtonFormField<String>(
+                key: const ValueKey('local-openai-reasoning-effort'),
+                initialValue: _localReasoningEffort,
+                decoration: InputDecoration(
+                  labelText: context.l10n.settingsReasoningEffort,
+                  helperText: context
+                      .l10n.settingsHowMuchTheModelThinksBeforeAnsweringNone,
+                  helperMaxLines: 3,
+                  isDense: true,
+                ),
+                items: [
+                  DropdownMenuItem(
+                      value: '', child: Text(context.l10n.settingsAuto)),
+                  DropdownMenuItem(
+                      value: 'none', child: Text(context.l10n.settingsNone)),
+                  DropdownMenuItem(
+                      value: 'minimal',
+                      child: Text(context.l10n.settingsMinimal)),
+                  DropdownMenuItem(
+                      value: 'low', child: Text(context.l10n.settingsLow)),
+                  DropdownMenuItem(
+                      value: 'medium',
+                      child: Text(context.l10n.settingsMedium)),
+                  DropdownMenuItem(
+                      value: 'high', child: Text(context.l10n.settingsHigh)),
+                ],
+                onChanged: (value) =>
+                    setState(() => _localReasoningEffort = value ?? ''),
+              ),
+            ),
+            if (_showLocalProxyOptIn) ...[
+              const SizedBox(height: 12),
+              _LocalProxyOptInSection(
+                enabled: _localUseProxy,
+                proxyConfigured:
+                    ref.watch(outboundProxyProvider)?.url.isNotEmpty ?? false,
+                onChanged: _isSaving
+                    ? null
+                    : (value) => setState(() => _localUseProxy = value),
+              ),
+            ],
+          ],
+          const SizedBox(height: 14),
+          _anchor(
+            SettingsAnchors.credentialsHealthCheck,
+            _AIHealthCheckSection(
+              enabled: _healthCheckEnabled,
+              intervalHours: _status?.ai.healthCheckIntervalHours ?? 24,
+              lastCheckedAt: _status?.ai.healthLastCheckedAt,
+              onChanged: _isSaving
+                  ? null
+                  : (value) => setState(
+                        () => _healthCheckEnabled = value,
+                      ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          if (_selectedProvider == 'codex')
+            _SharedCodexPanel(
+              status: ref.watch(
+                adminCodexConnectionStatusProvider,
+              ),
+              onManage: () => _manageSharedOAuth(
+                '/settings/credentials/chatgpt',
+              ),
+            )
+          else if (_selectedProvider == 'grok_oauth')
+            _SharedGrokPanel(
+              status: ref.watch(
+                adminGrokConnectionStatusProvider,
+              ),
+              onManage: () => _manageSharedOAuth(
+                '/settings/credentials/grok',
+              ),
+            )
+          else
+            _SharedApiCostNotice(
+              provider: _providerFor(
+                    _selectedProvider,
+                    _status?.ai.providers ?? const [],
+                  )?.label ??
+                  _selectedProvider,
+              selfHosted: _localProviderSelected,
+            ),
+          const SizedBox(height: 24),
+          _anchor(
+            SettingsAnchors.credentialsAnthropic,
+            CredentialSection(
+              title: context.l10n.settingsAnthropicAi,
+              description:
+                  context.l10n.settingsSharedClaudeApiKeyForIncludedAiUsage,
+              isConfigured: _status?.isConfigured('anthropic_key') ?? false,
+              controller: _anthropicController,
+              hint: context.l10n.settingsAnthropicApiKey,
+              onDelete: () => _deleteCredential('anthropic_key', 'Anthropic'),
+            ),
+          ),
+          if (_status?.ai.providers.isNotEmpty ?? false) ...[
+            const SizedBox(height: 20),
+            _anchor(
+              SettingsAnchors.credentialsOpenAi,
+              CredentialSection(
+                title: context.l10n.settingsOpenaiAi,
+                description:
+                    context.l10n.settingsSharedOpenaiApiKeyForIncludedAiUsage,
+                isConfigured: _status?.isConfigured('openai_key') ?? false,
+                controller: _openAIController,
+                hint: context.l10n.settingsOpenaiApiKey,
+                onDelete: () => _deleteCredential('openai_key', 'OpenAI'),
+              ),
+            ),
+            const SizedBox(height: 20),
+            _anchor(
+              SettingsAnchors.credentialsGemini,
+              CredentialSection(
+                title: context.l10n.settingsGoogleGeminiAi,
+                description:
+                    context.l10n.settingsSharedGeminiApiKeyForIncludedAiUsage,
+                isConfigured: _status?.isConfigured('gemini_key') ?? false,
+                controller: _geminiController,
+                hint: context.l10n.settingsGeminiApiKey,
+                onDelete: () =>
+                    _deleteCredential('gemini_key', 'Google Gemini'),
+              ),
+            ),
+            const SizedBox(height: 20),
+            _anchor(
+              SettingsAnchors.credentialsGrok,
+              CredentialSection(
+                title: context.l10n.settingsXaiGrokAi,
+                description:
+                    context.l10n.settingsSharedXaiApiKeyForIncludedAiUsage,
+                isConfigured: _status?.isConfigured('grok_key') ?? false,
+                controller: _grokController,
+                hint: context.l10n.settingsXaiApiKey,
+                onDelete: () => _deleteCredential('grok_key', 'xAI Grok'),
+              ),
+            ),
+            const SizedBox(height: 20),
+            CredentialSection(
+              title: context.l10n.settingsLocalServerAi,
+              description:
+                  context.l10n.settingsOptionalKeyOrProxyTokenForTheLocal,
+              isConfigured: _status?.isConfigured('local_openai_key') ?? false,
+              controller: _localKeyController,
+              hint: context.l10n.settingsOptionalApiKey,
+              onDelete: () => _deleteCredential(
+                  'local_openai_key', context.l10n.settingsLocalServer),
+            ),
+          ],
+          const SizedBox(height: 32),
+          SizedBox(
+            width: double.infinity,
+            child: save,
+          ),
+        ],
+      );
+
+  Widget _saveButton(FocusNode focus) => ElevatedButton(
+        focusNode: focus,
+        onPressed: _isSaving ? null : _save,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_isSaving) ...[
+              const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                ),
+              ),
+              const SizedBox(width: 9),
+            ],
+            Flexible(
+                child: Text(
+              _isTestingAI
+                  ? context.l10n.settingsTestingSaving
+                  : context.l10n.settingsSave,
+            )),
+          ],
+        ),
+      );
 }
 
 class _AISelectionSection extends StatelessWidget {

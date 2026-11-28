@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../../core/network/backend_client.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../data/discord_notifications_service.dart';
 
@@ -86,6 +87,7 @@ class _DiscordPreferencesScreenState
   }
 
   Future<void> _save() async {
+    if (_busy) return;
     final ids = _ids.text
         .split(RegExp(r'[\s,]+'))
         .where((id) => id.isNotEmpty)
@@ -155,102 +157,122 @@ class _DiscordPreferencesScreenState
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 700),
-              child: ListView(padding: const EdgeInsets.all(20), children: [
-                if (_busy) const LinearProgressIndicator(),
-                Text(context.l10n.settingsGetAPersonalPingInYourServerS),
-                if (admin)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title:
-                        Text(context.l10n.settingsServerDiscordNotifications),
-                    subtitle: Text(context.l10n
-                        .settingsConfigureTheWebhookEventsRolesAndAppearance),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () async {
-                      await context
-                          .push('/settings/discord-notifications/server');
-                      if (mounted) _load();
-                    },
-                  ),
-                if (_error != null)
-                  Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      child: Text(_error!,
-                          style: TextStyle(
-                              color: Theme.of(context).colorScheme.error))),
-                if (_prefs != null) ...[
-                  if (_prefs!.blockedReason != null)
-                    Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        child: Text(_prefs!.blockedReason!)),
-                  SwitchListTile.adaptive(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(context.l10n.settingsMentionMeInDiscord),
-                    value: _enabled,
-                    onChanged: _busy
-                        ? null
-                        : (value) => setState(() => _enabled = value),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _ids,
-                    enabled: !_busy,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    onChanged: (_) => setState(() => _result = null),
-                    decoration: InputDecoration(
-                        labelText: context.l10n.settingsDiscordUserIds,
-                        border: OutlineInputBorder(),
-                        helperText: context.l10n
-                            .settingsSeparateMultipleIdsWithCommasUseIdsNot,
-                        helperMaxLines: 2),
-                  ),
-                  const SizedBox(height: 12),
-                  Text(context.l10n
-                      .settingsInDiscordEnableUserSettingsAdvancedDeveloperMode),
-                  const SizedBox(height: 16),
-                  for (final entry in discordEventLabels.entries)
-                    if (admin || !discordAdminEvents.contains(entry.key))
-                      SwitchListTile.adaptive(
-                        contentPadding: EdgeInsets.zero,
-                        title:
-                            Text(settingsDiscordEventLabel(context, entry.key)),
-                        subtitle: _prefs!.allowedEvents[entry.key] != true
-                            ? Text(context
-                                .l10n.settingsThisEventIsDisabledByTheServer)
-                            : null,
-                        value: _events[entry.key] == true,
-                        onChanged: _busy
-                            ? null
-                            : (value) => setState(() {
-                                  _events = {..._events, entry.key: value};
-                                }),
-                      ),
-                  const SizedBox(height: 12),
-                  Wrap(spacing: 12, runSpacing: 12, children: [
-                    FilledButton(
+              child: SettingsSaveAction(
+                  hasChanges: () =>
+                      _prefs != null && _draft.hasChanges(_values),
+                  button: (focus) => FilledButton(
+                        focusNode: focus,
                         onPressed: _busy ? null : _save,
-                        child: Text(context.l10n.settingsSave)),
-                    OutlinedButton(
-                        onPressed: _busy ||
-                                _draft.hasChanges(_values) ||
-                                _prefs!.blockedReason != null
-                            ? null
-                            : _test,
-                        child: Text(context.l10n.settingsTestMyMentions)),
-                  ]),
-                  const SizedBox(height: 12),
-                  Text(context.l10n
-                      .settingsSaveYourChoicesBeforeTestingTheTestMentions),
-                  if (_result != null)
-                    ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(context.l10n.settingsMessageTestValue1(
-                            (settingsModelLabel(context, _result!.label))
-                                .toString())),
-                        subtitle: Text(_result!.detail)),
-                ],
-              ]),
+                        child: Text(context.l10n.settingsSave),
+                      ),
+                  content: (save) =>
+                      ListView(padding: const EdgeInsets.all(20), children: [
+                        if (_busy) const LinearProgressIndicator(),
+                        Text(
+                            context.l10n.settingsGetAPersonalPingInYourServerS),
+                        if (admin)
+                          ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(context
+                                .l10n.settingsServerDiscordNotifications),
+                            subtitle: Text(context.l10n
+                                .settingsConfigureTheWebhookEventsRolesAndAppearance),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () async {
+                              await context.push(
+                                  '/settings/discord-notifications/server');
+                              if (mounted) _load();
+                            },
+                          ),
+                        if (_error != null)
+                          Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              child: Text(_error!,
+                                  style: TextStyle(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .error))),
+                        if (_prefs != null) ...[
+                          if (_prefs!.blockedReason != null)
+                            Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 12),
+                                child: Text(_prefs!.blockedReason!)),
+                          SwitchListTile.adaptive(
+                            contentPadding: EdgeInsets.zero,
+                            title:
+                                Text(context.l10n.settingsMentionMeInDiscord),
+                            value: _enabled,
+                            onChanged: _busy
+                                ? null
+                                : (value) => setState(() => _enabled = value),
+                          ),
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: _ids,
+                            enabled: !_busy,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            onChanged: (_) => setState(() => _result = null),
+                            decoration: InputDecoration(
+                                labelText: context.l10n.settingsDiscordUserIds,
+                                border: OutlineInputBorder(),
+                                helperText: context.l10n
+                                    .settingsSeparateMultipleIdsWithCommasUseIdsNot,
+                                helperMaxLines: 2),
+                          ),
+                          const SizedBox(height: 12),
+                          Text(context.l10n
+                              .settingsInDiscordEnableUserSettingsAdvancedDeveloperMode),
+                          const SizedBox(height: 16),
+                          for (final entry in discordEventLabels.entries)
+                            if (admin ||
+                                !discordAdminEvents.contains(entry.key))
+                              SwitchListTile.adaptive(
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(settingsDiscordEventLabel(
+                                    context, entry.key)),
+                                subtitle: _prefs!.allowedEvents[entry.key] !=
+                                        true
+                                    ? Text(context.l10n
+                                        .settingsThisEventIsDisabledByTheServer)
+                                    : null,
+                                value: _events[entry.key] == true,
+                                onChanged: _busy
+                                    ? null
+                                    : (value) => setState(() {
+                                          _events = {
+                                            ..._events,
+                                            entry.key: value
+                                          };
+                                        }),
+                              ),
+                          const SizedBox(height: 12),
+                          Wrap(spacing: 12, runSpacing: 12, children: [
+                            save,
+                            OutlinedButton(
+                                onPressed: _busy ||
+                                        _draft.hasChanges(_values) ||
+                                        _prefs!.blockedReason != null
+                                    ? null
+                                    : _test,
+                                child:
+                                    Text(context.l10n.settingsTestMyMentions)),
+                          ]),
+                          const SizedBox(height: 12),
+                          Text(context.l10n
+                              .settingsSaveYourChoicesBeforeTestingTheTestMentions),
+                          if (_result != null)
+                            ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(context.l10n
+                                    .settingsMessageTestValue1(
+                                        (settingsModelLabel(
+                                                context, _result!.label))
+                                            .toString())),
+                                subtitle: Text(_result!.detail)),
+                        ],
+                      ])),
             )),
       ),
     );

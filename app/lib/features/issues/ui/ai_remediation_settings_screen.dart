@@ -10,6 +10,7 @@ import '../../../core/network/backend_client.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/settings_highlight.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../settings/data/credentials_service.dart';
 import '../../settings/settings_anchors.dart';
 import '../data/issue_models.dart';
@@ -206,7 +207,17 @@ class _AiRemediationSettingsScreenState
                         ),
                       ),
                     )
-                  : _buildBody(_edited!)),
+                  : SettingsSaveAction(
+                      hasChanges: () => _draft.hasChanges(_draftValues),
+                      edits: _customModelController,
+                      button: (focus) => SettingsSaveButton(
+                        focusNode: focus,
+                        label: context.l10n.opsSave,
+                        saving: _saving,
+                        onPressed: _save,
+                      ),
+                      content: (save) => _buildBody(_edited!, save),
+                    )),
     );
   }
 
@@ -217,7 +228,7 @@ class _AiRemediationSettingsScreenState
         child: child,
       );
 
-  Widget _buildBody(RemediationSettings s) {
+  Widget _buildBody(RemediationSettings s, Widget save) {
     return ListView(
       // Build every child while a settings-search highlight needs to find
       // its anchor (see SettingsHighlight).
@@ -576,24 +587,7 @@ class _AiRemediationSettingsScreenState
           padding: const EdgeInsets.fromLTRB(16, 24, 16, 16),
           child: SizedBox(
             width: double.infinity,
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.accent,
-                foregroundColor: AppTheme.onAccent,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              onPressed: _saving ? null : _save,
-              child: _saving
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        color: AppTheme.onAccent,
-                        strokeWidth: 2,
-                      ),
-                    )
-                  : Text(context.l10n.opsSave),
-            ),
+            child: save,
           ),
         ),
       ],

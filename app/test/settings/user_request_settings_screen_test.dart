@@ -227,12 +227,65 @@ void main() {
         isEmpty);
   });
 
+  testWidgets(
+      'a policy-only edit can retry a later failure without writing the policy twice',
+      (tester) async {
+    adapter = _FakeAdapter(policy: {
+      'max_movie_rating': 'G',
+      'max_tv_rating': 'TV-G',
+      'rating_region': 'US',
+      'block_unrated': true,
+      'blocked_movie_genres': [],
+      'blocked_tv_genres': [],
+    })
+      ..failSettings = true;
+    await pumpScreen(tester);
+    tester.view.physicalSize = const Size(390, 700);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(SwitchListTile).first);
+    await tester.pumpAndSettle();
+    final submit = find.widgetWithText(ElevatedButton, 'Save').hitTestable();
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ElevatedButton, 'Save'), findsOneWidget);
+    adapter.failSettings = false;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(adapter.requests.where((r) => r.method == 'DELETE'), hasLength(1));
+    expect(
+        adapter.requests.where(
+            (r) => r.method == 'PUT' && r.path.endsWith('/request-settings')),
+        hasLength(2));
+    expect(submit, findsNothing);
+  });
+
   testWidgets('a server without kids accounts hides the section',
       (tester) async {
     adapter = _FakeAdapter(certifications: null);
     await pumpScreen(tester);
     expect(find.text('Kids account'), findsNothing);
     expect(find.text('Require approval'), findsOneWidget);
+  });
+
+  testWidgets(
+      'an incomplete kids rating scheme keeps the reachable Save disabled',
+      (tester) async {
+    adapter = _FakeAdapter(certifications: {
+      ..._usCatalog,
+      'tv': {'US': []}
+    });
+    await pumpScreen(tester);
+    tester.view.physicalSize = const Size(390, 700);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(SwitchListTile).first);
+    await tester.pumpAndSettle();
+    final save = find.widgetWithText(ElevatedButton, 'Save');
+    expect(save, findsOneWidget);
+    expect(tester.getRect(save).bottom, inInclusiveRange(640, 700));
+    expect(tester.widget<ElevatedButton>(save).onPressed, isNull);
+    expect(adapter.requests.where((r) => r.method != 'GET'), isEmpty);
   });
 
   testWidgets('an admin target never shows the section', (tester) async {
@@ -328,6 +381,7 @@ class _FakeAuthNotifier extends AuthNotifier {
 }
 
 class _FakeAdapter implements HttpClientAdapter {
+  bool failSettings = false;
   final Map<String, List<String>> grants;
   final Map<String, String> preferences;
   final List<({String method, String path, dynamic body})> requests = [];
@@ -410,6 +464,10 @@ class _FakeAdapter implements HttpClientAdapter {
           {'iso_3166_1': 'GB', 'english_name': 'United Kingdom'},
         ],
       };
+    } else if (failSettings &&
+        path.endsWith('/request-settings') &&
+        options.method == 'PUT') {
+      status = 503;
     } else if (path.endsWith('/request-settings') && options.method == 'GET') {
       response = path.contains('/users/')
           ? <String, dynamic>{}

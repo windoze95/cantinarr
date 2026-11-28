@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:cantinarr/core/models/backend_connection.dart';
 import 'package:cantinarr/core/models/user_profile.dart';
+import 'package:cantinarr/core/widgets/unsaved_changes_guard.dart';
 import 'package:cantinarr/core/network/backend_client.dart';
 import 'package:cantinarr/features/auth/data/auth_service.dart';
 import 'package:cantinarr/features/auth/logic/auth_provider.dart';
@@ -38,6 +39,7 @@ class _FakeAdapter implements HttpClientAdapter {
   final int plexBeginStatus;
   final bool mediaAccessError;
   final Duration detailDelay;
+  final accounts = <Map<String, dynamic>>[];
   Map<String, dynamic> mediaAccess = {
     'default_library_ids': ['books'],
     'user_ids': [1, 2],
@@ -93,7 +95,7 @@ class _FakeAdapter implements HttpClientAdapter {
       }
       response = mediaAccess;
     } else if (path == '/api/admin/media-servers/accounts') {
-      response = [];
+      response = accounts;
     } else if (path.endsWith('/grant-users')) {
       response = grants;
     } else if (options.method == 'GET' && path.endsWith('/users')) {
@@ -754,6 +756,39 @@ void main() {
     expect(adapter.requests.where((r) => r.method == 'PUT'), isEmpty);
     expect(find.text('Load the library assignments before saving.'),
         findsOneWidget);
+  });
+
+  testWidgets('an imported ABS user can undo opting into managed libraries',
+      (tester) async {
+    final adapter = _FakeAdapter(instances: [
+      {..._homeJellyfin, 'id': 'abs', 'service_type': 'audiobookshelf'}
+    ])
+      ..accounts.add(
+          {'instance_id': 'abs', 'user_id': 1, 'created_by_cantinarr': false});
+    await _pumpEdit(tester,
+        adapter: adapter,
+        management: true,
+        users: [_user(1, 'Viewer')],
+        screen: const InstanceEditScreen(
+            instanceId: 'abs', initialServiceType: 'audiobookshelf'));
+    final section = find.byKey(const ValueKey('abs-libraries-1'));
+    final picker = find.descendant(
+        of: section, matching: find.byType(DropdownButton<String>));
+    final guard =
+        tester.widget<UnsavedChangesGuard>(find.byType(UnsavedChangesGuard));
+    expect(guard.hasChanges(), isFalse);
+    await tester.ensureVisible(picker);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Use server default').last);
+    await tester.pumpAndSettle();
+    expect(guard.hasChanges(), isTrue);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Keep current ABS libraries').last);
+    await tester.pumpAndSettle();
+    expect(guard.hasChanges(), isFalse);
+    expect(adapter.requests.where((r) => r.method == 'PUT'), isEmpty);
   });
 
   testWidgets(

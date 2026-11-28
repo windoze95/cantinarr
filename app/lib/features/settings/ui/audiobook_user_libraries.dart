@@ -12,6 +12,7 @@ class AudiobookUserLibraries extends StatelessWidget {
   final List<MediaServerLibrary> libraries;
   final Set<String> defaultLibraryIds;
   final bool keepExisting;
+  final VoidCallback? onKeepExisting;
   final bool enabled;
   final String? unavailableReason;
   final ValueChanged<AudiobookLibraryPolicy> onChanged;
@@ -23,6 +24,7 @@ class AudiobookUserLibraries extends StatelessWidget {
       required this.defaultLibraryIds,
       required this.onChanged,
       this.keepExisting = false,
+      this.onKeepExisting,
       this.enabled = true,
       this.unavailableReason});
 
@@ -57,7 +59,7 @@ class AudiobookUserLibraries extends StatelessWidget {
                   value: mode,
                   isExpanded: true,
                   items: [
-                    if (keepExisting)
+                    if (keepExisting || onKeepExisting != null)
                       DropdownMenuItem(
                           value: 'keep',
                           child: Text(
@@ -73,7 +75,11 @@ class AudiobookUserLibraries extends StatelessWidget {
                         child: Text(context.l10n.settingsChooseLibraries)),
                   ],
                   onChanged: (value) {
-                    if (value == null || value == 'keep') return;
+                    if (value == null) return;
+                    if (value == 'keep') {
+                      onKeepExisting?.call();
+                      return;
+                    }
                     onChanged(AudiobookLibraryPolicy(
                         mode: value,
                         libraryIds: value == 'selected'

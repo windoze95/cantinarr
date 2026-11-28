@@ -9,6 +9,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/settings_highlight.dart';
 import '../../../core/widgets/status_pill.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../../discover/logic/discovery_access.dart';
 import '../data/credentials_service.dart';
@@ -49,6 +50,11 @@ class _DiscoverySettingsScreenState
   bool _isLoading = true;
   String? _error;
   bool _saving = false;
+  // A stored credential must not be sent again if the settings write or
+  // capability reload fails. Keep Save available to finish those steps.
+  bool _refreshAfterCredentials = false;
+  bool _hasChanges() =>
+      _refreshAfterCredentials || _draft.hasChanges(_draftValues);
 
   final _tmdbController = TextEditingController();
   final _traktIdController = TextEditingController();
@@ -121,6 +127,8 @@ class _DiscoverySettingsScreenState
       }
       if (creds.isNotEmpty) {
         await _credentialsService.update(creds);
+        if (!mounted) return;
+        _refreshAfterCredentials = true;
         _tmdbController.clear();
         _traktIdController.clear();
         // Capability flags (services.tmdb/trakt) live in /api/config.
@@ -130,12 +138,13 @@ class _DiscoverySettingsScreenState
       if (!mounted) return;
       _edited = saved;
       _draft.markSaved(_draftValues);
-      final refreshed = creds.isEmpty ? null : await _reloadAfterCreds();
+      final refreshed =
+          _refreshAfterCredentials ? await _reloadAfterCreds() : null;
       if (!mounted) return;
       setState(() {
         _edited = refreshed ?? saved;
+        _refreshAfterCredentials = false;
         _draft.markSaved(_draftValues);
-        _saving = false;
       });
       try {
         await ref.read(authProvider.notifier).refreshConfig();
@@ -146,10 +155,11 @@ class _DiscoverySettingsScreenState
       );
     } catch (e) {
       if (!mounted) return;
-      setState(() => _saving = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(_friendlyError(e))),
       );
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -217,7 +227,7 @@ class _DiscoverySettingsScreenState
 
   @override
   Widget build(BuildContext context) => UnsavedChangesGuard(
-        hasChanges: () => _draft.hasChanges(_draftValues),
+        hasChanges: _hasChanges,
         isSaving: _saving,
         child: _buildPage(context),
       );
@@ -248,7 +258,19 @@ class _DiscoverySettingsScreenState
                       ),
                     ),
                   )
-                : _buildBody(_edited!),
+                : SettingsSaveAction(
+                    hasChanges: _hasChanges,
+                    edits:
+                        Listenable.merge([_tmdbController, _traktIdController]),
+                    button: (focus) => SettingsSaveButton(
+                      key: const Key('discovery-save'),
+                      focusNode: focus,
+                      label: context.l10n.settingsSave,
+                      saving: _saving,
+                      onPressed: _save,
+                    ),
+                    content: (save) => _buildBody(_edited!, save),
+                  ),
       ),
     );
   }
@@ -306,7 +328,7 @@ class _DiscoverySettingsScreenState
     );
   }
 
-  Widget _buildBody(DiscoverySettings edited) {
+  Widget _buildBody(DiscoverySettings edited, Widget save) {
     return ListView(
       // Build every child while a settings-search highlight needs to find
       // its anchor (see SettingsHighlight).
@@ -449,25 +471,7 @@ class _DiscoverySettingsScreenState
           padding: const EdgeInsets.fromLTRB(16, 24, 16, 16),
           child: SizedBox(
             width: double.infinity,
-            child: ElevatedButton(
-              key: const Key('discovery-save'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.accent,
-                foregroundColor: AppTheme.onAccent,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              onPressed: _saving ? null : _save,
-              child: _saving
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        color: AppTheme.onAccent,
-                        strokeWidth: 2,
-                      ),
-                    )
-                  : Text(context.l10n.settingsSave),
-            ),
+            child: save,
           ),
         ),
       ],

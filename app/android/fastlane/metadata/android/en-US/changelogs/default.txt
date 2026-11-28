@@ -1,14 +1,15 @@
-Play Sun and alternate icons.
+Play Sun and other icons.
 French UI and metadata.
 Account imports and links.
 AI model fallback.
-Library and household access.
-Missing episodes, season follows, extra copies.
+Household library access.
+Missing episodes, follows, extra copies.
 Only my requests alerts.
-Back to Discover; clearer title status.
-Sign-in defaults to HTTPS.
+Back to Discover; clearer status.
+HTTPS sign-in by default.
 Account-scoped artwork.
 Re-search expired Grabs.
-Verify reviewed Sonarr imports.
-Add a format for one book.
+Verify Sonarr imports.
+Add one book format.
 Stuck download alerts without AI.
+Save settings without scrolling.

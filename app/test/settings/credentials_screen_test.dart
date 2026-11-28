@@ -340,6 +340,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('local-openai-base-url')), findsOneWidget);
+    await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('local-openai-reasoning-effort')), 160,
+        scrollable: find.byType(Scrollable).first);
     expect(find.byKey(const ValueKey('local-openai-reasoning-effort')),
         findsOneWidget);
     // No catalog: the model picker collapses to the custom-model field.
