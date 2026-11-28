@@ -10,23 +10,29 @@ import (
 func loadRequestAlert(db reader, id int64) (requestAlert, error) {
 	a := requestAlert{}
 	a.Subject.RequestID = id
-	err := db.QueryRow(`SELECT r.title,r.media_type,u.username,r.user_id,COALESCE(r.book_format,''),r.tmdb_id,COALESCE(r.foreign_id,''),COALESCE(r.instance_id,''),COALESCE(i.name,'') FROM request_log r JOIN users u ON u.id=r.user_id LEFT JOIN service_instances i ON i.id=r.instance_id WHERE r.id=?`, id).Scan(&a.Title, &a.MediaType, &a.Username, &a.UserID, &a.BookFormat, &a.Subject.TmdbID, &a.Subject.ForeignID, &a.Subject.InstanceID, &a.Subject.Library)
+	err := db.QueryRow(`SELECT r.title,r.media_type,u.username,r.user_id,COALESCE(r.book_format,''),r.tmdb_id,COALESCE(r.tvdb_id,0),COALESCE(r.foreign_id,''),COALESCE(r.instance_id,''),COALESCE(i.name,'') FROM request_log r JOIN users u ON u.id=r.user_id LEFT JOIN service_instances i ON i.id=r.instance_id WHERE r.id=?`, id).Scan(&a.Title, &a.MediaType, &a.Username, &a.UserID, &a.BookFormat, &a.Subject.TmdbID, &a.TvdbID, &a.Subject.ForeignID, &a.Subject.InstanceID, &a.Subject.Library)
 	a.Subject.Title, a.Subject.MediaType = a.Title, a.MediaType
 	return a, err
 }
 
+// queueEvent records one row for every enabled destination that selected it.
 func (s *Service) queueEvent(key string, a requestAlert) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	c, err := s.readConfig(tx)
-	if err != nil || !c.Enabled || !c.Events[eventKind(a)] {
-		return err
-	}
-	if err = s.insertEvent(tx, c, key, a, s.now().Unix()); err != nil {
-		return err
+	for _, destination := range destinations {
+		c, err := s.readDestination(tx, destination)
+		if err != nil {
+			return err
+		}
+		if !c.Enabled || !c.Events[eventKind(a)] {
+			continue
+		}
+		if err = s.insertEvent(tx, c, key, a, s.now().Unix()); err != nil {
+			return err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return err
@@ -47,7 +53,7 @@ func (s *Service) insertEvent(tx *sql.Tx, c configuration, key string, a request
 	if a.Subject.RequestID > 0 && a.Kind != RequestAvailable {
 		requestID = a.Subject.RequestID
 	}
-	_, err = tx.Exec(`INSERT INTO discord_notifications(request_id,event_key,revision,payload,created_at,updated_at,next_attempt_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING`, requestID, key, c.Revision, string(payload), s.now().Unix(), s.now().Unix(), max(due, c.NotBefore))
+	_, err = tx.Exec(`INSERT INTO discord_notifications(request_id,event_key,revision,payload,created_at,updated_at,next_attempt_at,destination) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING`, requestID, eventKey(c.destination, key), c.Revision, string(payload), s.now().Unix(), s.now().Unix(), max(due, c.NotBefore), c.destination)
 	return err
 }
 
@@ -56,9 +62,9 @@ func (s *Service) recordError(err error) {
 		return
 	}
 	s.errorMu.Lock()
-	s.enqueueError = "A Discord event could not be queued. Check the server's database and logs."
+	s.enqueueError = "A notification event could not be queued. Check the server's database and logs."
 	s.errorMu.Unlock()
-	slog.Error("Discord event could not be queued")
+	slog.Error("Notification event could not be queued")
 }
 
 // NotifyUser consumes committed request transitions from the existing fan-out.

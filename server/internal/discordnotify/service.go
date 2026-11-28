@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -17,15 +16,23 @@ import (
 
 const settingsKey = "discord_notifications"
 
+// configuration is one destination's encrypted settings. A Telegram topic is
+// ThreadID and its poster switch EmbedPoster; a generic webhook URL is Webhook.
 type configuration struct {
 	Options
 	IncludeAutoApproved bool   `json:"include_auto_approved"`
 	Enabled             bool   `json:"enabled"`
 	Webhook             string `json:"webhook_url"`
+	BotToken            string `json:"bot_token,omitempty"`
+	ChatID              string `json:"chat_id,omitempty"`
+	Silent              bool   `json:"silent,omitempty"`
+	Secret              string `json:"signing_secret,omitempty"`
+	UseProxy            bool   `json:"use_proxy,omitempty"`
 	Revision            int64  `json:"revision"`
 	NotBefore           int64  `json:"not_before"`
 	AvailabilityEpoch   int64  `json:"availability_epoch"`
 	AvailabilityFloor   int64  `json:"availability_floor"`
+	destination         string
 }
 
 type Settings struct {
@@ -74,43 +81,47 @@ func (s *Service) WakeAvailability() {
 type reader interface{ QueryRow(string, ...any) *sql.Row }
 
 func (s *Service) readConfig(db reader) (configuration, error) {
-	var c configuration
+	return s.readDestination(db, destinationDiscord)
+}
+
+func (s *Service) readDestination(db reader, destination string) (configuration, error) {
+	c := configuration{destination: destination}
+	name := destinationNames[destination]
 	var stored string
-	err := db.QueryRow("SELECT value FROM settings WHERE key=?", settingsKey).Scan(&stored)
+	err := db.QueryRow("SELECT value FROM settings WHERE key=?", settingsKeys[destination]).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.defaults()
-		return c, nil
+		err = s.readGeneration(db, &c)
+		return c, err
 	}
 	if err != nil || s.cipher == nil || !secrets.IsEncrypted(stored) {
-		return c, errors.New("the Discord settings could not be read")
+		return c, fmt.Errorf("the %s settings could not be read", name)
 	}
 	plain, err := s.cipher.Decrypt(stored)
 	if err != nil || json.Unmarshal([]byte(plain), &c) != nil {
-		return configuration{}, errors.New("the Discord settings could not be decrypted")
+		return configuration{}, fmt.Errorf("the %s settings could not be decrypted", name)
 	}
-	if c.Webhook != "" {
-		c.Webhook, err = normalizeWebhook(c.Webhook)
-		if err != nil {
-			return configuration{}, err
-		}
+	if err = c.normalize(); err != nil {
+		return configuration{}, err
 	}
-	if c.Enabled && c.Webhook == "" {
-		return configuration{}, errors.New("the Discord webhook is missing")
+	if c.Enabled && !c.hasTarget() {
+		return configuration{}, fmt.Errorf("the %s destination is missing", name)
 	}
 	c.defaults()
-	return c, nil
+	err = s.readGeneration(db, &c)
+	return c, err
 }
 
 func (s *Service) writeConfig(tx *sql.Tx, c configuration) error {
 	if s.cipher == nil {
-		return errors.New("encryption is required to save the Discord webhook")
+		return fmt.Errorf("encryption is required to save the %s destination", destinationNames[c.destination])
 	}
 	plain, _ := json.Marshal(c)
 	stored, err := s.cipher.Encrypt(string(plain))
 	if err != nil {
-		return errors.New("the Discord settings could not be encrypted")
+		return fmt.Errorf("the %s settings could not be encrypted", destinationNames[c.destination])
 	}
-	_, err = tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", settingsKey, stored)
+	_, err = tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", settingsKeys[c.destination], stored)
 	return err
 }
 
@@ -119,32 +130,9 @@ func (s *Service) Get() (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
-	out := Settings{Options: c.Options, Enabled: c.Enabled, IncludeAutoApproved: c.IncludeAutoApproved, HasWebhook: c.Webhook != "", Recent: []Delivery{}}
-	rows, err := s.db.Query(`SELECT COALESCE(request_id,0),status,detail,attempts,updated_at,next_attempt_at,payload FROM discord_notifications ORDER BY id DESC LIMIT 20`)
-	if err != nil {
-		return out, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var d Delivery
-		var payload string
-		if err := rows.Scan(&d.RequestID, &d.Status, &d.Detail, &d.Attempts, &d.UpdatedAt, &d.NextAttemptAt, &payload); err != nil {
-			return out, err
-		}
-		var a requestAlert
-		if json.Unmarshal([]byte(payload), &a) == nil {
-			d.Event = eventKind(a)
-			d.IssueID = a.IssueID
-		}
-		out.Recent = append(out.Recent, d)
-	}
-	s.errorMu.Lock()
-	out.Error = s.enqueueError
-	if out.Error == "" {
-		out.Error = s.availabilityError
-	}
-	s.errorMu.Unlock()
-	return out, rows.Err()
+	out := Settings{Options: c.Options, Enabled: c.Enabled, IncludeAutoApproved: c.IncludeAutoApproved, HasWebhook: c.Webhook != ""}
+	out.Recent, out.Error, err = s.deliveries(destinationDiscord)
+	return out, err
 }
 
 // Save preserves the write-only URL when omitted/blank. Remove is explicit.
@@ -153,67 +141,19 @@ func (s *Service) Save(enabled bool, webhook string, remove bool, includeAutoApp
 }
 
 func (s *Service) SaveUpdate(u Update, remove bool) error {
-	s.deliveryMu.Lock()
-	defer s.deliveryMu.Unlock()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	c, err := s.readConfig(tx)
-	if err != nil {
-		return err
-	}
-	previous := c
-	previous.Events = maps.Clone(c.Events)
-	if err := c.apply(u); err != nil {
-		return err
-	}
-	enabled, webhook := u.Enabled, u.Webhook
-	if remove {
-		c.Webhook = ""
-		enabled = false
-	} else if webhook != "" {
-		c.Webhook, err = normalizeWebhook(webhook)
-		if err != nil {
+	return s.save(destinationDiscord, remove, func(c *configuration) error {
+		if err := c.apply(u); err != nil {
 			return err
 		}
-	}
-	if enabled && c.Webhook == "" {
-		return errors.New("add a webhook before enabling Discord notifications")
-	}
-	c.Enabled = enabled
-	if previous.Enabled != c.Enabled || previous.Webhook != c.Webhook || previous.ThreadID != c.ThreadID {
-		c.Revision++
-		if previous.Webhook != c.Webhook {
-			c.NotBefore = 0
+		if !remove && u.Webhook != "" {
+			c.Webhook = u.Webhook
+			if err := c.normalize(); err != nil {
+				return err
+			}
 		}
-		if _, err = tx.Exec(`UPDATE discord_notifications SET status='cancelled',detail='Cancelled because the Discord configuration changed.',next_attempt_at=0,updated_at=? WHERE status='pending'`, s.now().Unix()); err != nil {
-			return err
-		}
-	}
-	for _, kind := range EventKinds {
-		if c.Events[kind] {
-			continue
-		}
-		if _, err = tx.Exec(`UPDATE discord_notifications SET status='cancelled',detail='This event category was turned off.',next_attempt_at=0,updated_at=? WHERE status='pending' AND COALESCE(json_extract(payload,'$.kind'),CASE WHEN json_extract(payload,'$.requires_approval')=1 THEN 'request_pending' ELSE 'request_auto_approved' END)=?`, s.now().Unix(), kind); err != nil {
-			return err
-		}
-	}
-	if c.Enabled && c.Events[RequestAvailable] && (!previous.Enabled || !previous.Events[RequestAvailable] || previous.Webhook != c.Webhook || previous.ThreadID != c.ThreadID) {
-		c.AvailabilityEpoch++
-		if err = tx.QueryRow(`SELECT COALESCE(MAX(id),0) FROM request_log`).Scan(&c.AvailabilityFloor); err != nil {
-			return err
-		}
-	}
-	if err = s.writeConfig(tx, c); err != nil {
-		return err
-	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	s.WakeAvailability()
-	return nil
+		c.Enabled = u.Enabled
+		return nil
+	})
 }
 
 // RequestCreated is called only after a genuinely new request was saved.
@@ -224,47 +164,21 @@ func (s *Service) RequestCreated(id int64, approval bool) {
 		s.errorMu.Lock()
 		s.enqueueError = "A request alert could not be queued. Check the server's database and logs."
 		s.errorMu.Unlock()
-		slog.Error("Discord request alert could not be queued", "request_id", id)
+		slog.Error("Request alert could not be queued", "request_id", id)
 	}
 }
 
 func (s *Service) enqueue(id int64, approval bool) error {
-	tx, err := s.db.Begin()
+	a, err := loadRequestAlert(s.db, id)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	c, err := s.readConfig(tx)
-	if err != nil {
-		return err
-	}
-	kind := RequestAutoApproved
+	a.Kind, a.RequiresApproval = RequestAutoApproved, approval
 	if approval {
-		kind = RequestPending
+		a.Kind = RequestPending
 	}
-	if !c.Enabled || !c.Events[kind] {
-		return nil
-	}
-	a, err := loadRequestAlert(tx, id)
-	if err != nil {
-		return err
-	}
-	a.Kind, a.RequiresApproval = kind, approval
 	a.ActorID = a.UserID
-	data, _ := json.Marshal(a)
-	now := s.now().Unix()
-	_, err = tx.Exec(`INSERT INTO discord_notifications(request_id,event_key,revision,payload,status,created_at,updated_at,next_attempt_at) VALUES(?,?,?,?,'pending',?,?,?) ON CONFLICT(event_key) DO NOTHING`, id, fmt.Sprintf("created:%d", id), c.Revision, string(data), now, now, max(now, c.NotBefore))
-	if err != nil {
-		return err
-	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
-	return nil
+	return s.queueEvent(fmt.Sprintf("created:%d", id), a)
 }
 
 func (s *Service) Start(ctx context.Context) {
@@ -298,11 +212,24 @@ func (s *Service) deliverOne(ctx context.Context) error {
 	if _, err := s.db.Exec(`UPDATE discord_notifications SET status='unconfirmed',detail='Delivery was interrupted and could not be confirmed; it will not be sent again automatically.',updated_at=?,next_attempt_at=0 WHERE status='sending' AND updated_at<=?`, now, now-30); err != nil {
 		return err
 	}
-	c, err := s.readConfig(s.db)
+	// One sender takes turns: each destination sends at most one post per pass,
+	// so a backlog or cooldown at one never holds up another.
+	var failure error
+	for _, destination := range destinations {
+		if err := s.deliverNext(ctx, destination, now); err != nil {
+			failure = err
+		}
+	}
+	return failure
+}
+
+func (s *Service) deliverNext(ctx context.Context, destination string, now int64) error {
+	c, err := s.readDestination(s.db, destination)
 	if err != nil || !c.Enabled {
 		return err
 	}
-	if _, err = s.db.Exec(`UPDATE discord_notifications SET status='failed',detail='The Discord delivery retry limit was reached.',updated_at=?,next_attempt_at=0 WHERE status='pending' AND (attempts>=5 OR created_at<=?)`, now, now-86400); err != nil {
+	limit := fmt.Sprintf("The %s delivery retry limit was reached.", destinationNames[destination])
+	if _, err = s.db.Exec(`UPDATE discord_notifications SET status='failed',detail=?,updated_at=?,next_attempt_at=0 WHERE status='pending' AND destination=? AND (attempts>=5 OR created_at<=?)`, limit, now, destination, now-86400); err != nil {
 		return err
 	}
 	if now < c.NotBefore {
@@ -312,7 +239,7 @@ func (s *Service) deliverOne(ctx context.Context) error {
 	var attempts int
 	var payload string
 	// Claim atomically; UPDATE RETURNING prevents two workers sending a row.
-	err = s.db.QueryRow(`UPDATE discord_notifications SET status='sending',attempts=attempts+1,updated_at=?,next_attempt_at=0 WHERE id=(SELECT id FROM discord_notifications WHERE status='pending' AND revision=? AND next_attempt_at<=? ORDER BY id LIMIT 1) AND status='pending' RETURNING id,payload,attempts,created_at,COALESCE(request_id,0)`, now, c.Revision, now).Scan(&id, &payload, &attempts, &created, &requestID)
+	err = s.db.QueryRow(`UPDATE discord_notifications SET status='sending',attempts=attempts+1,updated_at=?,next_attempt_at=0 WHERE id=(SELECT id FROM discord_notifications WHERE status='pending' AND destination=? AND revision=? AND next_attempt_at<=? ORDER BY id LIMIT 1) AND status='pending' RETURNING id,payload,attempts,created_at,COALESCE(request_id,0)`, now, destination, c.Revision, now).Scan(&id, &payload, &attempts, &created, &requestID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -343,6 +270,8 @@ func (s *Service) deliverOne(ctx context.Context) error {
 			attempts--
 		} else if payload == nil {
 			result = sendResult{Status: "cancelled", Detail: "The notification no longer has an eligible request or recipient."}
+		} else if destination != destinationDiscord {
+			result = s.post(ctx, c, payload, fmt.Sprintf("msg_%d_%d", created, id), created)
 		} else {
 			ids := payload["allowed_mentions"].(map[string]any)["users"].([]string)
 			if len(ids) > 75 {
@@ -356,12 +285,12 @@ func (s *Service) deliverOne(ctx context.Context) error {
 		next = retryAt(s.now(), result.RetryAfter)
 		if attempts >= 5 || next >= created+86400 {
 			result.Status = "failed"
-			result.Detail = "The Discord delivery retry limit was reached."
+			result.Detail = limit
 		}
 		// Persist the destination-wide cooldown, including when this event
 		// exhausts its own budget. Later requests must respect the same limit.
 		if !preflight {
-			if err = s.cooldown(c.Webhook, next); err != nil {
+			if err = s.cooldown(c, next); err != nil {
 				return err
 			}
 		}
@@ -395,17 +324,27 @@ func (s *Service) splitMentions(c configuration, id int64, a requestAlert, ids [
 	return tx.Commit()
 }
 
-func (s *Service) cooldown(webhook string, until int64) error {
+// post sends one rendered message to Telegram or a generic webhook. A webhook
+// carries the event time, not the send time, so a retry repeats the same body.
+func (s *Service) post(ctx context.Context, c configuration, payload map[string]any, id string, at int64) sendResult {
+	if c.destination == destinationTelegram {
+		return sendTelegram(ctx, s.client, c, payload)
+	}
+	payload["timestamp"] = time.Unix(at, 0).UTC().Format(time.RFC3339)
+	return sendWebhook(ctx, c, id, payload, s.now())
+}
+
+func (s *Service) cooldown(limited configuration, until int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	c, err := s.readConfig(tx)
+	c, err := s.readDestination(tx, limited.destination)
 	if err != nil {
 		return err
 	}
-	if c.Webhook == webhook {
+	if c.credential() == limited.credential() {
 		c.NotBefore = max(c.NotBefore, until)
 		if err = s.writeConfig(tx, c); err != nil {
 			return err
@@ -445,7 +384,7 @@ func (s *Service) TestUpdate(ctx context.Context, u Update) (Delivery, error) {
 	if result.Status == "pending" {
 		d.NextAttemptAt = retryAt(s.now(), result.RetryAfter)
 		if webhook == savedWebhook {
-			err = s.cooldown(webhook, d.NextAttemptAt)
+			err = s.cooldown(c, d.NextAttemptAt)
 		}
 	}
 	return d, err

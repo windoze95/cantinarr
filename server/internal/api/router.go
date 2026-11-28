@@ -262,6 +262,16 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Delete("/discord-notifications", discordHandler)
 			discordTestLimiter := auth.NewRateLimiter(3, time.Minute)
 			r.With(auth.RequirePermission(auth.PermissionCredentialsManage), discordTestLimiter.Middleware).Post("/discord-notifications/test", discordHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Get("/telegram-notifications", discordNotifications.TelegramHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Put("/telegram-notifications", discordNotifications.TelegramHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Delete("/telegram-notifications", discordNotifications.TelegramHandler)
+			telegramTestLimiter := auth.NewRateLimiter(3, time.Minute)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage), telegramTestLimiter.Middleware).Post("/telegram-notifications/test", discordNotifications.TelegramHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Get("/webhook-notifications", discordNotifications.WebhookHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Put("/webhook-notifications", discordNotifications.WebhookHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Delete("/webhook-notifications", discordNotifications.WebhookHandler)
+			webhookTestLimiter := auth.NewRateLimiter(3, time.Minute)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage), webhookTestLimiter.Middleware).Post("/webhook-notifications/test", discordNotifications.WebhookHandler)
 			r.With(auth.RequirePermission(auth.PermissionUsersManage)).Post("/connect-token", authHandler.HandleCreateConnectToken)
 			// The origin invite/passkey links are built from. Lives beside
 			// connect-token because that is the surface it exists for.

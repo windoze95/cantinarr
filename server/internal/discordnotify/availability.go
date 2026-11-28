@@ -39,10 +39,12 @@ func (s *Service) observeAvailability(ctx context.Context) {
 func (s *Service) scanAvailability(ctx context.Context) error {
 	s.observationMu.Lock()
 	defer s.observationMu.Unlock()
-	c, err := s.readConfig(s.db)
-	if err != nil || !c.Enabled || !c.Events[RequestAvailable] || s.source == nil {
+	// One observer serves every destination that posts availability.
+	watching, err := s.watching(s.db)
+	if err != nil || len(watching) == 0 || s.source == nil {
 		return err
 	}
+	c := watching[0]
 	// Movie/album and completed book receipts never owe another availability
 	// event. TV stays observed because requested seasons can gain new episodes;
 	// its observation key can skip a recently completed full read.
@@ -120,10 +122,11 @@ func (s *Service) recordAvailability(observed configuration, id int64, snapshot 
 		return err
 	}
 	defer tx.Rollback()
-	c, err := s.readConfig(tx)
-	if err != nil || !c.Enabled || !c.Events[RequestAvailable] || c.AvailabilityEpoch != observed.AvailabilityEpoch {
+	watching, err := s.watching(tx)
+	if err != nil || len(watching) == 0 || watching[0].AvailabilityEpoch != observed.AvailabilityEpoch {
 		return err
 	}
+	c := watching[0] // the receipt generation is shared
 	var epoch int64
 	var raw, stored string
 	err = tx.QueryRow(`SELECT epoch,seen,observed_key FROM discord_availability WHERE request_id=?`, id).Scan(&epoch, &raw, &stored)
@@ -164,8 +167,10 @@ func (s *Service) recordAvailability(observed configuration, id int64, snapshot 
 		return err
 	}
 	if len(novel) > 0 {
-		if err = s.batchAvailability(tx, c, snapshot.Subject, availabilityPart{RequestID: id, Units: novel}); err != nil {
-			return err
+		for _, w := range watching {
+			if err = s.batchAvailability(tx, w, snapshot.Subject, availabilityPart{RequestID: id, Units: novel}); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -177,9 +182,10 @@ func (s *Service) batchAvailability(tx *sql.Tx, c configuration, subject Subject
 	var rowID int64
 	var raw string
 	now := s.now().Unix()
-	// The first arrival owns the fixed 60-second window. Appending an arrival
-	// never moves its deadline, including across process restarts.
-	err := tx.QueryRow(`SELECT id,payload FROM discord_notifications WHERE event_key LIKE ? AND revision=? AND status='pending' AND attempts=0 AND created_at>? ORDER BY id DESC LIMIT 1`, group+"%", c.Revision, now-60).Scan(&rowID, &raw)
+	window := int64(c.GroupingMinutes) * 60
+	// The first arrival owns the destination's fixed window. Appending an
+	// arrival never moves its deadline, including across process restarts.
+	err := tx.QueryRow(`SELECT id,payload FROM discord_notifications WHERE event_key LIKE ? AND destination=? AND revision=? AND status='pending' AND attempts=0 AND created_at>? ORDER BY id DESC LIMIT 1`, eventKey(c.destination, group)+"%", c.destination, c.Revision, now-window).Scan(&rowID, &raw)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
@@ -194,5 +200,5 @@ func (s *Service) batchAvailability(tx *sql.Tx, c configuration, subject Subject
 		return err
 	}
 	a := requestAlert{Kind: RequestAvailable, Subject: subject, Title: subject.Title, MediaType: subject.MediaType, Parts: []availabilityPart{part}}
-	return s.insertEvent(tx, c, fmt.Sprintf("%s%d:%d", group, now, part.RequestID), a, now+60)
+	return s.insertEvent(tx, c, fmt.Sprintf("%s%d:%d", group, now, part.RequestID), a, now+window)
 }

@@ -118,7 +118,8 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			if len(ids) == 0 {
 				continue
 			}
-			a.Subject, a.Title, a.MediaType = live.Subject, live.Subject.Title, live.Subject.MediaType
+			a.Subject, a.Title, a.MediaType, a.TvdbID = live.Subject, live.Subject.Title, live.Subject.MediaType, current.TvdbID
+			a.Requesters, a.RequestIDs = append(a.Requesters, current.Username), append(a.RequestIDs, part.RequestID)
 			recipients = append(recipients, ids...)
 			for _, u := range verified {
 				units[u.Key] = u
@@ -200,6 +201,20 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			return nil, err
 		}
 	}
+	// Webhooks always carry the poster; the other destinations ask for it.
+	if c.EmbedPoster || c.destination == destinationWebhook {
+		if source, ok := s.source.(interface {
+			DiscordPoster(context.Context, Subject) string
+		}); ok {
+			a.Subject.PosterURL = source.DiscordPoster(ctx, a.Subject)
+		}
+	}
+	switch c.destination {
+	case destinationTelegram:
+		return telegramMessage(a, external, c), nil
+	case destinationWebhook:
+		return webhookMessage(a, external), nil
+	}
 	ids := []string{}
 	roles := []string{}
 	if c.EnableMentions {
@@ -223,13 +238,6 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 		}
 		if !a.SuppressRole && c.RoleID != "" && c.RoleEvents[kind] {
 			roles = append(roles, c.RoleID)
-		}
-	}
-	if c.EmbedPoster {
-		if source, ok := s.source.(interface {
-			DiscordPoster(context.Context, Subject) string
-		}); ok {
-			a.Subject.PosterURL = source.DiscordPoster(ctx, a.Subject)
 		}
 	}
 	payload := renderEvent(a, external, c)
@@ -262,17 +270,13 @@ func renderEvent(a requestAlert, external string, c configuration) map[string]an
 			fields = append(fields, map[string]any{"name": name, "value": plainText(value, 1000), "inline": true})
 		}
 	}
-	add("Type", map[string]string{"movie": "Movie", "tv": "TV show", "book": "Book", "music": "Music"}[a.MediaType])
+	add("Type", mediaTypeLabels[a.MediaType])
 	add("Requester", a.Username)
 	add("Library", a.Subject.Library)
 	if len(a.Units) > 0 {
-		labels := []string{}
-		for _, unit := range a.Units {
-			labels = append(labels, unit.Label)
-		}
-		add("Available", strings.Join(labels, ", "))
+		add("Available", unitLabels(a.Units))
 	} else if a.BookFormat != "" {
-		add("Format", map[string]string{"ebook": "eBook", "audiobook": "Audiobook", "both": "eBook and audiobook"}[a.BookFormat])
+		add("Format", bookFormatLabels[a.BookFormat])
 	}
 	if a.Subject.RequestID > 0 && len(a.Parts) <= 1 {
 		add("Request", fmt.Sprintf("#%d", a.Subject.RequestID))
@@ -289,6 +293,17 @@ func renderEvent(a requestAlert, external string, c configuration) map[string]an
 	}
 	payload := map[string]any{"embeds": []any{embed}, "tts": false, "allowed_mentions": map[string]any{"parse": []string{}, "users": []string{}, "roles": []string{}}}
 	return withAppearance(c, payload)
+}
+
+var mediaTypeLabels = map[string]string{"movie": "Movie", "tv": "TV show", "book": "Book", "music": "Music"}
+var bookFormatLabels = map[string]string{"ebook": "eBook", "audiobook": "Audiobook", "both": "eBook and audiobook"}
+
+func unitLabels(units []Unit) string {
+	labels := []string{}
+	for _, unit := range units {
+		labels = append(labels, unit.Label)
+	}
+	return strings.Join(labels, ", ")
 }
 
 func withAppearance(c configuration, payload map[string]any) map[string]any {
