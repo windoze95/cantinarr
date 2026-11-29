@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 import '../../../core/layout/adaptive.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../logic/auth_provider.dart';
 
 /// Lets a signed-in user create or change their account password.
@@ -90,11 +91,12 @@ class _SetPasswordScreenState extends ConsumerState<SetPasswordScreen> {
     return context.l10n.authSavePasswordError;
   }
 
+  bool _hasChanges() =>
+      _passwordController.text.isNotEmpty || _confirmController.text.isNotEmpty;
+
   @override
   Widget build(BuildContext context) => UnsavedChangesGuard(
-        hasChanges: () =>
-            _passwordController.text.isNotEmpty ||
-            _confirmController.text.isNotEmpty,
+        hasChanges: _hasChanges,
         isSaving: _isSaving,
         child: _buildPage(context),
       );
@@ -110,8 +112,29 @@ class _SetPasswordScreenState extends ConsumerState<SetPasswordScreen> {
               ? context.l10n.authChangePassword
               : context.l10n.authCreatePassword)),
       body: CenteredContent(
-          child: SafeArea(
-        child: ListView(
+          child: SettingsSaveAction(
+        hasChanges: _hasChanges,
+        edits: Listenable.merge([_passwordController, _confirmController]),
+        feedback: _error == null
+            ? null
+            : Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(localizeAuthMessage(context, _error!),
+                    style: const TextStyle(color: AppTheme.error)),
+              ),
+        button: (focus) => FilledButton.icon(
+          focusNode: focus,
+          onPressed: _isSaving ? null : _save,
+          icon: _isSaving
+              ? const SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.check),
+          label: Text(_isSaving
+              ? context.l10n.authSaving
+              : context.l10n.authSavePassword),
+        ),
+        content: (save) => ListView(
           padding: const EdgeInsets.all(20),
           children: [
             const Icon(Icons.lock_outline, size: 56, color: AppTheme.accent),
@@ -157,25 +180,8 @@ class _SetPasswordScreenState extends ConsumerState<SetPasswordScreen> {
               autofillHints: const [AutofillHints.newPassword],
               onSubmitted: (_) => _save(),
             ),
-            if (_error != null) ...[
-              const SizedBox(height: 16),
-              Text(localizeAuthMessage(context, _error!),
-                  style: const TextStyle(color: AppTheme.error)),
-            ],
             const SizedBox(height: 24),
-            FilledButton.icon(
-              onPressed: _isSaving ? null : _save,
-              icon: _isSaving
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.check),
-              label: Text(_isSaving
-                  ? context.l10n.authSaving
-                  : context.l10n.authSavePassword),
-            ),
+            save,
           ],
         ),
       )),

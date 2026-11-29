@@ -23,6 +23,7 @@ import '../../../core/providers/realtime_provider.dart';
 import '../../../core/storage/preferences.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/search_bar.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../../core/widgets/shimmer_border.dart';
 import '../../../navigation/back_destination.dart';
 import '../../ai_assistant/logic/ai_chat_provider.dart';
@@ -1194,11 +1195,11 @@ class _AppShellState extends ConsumerState<AppShell>
               child: _buildDrawerContent(context, isOverlay: false),
             ),
           ),
-          Expanded(child: scaffold),
+          Expanded(child: SettingsSaveFeedback(child: scaffold)),
         ],
       );
     } else {
-      shell = scaffold;
+      shell = SettingsSaveFeedback(child: scaffold);
     }
 
     if (!android) return shell;

@@ -11,6 +11,7 @@ import '../../../core/models/backend_connection.dart';
 import '../../../core/network/backend_client.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../data/content_policy_service.dart';
 import '../data/request_settings_service.dart';
 import '../../auth/logic/auth_provider.dart';
@@ -70,6 +71,7 @@ class _UserRequestSettingsScreenState
   bool _isLoading = true;
   String? _error;
   bool _saving = false;
+  bool _finishingPolicySave = false;
 
   // Kids account section. It loads beside the request settings with its own
   // failure states, so a ratings list that cannot be read never blocks the
@@ -323,6 +325,7 @@ class _UserRequestSettingsScreenState
           await _policyService.deleteUserPolicy(widget.userId);
         }
         _loadedPolicy = draft;
+        _finishingPolicySave = true;
       }
       await _service.updateUserSettings(
         widget.userId,
@@ -357,6 +360,7 @@ class _UserRequestSettingsScreenState
       if (!mounted) return;
       setState(() {
         _draft.markSaved(_draftValues);
+        _finishingPolicySave = false;
         _saving = false;
       });
       ScaffoldMessenger.of(context)
@@ -369,11 +373,14 @@ class _UserRequestSettingsScreenState
     }
   }
 
+  bool _hasChanges() =>
+      _finishingPolicySave ||
+      _draft.hasChanges(_draftValues) ||
+      (!_kidsLoading && !_policyUnreadable && _kidsDirty);
+
   @override
   Widget build(BuildContext context) => UnsavedChangesGuard(
-        hasChanges: () =>
-            _draft.hasChanges(_draftValues) ||
-            (!_kidsLoading && !_policyUnreadable && _kidsDirty),
+        hasChanges: _hasChanges,
         isSaving: _saving,
         child: _buildPage(context),
       );
@@ -409,11 +416,20 @@ class _UserRequestSettingsScreenState
                         ),
                       ),
                     )
-                  : _buildBody()),
+                  : SettingsSaveAction(
+                      hasChanges: _hasChanges,
+                      button: (focus) => SettingsSaveButton(
+                        focusNode: focus,
+                        label: context.l10n.settingsSave,
+                        saving: _saving,
+                        onPressed: _kidsValid ? _save : null,
+                      ),
+                      content: _buildBody,
+                    )),
     );
   }
 
-  Widget _buildBody() {
+  Widget _buildBody(Widget save) {
     final global = _global!;
     return ListView(
       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -473,22 +489,7 @@ class _UserRequestSettingsScreenState
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: SizedBox(
             width: double.infinity,
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.accent,
-                foregroundColor: AppTheme.onAccent,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              onPressed: _saving || !_kidsValid ? null : _save,
-              child: _saving
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                          strokeWidth: 2, color: AppTheme.onAccent),
-                    )
-                  : Text(context.l10n.settingsSave),
-            ),
+            child: save,
           ),
         ),
         const SizedBox(height: 32),

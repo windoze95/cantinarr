@@ -41,6 +41,40 @@ void main() {
   // navigation tests local storage rather than waiting for a plugin timeout.
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
+  testWidgets(
+      'edited Single sign-on can save above the keyboard without scrolling',
+      (tester) async {
+    final service = _RecordingOIDCService();
+    final (:router, container: _) = await _pumpRouter(tester, _adminState,
+        surfaceSize: const Size(360, 640), authService: service);
+    router.push('/settings/oidc');
+    await tester.pumpAndSettle();
+    final save =
+        find.widgetWithText(FilledButton, 'Save settings').hitTestable();
+    expect(save, findsNothing);
+    final field = find.widgetWithText(TextField, 'Provider label');
+    await tester.enterText(field, 'Household login');
+    await tester.pumpAndSettle();
+    expect(save, findsOneWidget);
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(save, findsOneWidget);
+    // The outer Scaffold consumes the IME. The editor must neither sit behind
+    // the keyboard nor deduct the same 240 logical pixels a second time.
+    expect(tester.getRect(save).bottom, inInclusiveRange(360, 400));
+    expect(tester.testTextInput.isVisible, isTrue);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(service.writes, ['Household login']);
+    expect(find.text('Single sign-on settings saved.'), findsOneWidget);
+    expect(save, findsNothing);
+    router.pop();
+    await tester.pumpAndSettle();
+    expect(find.text('Discard unsaved changes?'), findsNothing);
+  });
+
   testWidgets('Android system Back on direct TV detail stays in the app',
       (tester) async {
     final calls = _recordPlatformCalls(tester);
@@ -176,6 +210,38 @@ void main() {
     await tester.pumpAndSettle();
     expect(router.routerDelegate.currentConfiguration.uri.path,
         '/dashboard/tv');
+  });
+
+  testWidgets(
+      'reviewing a Plex identity guards Back without offering Save settings',
+      (tester) async {
+    final service = _ReviewPlexService();
+    final (:router, container: _) = await _pumpRouter(tester, _adminState,
+        surfaceSize: const Size(360, 640), authService: service);
+    router.push('/settings/plex-auth');
+    await tester.pumpAndSettle();
+    final list = find.byType(Scrollable).last;
+    final load = find.text('Load fresh Plex accounts');
+    await tester.scrollUntilVisible(load.hitTestable(), 200, scrollable: list);
+    await tester.tap(load);
+    await tester.pumpAndSettle();
+    final user = find.text('Viewer 12 → Household 12');
+    await tester.scrollUntilVisible(user.hitTestable(), 250, scrollable: list);
+    await tester.tap(user);
+    await tester.pumpAndSettle();
+    expect(find.text('Save settings').hitTestable(), findsNothing);
+    router.pop();
+    await tester.pumpAndSettle();
+    expect(find.text('Discard unsaved changes?'), findsOneWidget);
+    await tester.tap(find.text('Keep editing'));
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<CheckboxListTile>(find.widgetWithText(
+                CheckboxListTile, 'Viewer 12 → Household 12'))
+            .value,
+        true);
+    expect(service.methods, ['GET', 'GET']);
   });
 
   testWidgets('direct book detail Back returns to Books Discover',
@@ -939,6 +1005,7 @@ Future<({ProviderContainer container, GoRouter router})> _pumpRouter(
   WidgetTester tester,
   AuthState authState, {
   Size? surfaceSize,
+  AuthService? authService,
 }) async {
   if (surfaceSize != null) {
     tester.view.physicalSize = surfaceSize;
@@ -952,6 +1019,8 @@ Future<({ProviderContainer container, GoRouter router})> _pumpRouter(
   final container = ProviderContainer(
     overrides: [
       authProvider.overrideWith(() => _FakeAuthNotifier(authState)),
+      if (authService != null)
+        authServiceProvider.overrideWithValue(authService),
       backendClientProvider.overrideWithValue(_fakeDio()),
       webSocketClientProvider.overrideWith((ref) => _QuietWebSocket()),
       pushServiceProvider.overrideWith((ref) => PushService(ref, supported: true)),
@@ -987,6 +1056,48 @@ class _FakeAuthNotifier extends AuthNotifier {
   // never wires up, so answer an empty directory instead.
   @override
   Future<List<UserSummary>> listUsers() async => const [];
+}
+
+class _RecordingOIDCService extends AuthService {
+  final writes = <String>[];
+
+  @override
+  Future<Map<String, dynamic>> oidcRequest(String server, String path,
+      {String method = 'GET',
+      String? accessToken,
+      Map<String, dynamic>? data}) async {
+    expect(path, '/api/admin/oidc');
+    if (method == 'PUT') writes.add(data!['label'] as String);
+    return {'label': writes.lastOrNull ?? 'Single sign-on'};
+  }
+}
+
+class _ReviewPlexService extends AuthService {
+  final methods = <String>[];
+
+  @override
+  Future<Map<String, dynamic>> externalSignInRequest(String server, String path,
+      {String method = 'GET',
+      String? accessToken,
+      Map<String, dynamic>? data}) async {
+    methods.add(method);
+    if (path.endsWith('/candidates')) {
+      return {
+        'candidates': [
+          for (var i = 1; i <= 16; i++)
+            {
+              'user_id': i,
+              'plex_account_id': 100 + i,
+              'username': 'Viewer $i',
+              'plex_username': 'Household $i',
+              'email': '',
+              'servers': []
+            },
+        ]
+      };
+    }
+    return {'enabled': true, 'auto_create': false};
+  }
 }
 
 Dio _fakeDio() {

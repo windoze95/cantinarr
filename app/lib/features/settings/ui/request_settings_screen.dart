@@ -8,6 +8,7 @@ import '../../../core/network/backend_client.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/settings_highlight.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../data/request_settings_service.dart';
 import '../settings_anchors.dart';
 import '../../request/data/request_service.dart';
@@ -137,11 +138,21 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
                         ),
                       ),
                     )
-                  : _buildBody(_admin!, _edited!)),
+                  : SettingsSaveAction(
+                      hasChanges: () => _draft.hasChanges(_edited!.toJson()),
+                      button: (focus) => SettingsSaveButton(
+                        focusNode: focus,
+                        label: context.l10n.settingsSave,
+                        saving: _saving,
+                        onPressed: _save,
+                      ),
+                      content: (save) => _buildBody(_admin!, _edited!, save),
+                    )),
     );
   }
 
-  Widget _buildBody(AdminRequestSettings admin, GlobalRequestSettings edited) {
+  Widget _buildBody(
+      AdminRequestSettings admin, GlobalRequestSettings edited, Widget save) {
     return ListView(
       // Build every child while a settings-search highlight needs to find
       // its anchor (see SettingsHighlight).
@@ -279,24 +290,7 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
           padding: const EdgeInsets.fromLTRB(16, 24, 16, 16),
           child: SizedBox(
             width: double.infinity,
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.accent,
-                foregroundColor: AppTheme.onAccent,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              onPressed: _saving ? null : _save,
-              child: _saving
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        color: AppTheme.onAccent,
-                        strokeWidth: 2,
-                      ),
-                    )
-                  : Text(context.l10n.settingsSave),
-            ),
+            child: save,
           ),
         ),
       ],

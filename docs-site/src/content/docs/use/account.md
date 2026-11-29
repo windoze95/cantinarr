@@ -57,7 +57,9 @@ The allowance page shows the rolling limits that apply to your account. An allow
 
 ## Unsaved changes
 
-Settings pages with a Save action preserve your draft when a save fails. Leaving an edited page offers **Keep editing** or **Discard changes**. Controls that save immediately do not require a second Save.
+After you edit a settings form, you can save without scrolling to the end. If the form's Save button is out of view, it appears at the bottom of the editor, above the keyboard when typing. Scrolling back to the button returns it to its usual place.
+
+If a save fails, your draft stays on the page so you can correct it or try again. Leaving an edited page offers **Keep editing** or **Discard changes**. Controls that save immediately do not require a second Save.
 
 Settings search can find controls across the app. Its results respect your role and permissions, so you will not see every administrator setting on an ordinary account.
 

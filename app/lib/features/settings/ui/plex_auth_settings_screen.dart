@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../auth/logic/auth_provider.dart';
 import 'oidc_settings_screen.dart';
 
@@ -52,6 +53,7 @@ class _PlexAuthSettingsScreenState
   }
 
   Future<void> _save() async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -129,100 +131,96 @@ class _PlexAuthSettingsScreenState
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 720),
-                child: ListView(padding: const EdgeInsets.all(24), children: [
-                  Text(context.l10n.settingsLetUsersSignInWithTheirLinkedPlex),
-                  if (_error != null)
-                    Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        child: Text(_error!,
-                            style: TextStyle(
-                                color: Theme.of(context).colorScheme.error))),
-                  if (_config == null && _error == null)
-                    const Center(child: CircularProgressIndicator()),
-                  if (_config != null) ...[
-                    SwitchListTile(
-                        title: Text(context.l10n.settingsEnablePlexSignIn),
-                        subtitle: Text(context.l10n
-                            .settingsSingleSignOnPolicyStillAppliesToRegular),
-                        value: _config!['enabled'] == true,
-                        onChanged: _busy
-                            ? null
-                            : (v) => setState(() => _config!['enabled'] = v)),
-                    SwitchListTile(
-                        title: Text(context.l10n.settingsAllowAutomaticSignup),
-                        subtitle: Text(context
-                            .l10n.settingsNewUsersMustOwnOrHaveAcceptedAccess),
-                        value: _config!['auto_create'] == true,
-                        onChanged: _busy
-                            ? null
-                            : (v) =>
-                                setState(() => _config!['auto_create'] = v)),
-                    FilledButton(
-                        onPressed: _busy ? null : _save,
-                        child: Text(context.l10n.settingsSaveSettings)),
-                    const SizedBox(height: 24),
-                    Text(context.l10n.settingsReviewExistingUsers,
-                        style: TextStyle(
-                            fontSize: 20, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 8),
-                    Text(context
-                        .l10n.settingsLibraryAccessAndSignInAreSeparateSelect),
-                    OutlinedButton(
-                        onPressed: _busy ? null : _review,
-                        child:
-                            Text(context.l10n.settingsLoadFreshPlexAccounts)),
-                    if (_busy) const LinearProgressIndicator(),
-                    if (_candidates?.isEmpty == true)
-                      Text(context.l10n
-                          .settingsNoExistingPlexMediaAccountLinksWereFound),
-                    for (final c in _candidates ?? <Map<String, dynamic>>[])
-                      CheckboxListTile(
-                        value: c['confirmed'] == true ||
-                            _selected.contains(c['user_id']),
-                        onChanged: _busy ||
-                                c['confirmed'] == true ||
-                                c['reason'] != null ||
-                                c['plex_account_id'] == 0
-                            ? null
-                            : (v) => setState(() {
-                                  if (v == true) {
-                                    _selected.add(c['user_id'] as int);
-                                  } else {
-                                    _selected.remove(c['user_id']);
-                                  }
-                                }),
-                        title: Text(
-                            '${c['username']} → ${c['plex_username'] == '' ? context.l10n.settingsUnconfirmedPlexAccount : c['plex_username']}',
-                            style: TextStyle(
-                                color:
-                                    Theme.of(context).colorScheme.onSurface)),
-                        subtitle: Text(
-                            [
-                              if (c['email'] != '')
-                                context.l10n.settingsMessageValue1PlexIdValue2(
-                                    (c['email']).toString(),
-                                    (c['plex_account_id']).toString()),
-                              (c['servers'] as List)
-                                  .map((s) => s['name'])
-                                  .join(', '),
-                              if (c['confirmed'] == true)
-                                context.l10n.settingsConfirmed,
-                              if (c['reason'] != null) c['reason'] as String,
-                            ].join('\n'),
-                            style: TextStyle(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSurfaceVariant)),
-                        isThreeLine: true,
-                      ),
-                    if (_candidates != null)
-                      FilledButton(
-                          onPressed:
-                              _busy || _selected.isEmpty ? null : _confirm,
-                          child: Text(context.l10n
-                              .settingsMessageConfirmSelectedValue1(
-                                  (_selected.length).toString()))),
-                  ],
-                ]))),
+                child: SettingsSaveAction(
+                  hasChanges: () =>
+                      _config != null && _draft.hasChanges(_draftValues),
+                  button: (focus) => FilledButton(
+                    focusNode: focus,
+                    onPressed: _busy ? null : _save,
+                    child: Text(context.l10n.settingsSaveSettings),
+                  ),
+                  content: _form,
+                ))),
       );
+
+  Widget _form(Widget save) =>
+      ListView(padding: const EdgeInsets.all(24), children: [
+        Text(context.l10n.settingsLetUsersSignInWithTheirLinkedPlex),
+        if (_error != null)
+          Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              child: Text(_error!,
+                  style:
+                      TextStyle(color: Theme.of(context).colorScheme.error))),
+        if (_config == null && _error == null)
+          const Center(child: CircularProgressIndicator()),
+        if (_config != null) ...[
+          SwitchListTile(
+              title: Text(context.l10n.settingsEnablePlexSignIn),
+              subtitle: Text(
+                  context.l10n.settingsSingleSignOnPolicyStillAppliesToRegular),
+              value: _config!['enabled'] == true,
+              onChanged: _busy
+                  ? null
+                  : (v) => setState(() => _config!['enabled'] = v)),
+          SwitchListTile(
+              title: Text(context.l10n.settingsAllowAutomaticSignup),
+              subtitle: Text(
+                  context.l10n.settingsNewUsersMustOwnOrHaveAcceptedAccess),
+              value: _config!['auto_create'] == true,
+              onChanged: _busy
+                  ? null
+                  : (v) => setState(() => _config!['auto_create'] = v)),
+          save,
+          const SizedBox(height: 24),
+          Text(context.l10n.settingsReviewExistingUsers,
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          Text(context.l10n.settingsLibraryAccessAndSignInAreSeparateSelect),
+          OutlinedButton(
+              onPressed: _busy ? null : _review,
+              child: Text(context.l10n.settingsLoadFreshPlexAccounts)),
+          if (_busy) const LinearProgressIndicator(),
+          if (_candidates?.isEmpty == true)
+            Text(context.l10n.settingsNoExistingPlexMediaAccountLinksWereFound),
+          for (final c in _candidates ?? <Map<String, dynamic>>[])
+            CheckboxListTile(
+              value: c['confirmed'] == true || _selected.contains(c['user_id']),
+              onChanged: _busy ||
+                      c['confirmed'] == true ||
+                      c['reason'] != null ||
+                      c['plex_account_id'] == 0
+                  ? null
+                  : (v) => setState(() {
+                        if (v == true) {
+                          _selected.add(c['user_id'] as int);
+                        } else {
+                          _selected.remove(c['user_id']);
+                        }
+                      }),
+              title: Text(
+                  '${c['username']} → ${c['plex_username'] == '' ? context.l10n.settingsUnconfirmedPlexAccount : c['plex_username']}',
+                  style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurface)),
+              subtitle: Text(
+                  [
+                    if (c['email'] != '')
+                      context.l10n.settingsMessageValue1PlexIdValue2(
+                          (c['email']).toString(),
+                          (c['plex_account_id']).toString()),
+                    (c['servers'] as List).map((s) => s['name']).join(', '),
+                    if (c['confirmed'] == true) context.l10n.settingsConfirmed,
+                    if (c['reason'] != null) c['reason'] as String,
+                  ].join('\n'),
+                  style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant)),
+              isThreeLine: true,
+            ),
+          if (_candidates != null)
+            FilledButton(
+                onPressed: _busy || _selected.isEmpty ? null : _confirm,
+                child: Text(context.l10n.settingsMessageConfirmSelectedValue1(
+                    (_selected.length).toString()))),
+        ],
+      ]);
 }

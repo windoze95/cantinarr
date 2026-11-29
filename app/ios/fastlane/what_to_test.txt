@@ -8,7 +8,7 @@ With AI off, one stuck Sonarr season download should open one issue and respect 
 
 On 1.1.0, test Plex/Jellyfin/Emby scanning, household Library access only, in-library copy and missing-episode requests, and season following. Scanning or associating a library must not start a download.
 
-AI provider choices now use current model IDs and the matching API or OAuth endpoint. Check saving your selected provider/model and an AI conversation with tool lookups.
+Save an AI provider and model, check its API or OAuth endpoint, and try a chat with tool lookups.
 
 Optional fallback uses provider-managed defaults or rolling aliases for OpenAI OAuth, Gemini, xAI API, and Grok OAuth. Check that unsupported providers hide the switch, the saved choice stays unchanged, and chat and administrator notices identify the replacement.
 
@@ -35,3 +35,5 @@ In Radarr and Sonarr Interactive search, grab one release and check the queue. W
 Sonarr: compare pending, importing, and blocked episodes. In Review import, select files from a test pack and a second download. Check copy/move modes, competing episodes, and partial results. Check results again should verify the same submission. Force import should confirm one file.
 
 Books: request both formats by a new author, or add a missing format from an author page. Only the selected title should start tracking after the scan.
+
+Edit Discover or Single sign-on. Check Save above the keyboard, scroll to its usual place, then undo the edit.

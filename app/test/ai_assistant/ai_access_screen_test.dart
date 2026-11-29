@@ -10,6 +10,33 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  testWidgets('sticky replacement saves the typed key with the chosen model',
+      (tester) async {
+    final service =
+        _FakeAiSettingsService(_personal(provider: 'openai', configured: true));
+    await _pump(tester, service);
+    tester.view.physicalSize = const Size(360, 640);
+    await tester.pumpAndSettle();
+    final field = find.widgetWithText(TextField, 'OpenAI API key');
+    await tester.scrollUntilVisible(field, 250,
+        scrollable: find.byType(Scrollable).first);
+    await tester.enterText(field, 'replacement');
+    await tester.pumpAndSettle();
+    tester
+        .state<ScrollableState>(find.byType(Scrollable).first)
+        .position
+        .jumpTo(0);
+    await tester.pumpAndSettle();
+    final save = find.text('Replace key & use').hitTestable();
+    expect(save, findsOneWidget);
+    expect(find.text('Save personal AI settings').hitTestable(), findsNothing);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(service.savedKeys, [('openai', 'replacement')]);
+    expect(service.personalSelections, [('openai', 'gpt-5.4-mini')]);
+    expect(save, findsNothing);
+  });
+
   testWidgets(
       'personal fallback opt-in saves without switching to included access',
       (tester) async {
@@ -115,6 +142,7 @@ void main() {
     await tester.tap(find.widgetWithText(ChoiceChip, 'OpenAI (OAuth)'));
     await tester.pumpAndSettle();
     final connect = find.text('Connect personal OpenAI OAuth');
+    expect(find.text('Save key & use'), findsNothing);
     await tester.ensureVisible(connect);
     await tester.tap(connect);
     await tester.pumpAndSettle();

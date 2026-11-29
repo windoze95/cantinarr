@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../auth/logic/auth_provider.dart';
 
 String oidcError(Object error, {BuildContext? context}) {
@@ -122,6 +123,7 @@ class _OIDCSettingsScreenState extends ConsumerState<OIDCSettingsScreen> {
   }
 
   Future<void> _run(String action) async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -187,107 +189,100 @@ class _OIDCSettingsScreenState extends ConsumerState<OIDCSettingsScreen> {
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 680),
-              child: ListView(padding: const EdgeInsets.all(24), children: [
-                if (_error != null) ...[
-                  Text(_error!,
-                      style: TextStyle(
-                          color: Theme.of(context).colorScheme.error)),
-                  TextButton(
-                      onPressed: _load,
-                      child: Text(context.l10n.settingsReloadSettings))
-                ],
-                if (_config == null && _error == null)
-                  const Center(child: CircularProgressIndicator()),
-                if (_config != null) ...[
-                  Text(
-                      context.l10n.settingsUseOneOpenidConnectProviderToSignIn),
-                  _switch('enabled', context.l10n.settingsEnableSingleSignOn,
-                      context.l10n.settingsShowTheProviderOnTheSignInScreen),
-                  _field('label', context.l10n.settingsProviderLabel),
-                  _field('issuer', context.l10n.settingsIssuerUrl,
-                      helper: context.l10n
-                          .settingsTheProviderSHttpsIssuerAddressIncludingIts),
-                  _field('client_id', context.l10n.settingsClientId),
-                  _field('client_secret', context.l10n.settingsClientSecret,
-                      secret: true,
-                      helper: _config!['has_secret'] == true
-                          ? context.l10n.settingsASecretIsSavedLeaveBlankToKeep
-                          : context.l10n
-                              .settingsOptionalForAPublicClientStoredEncryptedOn),
-                  if (_config!['has_secret'] == true)
-                    TextButton(
-                        onPressed: _busy
-                            ? null
-                            : () async {
-                                setState(() => _config!['client_secret'] = '');
-                                await _run('save');
-                              },
-                        child:
-                            Text(context.l10n.settingsRemoveSavedClientSecret)),
-                  Text(context.l10n.settingsRegisteredCallback,
-                      style: TextStyle(fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 8),
-                  SelectableText((_config!['callback_url'] as String?)
-                              ?.isNotEmpty ==
-                          true
-                      ? _config!['callback_url'] as String
-                      : context.l10n
-                          .settingsSetAnHttpsExternalAddressInSettingsFirst),
-                  TextButton.icon(
-                      onPressed: () => Clipboard.setData(ClipboardData(
-                          text: _config!['callback_url'] as String? ?? '')),
-                      icon: const Icon(Icons.copy),
-                      label: Text(context.l10n.settingsCopyCallback)),
-                  const SizedBox(height: 12),
-                  _field('additional_scopes',
-                      context.l10n.settingsAdditionalScopes,
-                      helper: context.l10n
-                          .settingsOpenidProfileEmailAreAlwaysRequestedSeparateAdditional),
-                  _field('group_claim', context.l10n.settingsGroupClaim),
-                  _field('allowed_groups', context.l10n.settingsAllowedGroups,
-                      lines: 3,
-                      helper: context
-                          .l10n.settingsOptionalOneExactGroupNamePerLineA),
-                  _switch(
-                      'auto_create',
-                      context.l10n.settingsCreateAccountsAutomatically,
-                      context.l10n
-                          .settingsOffByDefaultNewIdentitiesBecomeOrdinaryUsers),
-                  _switch(
-                      'use_proxy',
-                      context.l10n.settingsUseOutboundProxy,
-                      context
-                          .l10n.settingsUseTheServerSOutboundProxyForDiscovery),
-                  _switch(
-                      'sso_only',
-                      context.l10n.settingsRequireSingleSignOn,
-                      context.l10n
-                          .settingsSavingThisSignsOutRegularUsersWithLocal),
-                  Text(context
-                      .l10n.settingsBeforeRequiringSsoCompleteTestSignInWith),
-                  const SizedBox(height: 12),
-                  Text(_config!['tested'] == true
-                      ? context
-                          .l10n.settingsTheSavedConfigurationPassedTestSignIn
-                      : context.l10n
-                          .settingsTheSavedConfigurationHasNotPassedTestSign),
-                  const SizedBox(height: 20),
-                  Wrap(spacing: 12, runSpacing: 12, children: [
-                    FilledButton(
-                        onPressed: _busy ? null : () => _run('save'),
-                        child: Text(context.l10n.settingsSaveSettings)),
-                    OutlinedButton(
-                        onPressed: _busy ? null : () => _run('validate'),
-                        child: Text(context.l10n.settingsValidateDiscovery)),
-                    OutlinedButton(
-                        onPressed: _busy ? null : () => _run('test'),
-                        child: Text(context.l10n.settingsTestSignIn)),
-                  ]),
-                  const SizedBox(height: 12),
-                  Text(context
-                      .l10n.settingsTestSignInSavesTheseSettingsAndOpens),
-                ],
-              ]),
+              child: SettingsSaveAction(
+                hasChanges: () =>
+                    _config != null && _draft.hasChanges(_draftValues),
+                edits: Listenable.merge(_fields.values.toList()),
+                button: (focus) => FilledButton(
+                    focusNode: focus,
+                    onPressed: _busy ? null : () => _run('save'),
+                    child: Text(context.l10n.settingsSaveSettings)),
+                content: _form,
+              ),
             )),
       );
+
+  Widget _form(Widget save) =>
+      ListView(padding: const EdgeInsets.all(24), children: [
+        if (_error != null) ...[
+          Text(_error!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          TextButton(
+              onPressed: _load,
+              child: Text(context.l10n.settingsReloadSettings))
+        ],
+        if (_config == null && _error == null)
+          const Center(child: CircularProgressIndicator()),
+        if (_config != null) ...[
+          Text(context.l10n.settingsUseOneOpenidConnectProviderToSignIn),
+          _switch('enabled', context.l10n.settingsEnableSingleSignOn,
+              context.l10n.settingsShowTheProviderOnTheSignInScreen),
+          _field('label', context.l10n.settingsProviderLabel),
+          _field('issuer', context.l10n.settingsIssuerUrl,
+              helper: context
+                  .l10n.settingsTheProviderSHttpsIssuerAddressIncludingIts),
+          _field('client_id', context.l10n.settingsClientId),
+          _field('client_secret', context.l10n.settingsClientSecret,
+              secret: true,
+              helper: _config!['has_secret'] == true
+                  ? context.l10n.settingsASecretIsSavedLeaveBlankToKeep
+                  : context
+                      .l10n.settingsOptionalForAPublicClientStoredEncryptedOn),
+          if (_config!['has_secret'] == true)
+            TextButton(
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        setState(() => _config!['client_secret'] = '');
+                        await _run('save');
+                      },
+                child: Text(context.l10n.settingsRemoveSavedClientSecret)),
+          Text(context.l10n.settingsRegisteredCallback,
+              style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          SelectableText((_config!['callback_url'] as String?)?.isNotEmpty ==
+                  true
+              ? _config!['callback_url'] as String
+              : context.l10n.settingsSetAnHttpsExternalAddressInSettingsFirst),
+          TextButton.icon(
+              onPressed: () => Clipboard.setData(ClipboardData(
+                  text: _config!['callback_url'] as String? ?? '')),
+              icon: const Icon(Icons.copy),
+              label: Text(context.l10n.settingsCopyCallback)),
+          const SizedBox(height: 12),
+          _field('additional_scopes', context.l10n.settingsAdditionalScopes,
+              helper: context.l10n
+                  .settingsOpenidProfileEmailAreAlwaysRequestedSeparateAdditional),
+          _field('group_claim', context.l10n.settingsGroupClaim),
+          _field('allowed_groups', context.l10n.settingsAllowedGroups,
+              lines: 3,
+              helper: context.l10n.settingsOptionalOneExactGroupNamePerLineA),
+          _switch(
+              'auto_create',
+              context.l10n.settingsCreateAccountsAutomatically,
+              context
+                  .l10n.settingsOffByDefaultNewIdentitiesBecomeOrdinaryUsers),
+          _switch('use_proxy', context.l10n.settingsUseOutboundProxy,
+              context.l10n.settingsUseTheServerSOutboundProxyForDiscovery),
+          _switch('sso_only', context.l10n.settingsRequireSingleSignOn,
+              context.l10n.settingsSavingThisSignsOutRegularUsersWithLocal),
+          Text(context.l10n.settingsBeforeRequiringSsoCompleteTestSignInWith),
+          const SizedBox(height: 12),
+          Text(_config!['tested'] == true
+              ? context.l10n.settingsTheSavedConfigurationPassedTestSignIn
+              : context.l10n.settingsTheSavedConfigurationHasNotPassedTestSign),
+          const SizedBox(height: 20),
+          Wrap(spacing: 12, runSpacing: 12, children: [
+            save,
+            OutlinedButton(
+                onPressed: _busy ? null : () => _run('validate'),
+                child: Text(context.l10n.settingsValidateDiscovery)),
+            OutlinedButton(
+                onPressed: _busy ? null : () => _run('test'),
+                child: Text(context.l10n.settingsTestSignIn)),
+          ]),
+          const SizedBox(height: 12),
+          Text(context.l10n.settingsTestSignInSavesTheseSettingsAndOpens),
+        ],
+      ]);
 }

@@ -4,6 +4,7 @@ import 'package:cantinarr/l10n/l10n.dart';
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -15,6 +16,7 @@ import '../../../core/network/backend_client.dart';
 import '../../../core/providers/instance_provider.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../auth/data/auth_service.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../../media_access/data/media_access_service.dart';
@@ -82,11 +84,13 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
   bool get _isAbs => _serviceType == 'audiobookshelf';
   Map<int, AudiobookLibraryPolicy> _absPolicies = {};
   final Set<int> _absEditedPolicies = {};
+  Map<int, AudiobookLibraryPolicy> _savedAbsPolicies = {};
   List<String> _absSavedDefaultIds = [];
   String _absSavedPublicAddress = '';
   ListeningApps? _absSavedListeningApps;
   bool _absAccessLoaded = false;
   bool _absSyncPending = false;
+  bool _absAccessWritePending = false;
   final _detailsDraft = SettingsDraft();
   final _mediaDraft = SettingsDraft();
   final _mappingsDraft = SettingsDraft();
@@ -120,7 +124,8 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
         for (final mapping in _mediaPathMappings)
           [mapping.arrPath.text, mapping.cantinarrPath.text],
       ];
-  bool get _hasUnsavedChanges => (_absEditedPolicies.isNotEmpty ||
+  bool get _hasUnsavedChanges => (_absAccessWritePending ||
+      _absEditedPolicies.isNotEmpty ||
       _detailsDraft.hasChanges(_detailValues) ||
       _defaultDraft.hasChanges(_isDefault) ||
       _mediaDraft.hasChanges(_mediaValues) ||
@@ -169,6 +174,7 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
       (ref.read(authProvider).valueOrNull?.connection?.requesterTagging ??
           false);
   bool _isSaving = false;
+  bool _submitting = false;
   bool _creationComplete = false;
   bool _isTesting = false;
   String? _testResult;
@@ -626,6 +632,7 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
           _assignedUserIds = access.userIds;
           _savedAssignedUserIds = Set.of(access.userIds);
           _absPolicies = access.policies;
+          _savedAbsPolicies = Map.of(access.policies);
           _absSavedDefaultIds = access.defaultLibraryIds;
           _absAccessLoaded = true;
           _userSelectError = null;
@@ -1392,14 +1399,12 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
                         ? context.l10n
                             .settingsAdministratorAccountsCannotBeChangedHere
                         : null,
-                keepExisting: account != null &&
-                    !account.createdByCantinarr &&
-                    !policy.managesLibraries &&
+                keepExisting: _canKeepAbsLibraries(user.id) &&
                     !_absEditedPolicies.contains(user.id),
-                onChanged: (value) => setState(() {
-                  _absPolicies[user.id] = value;
-                  _absEditedPolicies.add(user.id);
-                }),
+                onKeepExisting: _canKeepAbsLibraries(user.id)
+                    ? () => _editAbsPolicy(user.id, null)
+                    : null,
+                onChanged: (value) => _editAbsPolicy(user.id, value),
               ),
           ];
         }),
@@ -1449,6 +1454,28 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
     );
   }
 
+  bool _canKeepAbsLibraries(int id) =>
+      _mediaAccounts[id]?.createdByCantinarr == false &&
+      _savedAbsPolicies[id]?.managesLibraries != true;
+
+  void _editAbsPolicy(int id, AudiobookLibraryPolicy? policy) {
+    final saved = _savedAbsPolicies[id] ?? const AudiobookLibraryPolicy();
+    // Opting into management is a change even when the current libraries
+    // happen to equal the server default.
+    final restored = policy == null ||
+        (!_canKeepAbsLibraries(id) &&
+            policy.mode == saved.mode &&
+            setEquals(policy.libraryIds.toSet(), saved.libraryIds.toSet()));
+    setState(() {
+      _absPolicies[id] = restored ? saved : policy;
+      if (restored) {
+        _absEditedPolicies.remove(id);
+      } else {
+        _absEditedPolicies.add(id);
+      }
+    });
+  }
+
   Future<void> _saveAbsAccess(String instanceId) async {
     final access =
         await AudiobookLibraryAccessService(ref.read(backendClientProvider))
@@ -1461,6 +1488,7 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
     if (!mounted) return;
     setState(() {
       _absPolicies = access.policies;
+      _savedAbsPolicies = Map.of(access.policies);
       _absEditedPolicies.clear();
       _absSavedDefaultIds = access.defaultLibraryIds;
       _absSavedPublicAddress = _publicAddressController.text.trim();
@@ -1530,7 +1558,7 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
   }
 
   Future<void> _save() async {
-    if (_creationComplete) return;
+    if (_submitting || _creationComplete) return;
     final validationError = _validate();
     if (validationError != null) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1538,10 +1566,19 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
       );
       return;
     }
-    if (!await _confirmDefaultRemoval()) return;
-    if (!mounted || !await _confirmDefaultTakeover()) return;
-    if (!mounted) return;
+    _submitting = true;
+    try {
+      if (!await _confirmDefaultRemoval() || !mounted) return;
+      if (!await _confirmDefaultTakeover() || !mounted) return;
+      setState(() => _isSaving = true);
+      await _persistInstance();
+    } finally {
+      _submitting = false;
+      if (mounted && _isSaving) setState(() => _isSaving = false);
+    }
+  }
 
+  Future<void> _persistInstance() async {
     // Media servers and legacy grant-only services have no global default.
     final isDefault = !_grantOnly && _isDefault;
     // Apply assignments only when the section is visible and the selection
@@ -1576,8 +1613,6 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
     // token it holds for it. Editing without a relink keeps the stored one.
     final plexLinkPin = _isPlex && _plexAccount.isNotEmpty ? _plexPinId : null;
 
-    setState(() => _isSaving = true);
-
     try {
       final backendDio = ref.read(backendClientProvider);
       final service = InstanceApiService(backendDio: backendDio);
@@ -1608,9 +1643,24 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
             mediaServerConfig: mediaServerConfig,
             plexLinkPin: plexLinkPin,
           );
+          if (!mounted) return;
+          // The instance write committed, even if a subsequent grant write
+          // fails. Empty credential inputs on retry keep the stored values.
+          _storedQbitAuth = _qbitAuth;
+          if (_isTdarr) {
+            _tdarrHasKey = !_clearTdarrKey &&
+                (_tdarrHasKey || _apiKeyController.text.trim().isNotEmpty);
+          }
+          _apiKeyController.clear();
+          _passwordController.clear();
+          _clearTdarrKey = false;
+          _plexPinId = null;
+          _detailsDraft.markSaved(_detailValues);
+          _absAccessWritePending = _isAbs;
         }
         if (_isAbs) {
           await _saveAbsAccess(widget.instanceId!);
+          _absAccessWritePending = false;
         }
         _markInstanceSaved();
         if (applyAssignments && !_isAbs) {
@@ -3148,7 +3198,49 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
         ],
       ),
       body: CenteredContent(
-          child: ListView(
+          child: SettingsSaveAction(
+        hasChanges: () => !_creationComplete && _hasUnsavedChanges,
+        edits: Listenable.merge([
+          _nameController,
+          _urlController,
+          _apiKeyController,
+          _usernameController,
+          _passwordController,
+          _publicAddressController,
+          for (final mapping in _mediaPathMappings) ...[
+            mapping.arrPath,
+            mapping.cantinarrPath
+          ],
+        ]),
+        button: _saveButton,
+        content: _form,
+      )),
+    );
+  }
+
+  Widget _saveButton(FocusNode focus) => ElevatedButton(
+        focusNode: focus,
+        onPressed: _isSaving || _creationComplete ? null : _save,
+        style: ElevatedButton.styleFrom(
+          backgroundColor: AppTheme.accent,
+          foregroundColor: Colors.black,
+          padding: const EdgeInsets.symmetric(vertical: 16),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        ),
+        child: _isSaving
+            ? const SizedBox.square(
+                dimension: 20,
+                child: CircularProgressIndicator(
+                    strokeWidth: 2, color: Colors.black))
+            : Text(_creationComplete
+                ? context.l10n.settingsInstanceCreated
+                : widget.isEditing
+                    ? context.l10n.settingsSaveChanges
+                    : context.l10n.settingsAddInstance),
+      );
+
+  Widget _form(Widget save) => ListView(
         padding: const EdgeInsets.all(16),
         children: [
           if (widget.isEditing && _isMediaServer) ...[
@@ -3205,6 +3297,7 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
                 setState(() {
                   _serviceType = value;
                   _absPolicies = {};
+                  _savedAbsPolicies = {};
                   _absEditedPolicies.clear();
                   _absAccessLoaded = false;
                   _testResult = null;
@@ -3562,28 +3655,7 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
           const SizedBox(height: 32),
 
           // Save button
-          ElevatedButton(
-            onPressed: _isSaving || _creationComplete ? null : _save,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.accent,
-              foregroundColor: Colors.black,
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12)),
-            ),
-            child: _isSaving
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: Colors.black),
-                  )
-                : Text(_creationComplete
-                    ? context.l10n.settingsInstanceCreated
-                    : widget.isEditing
-                        ? context.l10n.settingsSaveChanges
-                        : context.l10n.settingsAddInstance),
-          ),
+          save,
 
           // Hardcover (Chaptarr, editing only). The token is verified by the
           // server and stored encrypted there; it is never read back.
@@ -3733,9 +3805,7 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
             ],
           ],
         ],
-      )),
-    );
-  }
+      );
 }
 
 class _MediaPathMappingFields {

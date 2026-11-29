@@ -2,12 +2,15 @@ import 'package:cantinarr/l10n/operations_labels.dart';
 import 'package:cantinarr/l10n/l10n.dart';
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/layout/adaptive.dart';
+import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_sheet.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../auth/data/auth_service.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../data/apple_tv_service.dart';
@@ -359,6 +362,9 @@ class _TVEditor extends StatefulWidget {
 class _TVEditorState extends State<_TVEditor> {
   late final _name = TextEditingController(text: widget.tv.name);
   late final _address = TextEditingController(text: widget.tv.address);
+  late String _savedName = widget.tv.name;
+  late String _savedAddress = widget.tv.address;
+  Set<int> _savedGrants = {};
   List<UserSummary>? _users;
   Set<int> _grants = {};
   bool _busy = true;
@@ -385,6 +391,7 @@ class _TVEditorState extends State<_TVEditor> {
         setState(() {
           _users = users;
           _grants = grants;
+          _savedGrants = Set.of(grants);
         });
     });
   }
@@ -406,11 +413,29 @@ class _TVEditorState extends State<_TVEditor> {
     }
   }
 
-  Future<void> _save() => _run(() async {
+  bool get _detailsChanged =>
+      _name.text != _savedName || _address.text != _savedAddress;
+  bool _hasChanges() =>
+      _users != null && (_detailsChanged || !setEquals(_grants, _savedGrants));
+
+  Future<void> _save() async {
+    if (_busy || _users == null) return;
+    await _run(() async {
+      if (_detailsChanged) {
         await widget.service.update(widget.tv.id, _name.text, _address.text);
+        if (!mounted) return;
+        _savedName = _name.text;
+        _savedAddress = _address.text;
+      }
+      if (!setEquals(_grants, _savedGrants)) {
         await widget.service.saveGrants(widget.tv.id, _grants);
-        if (mounted) Navigator.pop(context);
-      });
+        if (!mounted) return;
+        _savedGrants = Set.of(_grants);
+      }
+      Navigator.pop(context);
+    });
+  }
+
   Future<void> _check() => _run(() async {
         await widget.service.check(widget.tv.id);
         if (mounted)
@@ -453,8 +478,32 @@ class _TVEditorState extends State<_TVEditor> {
   }
 
   @override
-  Widget build(BuildContext context) => AppSheet(
-          child: Column(
+  Widget build(BuildContext context) => Padding(
+        padding:
+            EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.85),
+          child: SettingsSaveAction(
+            shrinkWrap: true,
+            hasChanges: _hasChanges,
+            edits: Listenable.merge([_name, _address]),
+            feedback:
+                _users != null && _error != null ? _ErrorText(_error!) : null,
+            button: (focus) => FilledButton(
+              focusNode: focus,
+              onPressed: _busy || _users == null ? null : _save,
+              child: Text(context.l10n.opsSave),
+            ),
+            content: (save) => SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: AppTheme.spaceXl),
+              child: _fields(save),
+            ),
+          ),
+        ),
+      );
+
+  Widget _fields(Widget save) => Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -496,15 +545,13 @@ class _TVEditorState extends State<_TVEditor> {
                               _grants.remove(user.id);
                             }
                           })),
-          if (_error != null) _ErrorText(_error!),
+          if (_users == null && _error != null) _ErrorText(_error!),
           if (_status != null)
             Padding(
                 padding: const EdgeInsets.only(top: 12), child: Text(_status!)),
           const SizedBox(height: 16),
           Wrap(spacing: 8, runSpacing: 8, children: [
-            FilledButton(
-                onPressed: _busy || _users == null ? null : _save,
-                child: Text(context.l10n.opsSave)),
+            save,
             OutlinedButton(
                 onPressed: _busy ? null : _check,
                 child: Text(context.l10n.opsCheckConnection)),
@@ -521,7 +568,7 @@ class _TVEditorState extends State<_TVEditor> {
                 child: LinearProgressIndicator()),
           const SizedBox(height: 24),
         ],
-      ));
+      );
 }
 
 class _ErrorText extends StatelessWidget {
