@@ -442,7 +442,9 @@ POST   /api/requests                       # user: create (movie/tv by tmdb_id; 
                                            #   release-group id; optional instance_id for every media
                                            #   type — see the library-selection notes). A kids account
                                            #   asking for a movie/show outside its limits gets 404
-                                           #   "not available" (503 when the limit could not be checked)
+                                           #   "not available" (503 when the limit could not be checked).
+                                           #   For books this is format-wide: book_edition and narration
+                                           #   choice keys are rejected. Use /api/requests/book-narrations.
 GET    /api/requests                       # user: own request history (a kids account's hidden
                                            #   movie/show rows are left out)
 GET    /api/admin/requests/history         # admin: all saved requests, newest ID first; q (literal title substring,

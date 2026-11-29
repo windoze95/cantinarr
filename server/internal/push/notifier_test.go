@@ -192,6 +192,13 @@ func TestDecisionMessageScopesBookDenialAndBothApproval(t *testing.T) {
 	if approved != "Flock eBook and Audiobook are on the way" {
 		t.Fatalf("approved body = %q", approved)
 	}
+	_, exact := decisionMessage(map[string]interface{}{
+		"decision": "approved", "media_type": "book", "title": "The Hobbit · Andy Serkis",
+		"book_format": "audiobook", "exact_narration": true,
+	})
+	if exact != "The Hobbit · Andy Serkis was approved for delivery to the library" {
+		t.Fatalf("recording approval must only announce the decision: %q", exact)
+	}
 	_, movie := decisionMessage(map[string]interface{}{
 		"decision": "approved", "media_type": "movie", "title": "The Matrix",
 	})
