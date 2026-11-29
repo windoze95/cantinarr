@@ -99,10 +99,17 @@ Future<void> _show(WidgetTester tester, Finder finder) async {
   await tester.pumpAndSettle();
 }
 
+/// Taps the copy a person can reach: Save stays pinned while there are edits.
+/// The previous save's snack bar is dismissed first, as it covers the footer.
 Future<void> _tap(WidgetTester tester, String title) async {
-  final finder = find.text(title);
-  await _show(tester, finder);
-  await tester.tap(finder);
+  await tester.pump(const Duration(seconds: 5));
+  await tester.pumpAndSettle();
+  var finder = find.text(title).hitTestable();
+  if (finder.evaluate().isEmpty) {
+    await _show(tester, find.text(title));
+    finder = find.text(title).hitTestable();
+  }
+  await tester.tap(finder.first);
   await tester.pumpAndSettle();
 }
 
@@ -257,6 +264,21 @@ void main() {
     await _show(tester, find.text('Requested content available · Waiting to send'));
     expect(find.textContaining('HTTP 503'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Save stays reachable while the form is scrolled to an edit',
+      (tester) async {
+    final adapter = _Adapter();
+    await _pump(tester, adapter);
+    await _show(tester, _field('Replace webhook URL'));
+    await tester.enterText(_field('Replace webhook URL'), _url);
+    tester.state<ScrollableState>(find.byType(Scrollable).first).position.jumpTo(0);
+    await tester.pumpAndSettle();
+    final save = find.text('Save').hitTestable();
+    expect(save, findsOneWidget);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(adapter.saved, {'enabled': true, 'url': _url});
   });
 
   testWidgets('an older server is named', (tester) async {
