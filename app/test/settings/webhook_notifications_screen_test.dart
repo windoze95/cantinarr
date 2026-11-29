@@ -235,6 +235,30 @@ void main() {
     await _show(tester, _field('Webhook URL'));
   });
 
+  testWidgets('phone layout fits a generated secret and recent deliveries',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final adapter = _Adapter()
+      ..settings['has_secret'] = false
+      ..settings['recent'] = [
+        {
+          'event': 'request_available',
+          'status': 'pending',
+          'detail': 'The webhook answered HTTP 503. It will be tried again.',
+          'updated_at': 1800000000
+        }
+      ];
+    await _pump(tester, adapter);
+    await _tap(tester, 'Generate');
+    await _show(tester, find.byTooltip('Copy signing secret'));
+    await _show(tester, find.text('Requested content available · Waiting to send'));
+    expect(find.textContaining('HTTP 503'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('an older server is named', (tester) async {
     await _pump(tester, _Adapter()..notFound = true);
     expect(find.textContaining('need a newer server'), findsOneWidget);
