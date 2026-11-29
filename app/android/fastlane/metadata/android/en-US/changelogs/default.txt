@@ -13,3 +13,4 @@ Verify Sonarr imports.
 Add one book format.
 Stuck download alerts without AI.
 Save settings without scrolling.
+Link and unlink native book formats; choose a copy in Book Details.

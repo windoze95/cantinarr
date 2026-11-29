@@ -16,7 +16,12 @@ import (
 )
 
 type Handler struct {
-	service *Service
+	service        *Service
+	linkPermission auth.PermissionAuthorizer
+}
+
+func (h *Handler) SetBookLinkAuthorizer(authorize auth.PermissionAuthorizer) {
+	h.linkPermission = authorize
 }
 
 func NewHandler(service *Service) *Handler {

@@ -1692,6 +1692,31 @@ func (c *Client) GetFailedDownloadPolicy() (autoRedownloadFailed bool, err error
 
 // GetAllBooksContext is a bounded, complete library read for catalog matching.
 func (c *Client) GetAllBooksContext(ctx context.Context) ([]Book, error) {
+	return readCompleteLibrary[Book](ctx, c)
+}
+
+// LinkBook is the narrow native projection used to review manual links. Keep
+// missing status distinct from false/zero and the upstream creation timestamp
+// verbatim. Numeric IDs alone can be reused after a delete or rescan.
+type LinkBook struct {
+	ID               int    `json:"id"`
+	AuthorID         int    `json:"authorId"`
+	ForeignBookID    string `json:"foreignBookId"`
+	ForeignEditionID string `json:"foreignEditionId"`
+	MediaType        string `json:"mediaType"`
+	Added            string `json:"added"`
+	Title            string `json:"title"`
+	Monitored        *bool  `json:"monitored"`
+	Statistics       struct {
+		BookFileCount *int `json:"bookFileCount"`
+	} `json:"statistics"`
+}
+
+func (c *Client) LinkBooks(ctx context.Context) ([]LinkBook, error) {
+	return readCompleteLibrary[LinkBook](ctx, c)
+}
+
+func readCompleteLibrary[T any](ctx context.Context, c *Client) ([]T, error) {
 	response, err := c.doRequestContext(ctx, http.MethodGet, "/api/v1/book")
 	if err != nil {
 		return nil, err
@@ -1700,7 +1725,7 @@ func (c *Client) GetAllBooksContext(ctx context.Context) ([]Book, error) {
 	if response.StatusCode != http.StatusOK {
 		return nil, transporterr.HTTP(fmt.Sprintf("chaptarr book list returned status %d", response.StatusCode), response)
 	}
-	var books []Book
+	var books []T
 	if err = json.NewDecoder(io.LimitReader(response.Body, 32<<20)).Decode(&books); err != nil {
 		return nil, fmt.Errorf("invalid library response")
 	}

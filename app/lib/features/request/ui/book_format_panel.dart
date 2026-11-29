@@ -24,6 +24,8 @@ class BookFormatPanel extends StatefulWidget {
   final List<LibraryChoice> requestLibraries;
   final String? defaultRequestLibraryId;
   final bool chooseRequestLibrary;
+  final BookRequestFormat? onlyFormat;
+  final Future<bool> Function()? verifySelection;
 
   /// The search text that surfaced this book, when it came from a search. The
   /// server needs it to re-find the exact metadata record at add time; a
@@ -57,6 +59,8 @@ class BookFormatPanel extends StatefulWidget {
     this.requestLibraries = const [],
     this.defaultRequestLibraryId,
     this.chooseRequestLibrary = false,
+    this.onlyFormat,
+    this.verifySelection,
     this.searchTerm,
     required this.service,
     this.ownership,
@@ -211,7 +215,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     final foreignId = widget.foreignId;
     final generation = ++_checkGeneration;
     try {
-      final detail = await widget.service.checkBookStatusDetail(
+      var detail = await widget.service.checkBookStatusDetail(
         foreignId,
         instanceId: _instanceId,
         title: widget.title,
@@ -223,6 +227,13 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
         return;
       }
       setState(() {
+        if (widget.onlyFormat != null &&
+            (detail.canonicalForeignId?.isNotEmpty ?? false) &&
+            detail.canonicalForeignId != foreignId) {
+          detail = const BookRequestStatusDetail(
+              isKnown: false,
+              unknownReason: BookStatusUnknownReason.identityNeedsAttention);
+        }
         _refreshFailed = !detail.isKnown;
         if (detail.isKnown ||
             !_hasLiveDetail ||
@@ -345,6 +356,17 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       return;
     }
     final requestKey = (widget.foreignId, widget.instanceId);
+    final verify = widget.verifySelection;
+    if (verify != null) {
+      setState(() => _choosingLibrary = true);
+      try {
+        if (!await verify() ||
+            !mounted ||
+            requestKey != (widget.foreignId, widget.instanceId)) return;
+      } finally {
+        if (mounted) setState(() => _choosingLibrary = false);
+      }
+    }
     String? target;
     if (widget.chooseRequestLibrary) {
       setState(() => _choosingLibrary = true);
@@ -581,19 +603,22 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
                     style: Theme.of(context).textTheme.titleSmall),
               ),
               const Divider(height: 1, color: AppTheme.border),
-              _row(
-                detail,
-                format: BookRequestFormat.ebook,
-                icon: Icons.menu_book,
-                download: _sameLibrary ? widget.ebookDownload : null,
-              ),
-              const Divider(height: 1, indent: 52, color: AppTheme.border),
-              _row(
-                detail,
-                format: BookRequestFormat.audiobook,
-                icon: Icons.headphones,
-                download: _sameLibrary ? widget.audiobookDownload : null,
-              ),
+              if (widget.onlyFormat != BookRequestFormat.audiobook)
+                _row(
+                  detail,
+                  format: BookRequestFormat.ebook,
+                  icon: Icons.menu_book,
+                  download: _sameLibrary ? widget.ebookDownload : null,
+                ),
+              if (widget.onlyFormat == null)
+                const Divider(height: 1, indent: 52, color: AppTheme.border),
+              if (widget.onlyFormat != BookRequestFormat.ebook)
+                _row(
+                  detail,
+                  format: BookRequestFormat.audiobook,
+                  icon: Icons.headphones,
+                  download: _sameLibrary ? widget.audiobookDownload : null,
+                ),
               if (_sameLibrary &&
                   widget.audiobookListen != null &&
                   detail.isKnown &&
@@ -606,20 +631,23 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
                         const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
                     child: widget.audiobookListen),
               const Divider(height: 1, color: AppTheme.border),
-              Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    key: const ValueKey('book-request-both'),
-                    onPressed: !_loading &&
-                            _inFlight.isEmpty &&
-                            _canRequest(detail, BookRequestFormat.both)
-                        ? () => _request(BookRequestFormat.both)
-                        : null,
-                    icon: const Icon(Icons.add),
-                    label: Text(context.l10n.browseRequestBoth),
-                  )),
+              if (widget.onlyFormat == null)
+                Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      key: const ValueKey('book-request-both'),
+                      onPressed: !_loading &&
+                              _inFlight.isEmpty &&
+                              _canRequest(detail, BookRequestFormat.both)
+                          ? () => _request(BookRequestFormat.both)
+                          : null,
+                      icon: const Icon(Icons.add),
+                      label: Text(context.l10n.browseRequestBoth),
+                    )),
               for (final d in _delivery)
-                if (!{'complete', 'cancelled'}.contains(d['state']))
+                if ((widget.onlyFormat == null ||
+                        d['format'] == widget.onlyFormat!.value) &&
+                    !{'complete', 'cancelled'}.contains(d['state']))
                   Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 16),
                       child: Wrap(spacing: 12, children: [
@@ -637,16 +665,17 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
                                       ? context.l10n.browseEBook
                                       : context.l10n.browseAudiobook))),
                       ])),
-              for (final id in cancellable)
-                Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: TextButton(
-                            onPressed: _actions.contains(id)
-                                ? null
-                                : () => _deliveryAction(id, 'cancel'),
-                            child: Text(context.l10n.browseCancelRequest)))),
+              if (widget.onlyFormat == null)
+                for (final id in cancellable)
+                  Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton(
+                              onPressed: _actions.contains(id)
+                                  ? null
+                                  : () => _deliveryAction(id, 'cancel'),
+                              child: Text(context.l10n.browseCancelRequest)))),
             ],
           ),
         ),
@@ -729,6 +758,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       BookRequestFormat.ebook,
       BookRequestFormat.audiobook,
     ]) {
+      if (widget.onlyFormat != null && widget.onlyFormat != format) continue;
       final wait = detail.waitFor(format);
       if (wait != null)
         reasons[wait.reason] = browseLabel(context, wait.explanation);

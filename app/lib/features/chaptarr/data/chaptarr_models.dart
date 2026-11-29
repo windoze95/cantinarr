@@ -495,6 +495,9 @@ class ChaptarrEdition {
 /// A book managed by Chaptarr. Carries its editions (and, when fetched with
 /// author context, the owning author) plus statistics for the status line.
 class ChaptarrBook {
+  /// Verbatim creation timestamp used with the native IDs for a reviewed copy.
+  final String? added;
+  final bool linkStateKnown;
   final int id;
   final String title;
   final int authorId;
@@ -539,6 +542,8 @@ class ChaptarrBook {
   final List<ChaptarrLink> links;
 
   const ChaptarrBook({
+    this.added,
+    this.linkStateKnown = false,
     required this.id,
     required this.title,
     this.authorId = 0,
@@ -565,6 +570,9 @@ class ChaptarrBook {
   });
 
   factory ChaptarrBook.fromJson(Map<String, dynamic> json) => ChaptarrBook(
+        added: json['added'] is String ? json['added'] as String : null,
+        linkStateKnown: json['monitored'] is bool &&
+            json['statistics']?['bookFileCount'] is int,
         id: json['id'] as int? ?? 0,
         title: json['title'] as String? ?? 'Untitled',
         authorId: json['authorId'] as int? ?? 0,

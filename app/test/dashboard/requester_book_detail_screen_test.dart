@@ -30,6 +30,98 @@ import 'package:go_router/go_router.dart';
 /// payload's title names an unresolvable book, and a dead id degrades to a
 /// graceful not-found state that points back to the Books tab.
 void main() {
+  for (final four in [false, true]) {
+    testWidgets('original link to exact alternate copy, four=$four',
+        (tester) async {
+      final copies = [
+        for (final (id, key, format) in [
+          (40, 'gr:34291', 'audiobook'),
+          (203, 'hc:1494006', 'ebook'),
+          if (four) (93, 'hc:1494006', 'audiobook'),
+          if (four) (152, 'gr:34291', 'ebook'),
+        ])
+          {
+            'id': id,
+            'authorId': 1,
+            'foreignBookId': key,
+            'foreignEditionId': 'edition:$id',
+            'title': 'Dalemark',
+            'added': '2026-11-29T00:27:09Z',
+            'mediaType': format,
+            'monitored': id == 40,
+            'statistics': {'bookFileCount': 0},
+          },
+      ];
+      final adapter = _BooksAdapter(
+          lookupOverride: (key) async =>
+              copies.where((b) => b['foreignBookId'] == key).toList())
+        ..links = [
+          {
+            'id': 7,
+            'ebook': 'hc:1494006',
+            'audiobook': 'gr:34291',
+            'copies': copies
+          }
+        ];
+      final (:router, container: _) = await _pumpRouter(tester, adapter: adapter,
+          authState: four ? _exactDownloadBooksState(true) : _booksState);
+      router.go('/detail/book/gr%3A34291?source=chaptarr&instance_id=books');
+      await tester.pumpAndSettle();
+      expect(adapter.statusForeignIds.last, 'gr:34291');
+      await tester.ensureVisible(find.text('Linked copies'));
+      await tester.tap(find.text('Linked copies'));
+      await tester.pumpAndSettle();
+      for (final b in copies) {
+        expect(find.textContaining(' · #${b['id']}'), findsOneWidget);
+      }
+      final choice = find.textContaining(' · #203');
+      await tester.ensureVisible(choice);
+      await tester.tap(choice);
+      await tester.pumpAndSettle();
+      final destination = tester.widget<RequesterBookDetailScreen>(find.byType(RequesterBookDetailScreen));
+      expect(destination.foreignId, 'hc:1494006');
+      expect(find.textContaining('Request status applies to this catalog ID'), findsOneWidget);
+      expect(adapter.statusForeignIds.last, 'hc:1494006');
+      expect(adapter.statusInstanceIds.last, 'books');
+      expect(find.byKey(const ValueKey('book-format-row:audiobook')),
+          findsNothing);
+      expect(find.byKey(const ValueKey('book-request-both')), findsNothing);
+      final request = find.byKey(const ValueKey('book-format-row:ebook'));
+      if (four) {
+        expect(adapter.fileReads, [203]);
+        final reviewed = adapter.links;
+        adapter.links = []; // withdrawn after display, before submission
+        await tester.ensureVisible(request);
+        await tester.tap(request);
+        await tester.pumpAndSettle();
+        expect(adapter.requestBodies, isEmpty);
+        expect(find.byType(BookFormatPanel), findsNothing);
+        adapter.links = reviewed;
+        await tester.tap(find.textContaining('Could not verify linked copies'));
+        await tester.pumpAndSettle();
+      }
+      await tester.ensureVisible(request);
+      await tester.tap(request);
+      await tester.pumpAndSettle();
+      expect(adapter.requestBodies.single,
+          containsPair('foreign_id', 'hc:1494006'));
+      expect(
+          adapter.requestBodies.single, containsPair('book_format', 'ebook'));
+      expect(
+          adapter.requestBodies.single, containsPair('instance_id', 'books'));
+      expect(
+          adapter.requestBodies.single.containsKey('book_record_id'), isFalse);
+      adapter.links = []; // link retired or grant revoked before a cold reopen
+      router.go('/dashboard/books');
+      await tester.pumpAndSettle();
+      router.go(
+          '/detail/book/hc%3A1494006?source=chaptarr&instance_id=books&book_link=7&copy=203');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Could not verify linked copies'),
+          findsOneWidget);
+      expect(find.byType(BookFormatPanel), findsNothing);
+    });
+  }
   testWidgets('a route refresh without its search payload keeps loaded details',
       (tester) async {
     final adapter = _BooksAdapter();
@@ -1024,6 +1116,8 @@ Dio _fakeDio({String ownedCover = '', _BooksAdapter? adapter}) {
 /// Serves requester metadata/status plus the live Chaptarr records an admin
 /// resolves before showing the internal module link.
 class _BooksAdapter implements HttpClientAdapter {
+  List<Map<String, dynamic>> links = [];
+  final fileReads = <int?>[];
   final Future<List<Map<String, dynamic>>> Function(String)? lookupOverride;
   final Future<void>? filesReady;
   final bool verifiedIdentity;
@@ -1098,6 +1192,8 @@ class _BooksAdapter implements HttpClientAdapter {
         'status': 'requested',
         'book_formats': {format: 'requested'},
       };
+    } else if (options.path == '/api/requests/book-links') {
+      body = {'links': links};
     } else if (options.path == '/api/requests/book-library') {
       final instanceId = options.queryParameters['instance_id'].toString();
       libraryInstanceIds.add(instanceId);
@@ -1216,6 +1312,8 @@ class _BooksAdapter implements HttpClientAdapter {
               '555' || 'Dune Messiah' => [_duneLookup()],
               _ => <Object>[],
             };
+    } else if (options.path.endsWith('/api/v1/book/203') && links.isNotEmpty) {
+      body = (links.single['copies'] as List).singleWhere((copy) => copy['id'] == 203);
     } else if (options.path.endsWith('/api/v1/book/42')) {
       body = _liveBook(id: 42, mediaType: 'ebook');
     } else if (options.path.endsWith('/api/v1/book/43')) {
@@ -1231,6 +1329,7 @@ class _BooksAdapter implements HttpClientAdapter {
     } else if (options.path.endsWith('/api/v1/bookfile')) {
       await filesReady;
       final bookId = options.queryParameters['bookId'] as int?;
+      fileReads.add(bookId);
       body = bookFiles && (bookId == 42 || bookId == 43)
           ? [
               {

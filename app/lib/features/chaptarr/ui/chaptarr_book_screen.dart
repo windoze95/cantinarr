@@ -12,9 +12,11 @@ import '../../media_download/data/media_download_models.dart';
 import '../../media_download/ui/media_download_button.dart';
 import '../data/chaptarr_api_service.dart';
 import '../data/chaptarr_models.dart';
+import '../data/book_format_links.dart';
 import 'chaptarr_book_detail_sheet.dart';
 import 'chaptarr_releases_screen.dart';
 import 'widgets/book_status.dart';
+import 'book_link_controls.dart';
 import 'widgets/format_badge.dart';
 import 'widgets/format_picker.dart';
 import 'widgets/search_actions.dart';
@@ -28,12 +30,14 @@ class ChaptarrBookScreen extends ConsumerStatefulWidget {
   final String instanceId;
   final List<ChaptarrBook> records;
   final String? bookTitle;
+  final bool exactCopy;
 
   const ChaptarrBookScreen({
     super.key,
     required this.instanceId,
     required this.records,
     this.bookTitle,
+    this.exactCopy = false,
   });
 
   @override
@@ -69,9 +73,21 @@ class _ChaptarrBookScreenState extends ConsumerState<ChaptarrBookScreen> {
           ? await _service.getBooks(authorId: seed.authorId)
           : await Future.wait(_records.map((r) => _service.getBookById(r.id)));
       final refreshed = library
-          .where((book) => book.groupKey == seed.groupKey)
+          .where((book) => widget.exactCopy
+              ? seed.sameCopy(book)
+              : book.groupKey == seed.groupKey)
           .toList()
         ..sort((a, b) => a.format.index.compareTo(b.format.index));
+      if (widget.exactCopy &&
+          (refreshed.length != 1 || !refreshed.single.reviewable)) {
+        if (mounted) {
+          setState(() {
+            _error = context.l10n.bookLinkStale;
+            _isLoading = false;
+          });
+        }
+        return;
+      }
       final records = refreshed.isEmpty ? _records : refreshed;
       final results = await Future.wait(
         records.map((r) => _service.getBookFiles(bookId: r.id)),
@@ -79,7 +95,10 @@ class _ChaptarrBookScreenState extends ConsumerState<ChaptarrBookScreen> {
       if (!mounted) return;
       final map = <int, List<ChaptarrBookFile>>{};
       for (var i = 0; i < records.length; i++) {
-        map[records[i].id] = results[i];
+        final id = records[i].id;
+        map[id] = widget.exactCopy
+            ? results[i].where((file) => file.bookId == id).toList()
+            : results[i];
       }
       setState(() {
         _liveRecords = records;
@@ -99,6 +118,7 @@ class _ChaptarrBookScreenState extends ConsumerState<ChaptarrBookScreen> {
   Future<void> _automaticSearch() async {
     final chosen = await pickFormatRecords(context, _records);
     if (chosen == null || !mounted) return;
+    if (widget.exactCopy && (!await _verifyCopy() || !mounted)) return;
     final primary = chosen.first;
     try {
       await _service.searchBook(chosen.map((record) => record.id).toList());
@@ -118,6 +138,7 @@ class _ChaptarrBookScreenState extends ConsumerState<ChaptarrBookScreen> {
   Future<void> _interactiveSearch() async {
     final chosen = await pickInteractiveFormatRecord(context, _records);
     if (chosen == null || !mounted) return;
+    if (widget.exactCopy && (!await _verifyCopy() || !mounted)) return;
     Navigator.of(context, rootNavigator: true).push(
       AmbientPageRoute(
         builder: (_) => ChaptarrReleasesScreen(
@@ -135,9 +156,22 @@ class _ChaptarrBookScreenState extends ConsumerState<ChaptarrBookScreen> {
       instanceId: widget.instanceId,
       records: _records,
       bookTitle: widget.bookTitle,
+      verifyCopy: widget.exactCopy ? _verifyCopy : null,
     );
     // The sheet returns true after an Automatic/Interactive search.
     if (changed == true && mounted) _load();
+  }
+
+  Future<bool> _verifyCopy() async {
+    final seed = widget.records.single;
+    try {
+      final live = await _service.getBookById(seed.id);
+      if (live.reviewable && seed.sameCopy(live)) return true;
+    } catch (_) {
+      // A failed identity read cannot authorize an action on a numeric ID.
+    }
+    if (mounted) setState(() => _error = context.l10n.bookLinkUnavailable);
+    return false;
   }
 
   @override
@@ -173,16 +207,19 @@ class _ChaptarrBookScreenState extends ConsumerState<ChaptarrBookScreen> {
           child: Column(
         children: [
           Expanded(child: _buildBody()),
-          _ActionBar(
-            onAutomatic: _automaticSearch,
-            onInteractive: _interactiveSearch,
-          ),
+          if (!widget.exactCopy || (!_isLoading && _error == null))
+            _ActionBar(
+              onAutomatic: _automaticSearch,
+              onInteractive: _interactiveSearch,
+            ),
         ],
       )),
     );
   }
 
   Widget _buildBody() {
+    if (widget.exactCopy && _isLoading)
+      return const Center(child: CircularProgressIndicator());
     if (_error != null) {
       return FullScreenError(message: _error!, onRetry: _load);
     }
@@ -192,12 +229,19 @@ class _ChaptarrBookScreenState extends ConsumerState<ChaptarrBookScreen> {
       child: ListView(
         padding: const EdgeInsets.symmetric(vertical: 8),
         children: [
-          _BookHeader(records: _records, onTap: _openDetail),
+          if (widget.exactCopy)
+            ListTile(
+                title: Text(copyLabel(context, _records.single)),
+                subtitle: Text(copyState(context, _records.single)),
+                onTap: _openDetail)
+          else
+            _BookHeader(records: _records, onTap: _openDetail),
           const Divider(color: AppTheme.border, height: 1),
           for (final r in _records)
             _FormatSection(
               instanceId: widget.instanceId,
               record: r,
+              exactCopy: widget.exactCopy,
               files: _filesByBook[r.id] ?? const [],
               loading: _isLoading,
               onTap: _openDetail,
@@ -266,6 +310,7 @@ class _BookHeader extends StatelessWidget {
 /// availability/file line, and a read-only monitor indicator (the toggle lives
 /// on the author screen's card).
 class _FormatSection extends ConsumerWidget {
+  final bool exactCopy;
   final String instanceId;
   final ChaptarrBook record;
   final List<ChaptarrBookFile> files;
@@ -273,6 +318,7 @@ class _FormatSection extends ConsumerWidget {
   final VoidCallback onTap;
 
   const _FormatSection({
+    required this.exactCopy,
     required this.instanceId,
     required this.record,
     required this.files,
@@ -287,7 +333,11 @@ class _FormatSection extends ConsumerWidget {
     final hasFile = file != null;
     final line = hasFile
         ? '${file.qualityName ?? context.l10n.adminDownloaded} — ${file.sizeFormatted}'
-        : (loading ? context.l10n.adminChecking : status.text);
+        : (loading
+            ? context.l10n.adminChecking
+            : exactCopy
+                ? copyState(context, record)
+                : status.text);
     final connection = ref.watch(authProvider).valueOrNull?.connection;
     final downloadsEnabled =
         connection?.mediaDownloadsEnabledFor(instanceId) ?? false;

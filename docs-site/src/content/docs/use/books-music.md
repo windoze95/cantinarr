@@ -17,6 +17,8 @@ An ebook and audiobook may be distinct records in the library. Similar titles an
 
 ### Read or listen
 
+If **Linked copies** appears on Book Details, expand it to choose a native record. Its local file count and monitoring belong to that copy. Request status belongs to the catalog ID and format, even if there are several copies. Administrators can [link or unlink formats on the Chaptarr author page](/integrations/guides/books/#link-separate-catalog-entries-on-an-author-page).
+
 If the administrator enabled file downloads, an available file can be saved to your device. If Audiobookshelf is connected and your account has access, an audiobook may offer **Listen**. These features require separate setup from requesting the book.
 
 Choose your supported listening app in **Settings > Account > Listening apps**. Install the app and sign into the intended Audiobookshelf server first.

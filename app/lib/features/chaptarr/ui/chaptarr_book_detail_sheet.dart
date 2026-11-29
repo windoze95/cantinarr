@@ -11,6 +11,8 @@ import '../../media_detail/logic/title_links.dart';
 import '../../media_access/ui/book_listen_actions.dart';
 import '../data/chaptarr_api_service.dart';
 import '../data/chaptarr_models.dart';
+import '../data/book_format_links.dart';
+import 'book_link_controls.dart';
 import '../logic/book_links.dart';
 import 'chaptarr_releases_screen.dart';
 import 'widgets/book_link_chips.dart';
@@ -28,6 +30,7 @@ Future<bool?> showChaptarrBookDetailSheet(
   required String instanceId,
   required List<ChaptarrBook> records,
   String? bookTitle,
+  Future<bool> Function()? verifyCopy,
 }) {
   return showAppSheet<bool>(
     context,
@@ -35,6 +38,7 @@ Future<bool?> showChaptarrBookDetailSheet(
       instanceId: instanceId,
       records: records,
       bookTitle: bookTitle,
+      verifyCopy: verifyCopy,
     ),
   );
 }
@@ -43,11 +47,14 @@ Future<bool?> showChaptarrBookDetailSheet(
 /// with Automatic/Interactive search actions that prompt for a format when the
 /// title has both an ebook and an audiobook record.
 class _ChaptarrBookDetailSheet extends ConsumerStatefulWidget {
+  final Future<bool> Function()? verifyCopy;
+  bool get exactCopy => verifyCopy != null;
   final String instanceId;
   final List<ChaptarrBook> records;
   final String? bookTitle;
 
   const _ChaptarrBookDetailSheet({
+    this.verifyCopy,
     required this.instanceId,
     required this.records,
     this.bookTitle,
@@ -65,6 +72,7 @@ class _ChaptarrBookDetailSheetState
   List<({ChaptarrHistoryRecord record, BookFormat format})> _history = [];
   bool _historyLoading = true;
   String? _historyError;
+  bool? _copyVerified;
 
   ChaptarrBook get _primary => _records.first;
 
@@ -92,6 +100,7 @@ class _ChaptarrBookDetailSheetState
 
   Future<void> _refreshDetails() async {
     await _refreshRecords();
+    if (!mounted || (widget.exactCopy && _copyVerified != true)) return;
     await _loadHistory();
   }
 
@@ -101,8 +110,16 @@ class _ChaptarrBookDetailSheetState
         _records.map((record) => _service.getBookById(record.id)),
       );
       if (!mounted) return;
+      if (widget.exactCopy &&
+          (!records.single.reviewable ||
+              !widget.records.single.sameCopy(records.single))) {
+        setState(() => _copyVerified = false);
+        return;
+      }
+      _copyVerified = true;
       setState(() => _records = records);
     } catch (_) {
+      if (mounted && widget.exactCopy) setState(() => _copyVerified = false);
       // Keep the records that opened the sheet. History still loads below and
       // one secondary endpoint must not block the visible book state.
     }
@@ -118,7 +135,13 @@ class _ChaptarrBookDetailSheetState
     final results = await Future.wait(_records.map((record) async {
       try {
         final events = await _service.getBookHistory(record.id);
-        return (events: events, format: record.format, failed: false);
+        return (
+          events: widget.exactCopy
+              ? events.where((e) => e.bookId == record.id).toList()
+              : events,
+          format: record.format,
+          failed: false
+        );
       } catch (_) {
         return (
           events: <ChaptarrHistoryRecord>[],
@@ -163,6 +186,7 @@ class _ChaptarrBookDetailSheetState
     final translations = context.l10n;
     final chosen = await pickFormatRecords(context, _records);
     if (chosen == null || !mounted) return;
+    if (widget.exactCopy && (!await _canAct() || !mounted)) return;
     final primary = chosen.first;
     final messenger = ScaffoldMessenger.of(context);
     try {
@@ -183,6 +207,7 @@ class _ChaptarrBookDetailSheetState
   Future<void> _interactiveSearch() async {
     final chosen = await pickInteractiveFormatRecord(context, _records);
     if (chosen == null || !mounted) return;
+    if (widget.exactCopy && (!await _canAct() || !mounted)) return;
     final nav = Navigator.of(context, rootNavigator: true);
     Navigator.of(context).pop(true);
     nav.push(
@@ -201,8 +226,23 @@ class _ChaptarrBookDetailSheetState
     return (label: line.text, color: line.color);
   }
 
+  Future<bool> _canAct() async {
+    if (await widget.verifyCopy?.call() == true) return true;
+    if (mounted) setState(() => _copyVerified = false);
+    return false;
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.exactCopy && _copyVerified == null) {
+      return const AppSheet(child: Center(child: CircularProgressIndicator()));
+    }
+    if (widget.exactCopy && _copyVerified == false) {
+      return AppSheet(
+          child: TextButton(
+              onPressed: _refreshDetails,
+              child: Text(context.l10n.bookLinkUnavailable)));
+    }
     final title = _primary.title.isNotEmpty
         ? _primary.title
         : (widget.bookTitle ?? context.l10n.adminBook);
@@ -252,7 +292,9 @@ class _ChaptarrBookDetailSheetState
                 ),
               if (knownRecords.isEmpty && !hasUnknownFormat)
                 StatusPill(text: status.label, color: status.color),
-              if (knownRecords.isNotEmpty)
+              if (widget.exactCopy)
+                Text(copyState(context, _primary))
+              else if (knownRecords.isNotEmpty)
                 ...[BookFormat.ebook, BookFormat.audiobook]
                     .where((format) =>
                         knownRecords.any((record) => record.format == format))
@@ -268,7 +310,8 @@ class _ChaptarrBookDetailSheetState
                 }),
             ],
           ),
-          if (_records.any((book) =>
+          if (!widget.exactCopy &&
+              _records.any((book) =>
                   book.format == BookFormat.audiobook && book.hasFile) &&
               (_primary.foreignBookId?.isNotEmpty ?? false))
             BookListenActions(

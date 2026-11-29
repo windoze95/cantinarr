@@ -316,6 +316,29 @@ CREATE TABLE IF NOT EXISTS service_instances (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Manual book links are presentation-only. Both slots share one membership
+-- namespace. Retired links retain the two original identities and the actor.
+CREATE TABLE IF NOT EXISTS book_format_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
+    author_id INTEGER NOT NULL,
+    ebook_key TEXT NOT NULL,
+    audio_key TEXT NOT NULL CHECK(audio_key <> ebook_key),
+    ebook_id INTEGER NOT NULL,
+    audio_id INTEGER NOT NULL,
+    created_revision INTEGER NOT NULL,
+    proof TEXT NOT NULL,
+    created_by INTEGER NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    retired_at DATETIME,
+    retired_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS book_links_author ON book_format_links(instance_id,author_id) WHERE retired_at IS NULL;
+CREATE TRIGGER IF NOT EXISTS book_link_unique BEFORE INSERT ON book_format_links
+WHEN EXISTS (SELECT 1 FROM book_format_links WHERE instance_id=NEW.instance_id AND retired_at IS NULL
+    AND (ebook_key IN (NEW.ebook_key,NEW.audio_key) OR audio_key IN (NEW.ebook_key,NEW.audio_key)))
+BEGIN SELECT RAISE(ABORT,'book already linked'); END;
+
 -- Per-user automation routing preferences. A preference must name an assigned
 -- instance. It never grants or restricts access.
 CREATE TABLE IF NOT EXISTS user_default_instances (
@@ -1099,6 +1122,7 @@ func Open(dbPath string) (*sql.DB, error) {
 	migrations := []schemaMigration{
 		{alter: "ALTER TABLE user_ai_settings ADD COLUMN model_fallback_enabled BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN auto_add_users BOOLEAN NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE service_instances ADD COLUMN book_link_revision INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN tag_requests BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE request_dispatch ADD COLUMN delivery_started_at INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE request_dispatch ADD COLUMN music_search_phase TEXT NOT NULL DEFAULT ''"},

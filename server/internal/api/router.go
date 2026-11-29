@@ -104,6 +104,7 @@ func NewRouter(
 		availabilityHandler.SetConfigChangedObserver(configChanged)
 	}
 	r := chi.NewRouter()
+	requestHandler.SetBookLinkAuthorizer(authService.AuthorizePermission)
 	musicDiscovery := musicdiscovery.NewHandlerWithService(instanceStore, requestHandler.MusicCatalog())
 	// Hardcover trending for the Books tab, read with the token connected to
 	// the caller's Chaptarr instance; a token change drops that instance's
@@ -336,6 +337,10 @@ func NewRouter(
 			// accounts into granted, linked Cantinarr users. Access itself is
 			// the instance grant.
 			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Get("/instances/{instanceID}/media-access", mediaAccessHandler.GetLibraryAccess)
+			bookLinks := "/instances/{instanceID}/authors/{authorID}/book-links"
+			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Get(bookLinks, requestHandler.AdminBookLinks)
+			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Post(bookLinks, requestHandler.AdminBookLinks)
+			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Delete(bookLinks+"/{linkID}", requestHandler.AdminBookLinks)
 			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Put("/instances/{instanceID}/media-access", mediaAccessHandler.UpdateLibraryAccess)
 			r.With(auth.RequirePermission(auth.PermissionUsersManage)).Get("/media-servers/accounts", mediaAccessHandler.ListAccounts)
 			r.With(auth.RequirePermission(auth.PermissionUsersManage)).Get("/media-servers/{instanceID}/users", mediaAccessHandler.RemoteUsers)
@@ -546,6 +551,7 @@ func NewRouter(
 			r.Post("/requests/{requestID}/follow/stop", requestHandler.StopTVFollow)
 			r.Get("/requests/book-status", requestHandler.GetBookStatus)
 			r.Get("/requests/book-library", requestHandler.GetBookLibrary)
+			r.Get("/requests/book-links", requestHandler.PersonalBookLinks)
 			r.Get("/requests/book-recent", requestHandler.GetBookRecent)
 			r.Get("/requests/book-authors", requestHandler.GetBookAuthors)
 			r.Get("/requests/book-author", requestHandler.GetBookAuthor)

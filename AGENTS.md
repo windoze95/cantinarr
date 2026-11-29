@@ -80,6 +80,8 @@ Video media-library availability is a separate projection from arr acquisition s
 
 The admin request history endpoint (`request.Handler.ListHistory`, `/api/admin/requests/history`) is an aggregate title surface protected by `requests:manage` and a current administrator-role check. It exposes saved decisions across users, never library availability; keep it admin-only.
 
+Manual book-format links (`request/book_links.go`) are presentation only. The personal read checks the exact Chaptarr grant before and after live validation; the management read and edits require a current administrator. Neither foreign ID is a fulfillment alias.
+
 The TV library detail endpoint (`request.TVLibraryDetail`) separates native browsing from request matching: every native season remains visible when a match is missing, paused, conflicting, or unreadable, with per-season request blockers instead of a whole-page failure. Kids accounts still require an identifiable, permitted source for every season before the combined parent's metadata is exposed. The endpoint rechecks the explicit library grant after provider reads. Library-numbered requests validate selected seasons before writes and use the same source-title approval, quota, and revision-guarded dispatch path.
 
 ## Documentation

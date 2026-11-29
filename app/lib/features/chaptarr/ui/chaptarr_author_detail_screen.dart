@@ -14,6 +14,9 @@ import '../data/chaptarr_add_payload.dart';
 import '../data/chaptarr_api_service.dart';
 import '../data/chaptarr_image.dart';
 import '../data/chaptarr_models.dart';
+import '../data/book_format_links.dart';
+import '../../auth/logic/auth_provider.dart';
+import 'book_link_controls.dart';
 import 'chaptarr_book_screen.dart';
 import 'widgets/book_status.dart';
 import 'widgets/format_picker.dart';
@@ -40,7 +43,8 @@ class ChaptarrAuthorDetailScreen extends ConsumerStatefulWidget {
 
 class _ChaptarrAuthorDetailScreenState
     extends ConsumerState<ChaptarrAuthorDetailScreen> {
-  late final ChaptarrApiService _service;
+  late ChaptarrApiService _service;
+  int _generation = 0;
   ChaptarrAuthor? _author;
   List<ChaptarrBook> _books = [];
   bool _isLoading = true;
@@ -52,14 +56,34 @@ class _ChaptarrAuthorDetailScreenState
   @override
   void initState() {
     super.initState();
+    _start();
+  }
+
+  @override
+  void didUpdateWidget(covariant ChaptarrAuthorDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.instanceId != widget.instanceId ||
+        oldWidget.authorId != widget.authorId) {
+      _generation++;
+      _author = null;
+      _books = [];
+      _start();
+    }
+  }
+
+  void _start() {
     _service = ChaptarrApiService(
       backendDio: ref.read(backendClientProvider),
       instanceId: widget.instanceId,
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _load();
+    });
   }
 
   Future<void> _load() async {
+    final generation = ++_generation;
+    ref.invalidate(bookLinksProvider(_scope));
     setState(() => _isLoading = true);
     try {
       // Kick off both requests, then await — effectively parallel without the
@@ -68,7 +92,7 @@ class _ChaptarrAuthorDetailScreenState
       final booksFuture = _service.getBooks(authorId: widget.authorId);
       final author = await authorFuture;
       final books = await booksFuture;
-      if (!mounted) return;
+      if (!mounted || generation != _generation) return;
       books.sort((a, b) => (b.releaseDate ?? DateTime(0))
           .compareTo(a.releaseDate ?? DateTime(0)));
       setState(() {
@@ -78,7 +102,8 @@ class _ChaptarrAuthorDetailScreenState
         _error = null;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _generation) return;
+      _books = [];
       setState(() {
         _isLoading = false;
         _error = context.l10n.adminFailedToLoadAuthor((e).toString());
@@ -132,12 +157,13 @@ class _ChaptarrAuthorDetailScreenState
     }
   }
 
-  void _openBookGroup(List<ChaptarrBook> records) {
+  void _openBookGroup(List<ChaptarrBook> records, {bool exactCopy = false}) {
     Navigator.of(context, rootNavigator: true).push(
       AmbientPageRoute(
         builder: (_) => ChaptarrBookScreen(
           instanceId: widget.instanceId,
           records: records,
+          exactCopy: exactCopy,
           bookTitle: records.first.title,
         ),
       ),
@@ -229,10 +255,64 @@ class _ChaptarrAuthorDetailScreenState
     }
   }
 
-  void _showActions() {
+  LinkScope get _scope => (
+        instance: widget.instanceId,
+        author: widget.authorId,
+        foreign: null,
+        admin: ref.read(authProvider).asData?.value.user?.isAdmin == true
+      );
+
+  Future<void> _editLink(BookLinkView view, {BookFormatLink? unlink}) async {
+    final scope = _scope;
+    if (!scope.admin || view.revision == null) return;
+    final dio = ref.read(backendClientProvider);
+    final user = ref.read(authProvider).asData?.value.user?.id;
+    bool stillReviewing() =>
+        mounted &&
+        scope == _scope &&
+        ref.read(authProvider).asData?.value.user?.id == user &&
+        identical(ref.read(backendClientProvider), dio);
+    try {
+      if (unlink == null) {
+        final edit = await reviewBookLink(context, _books, view);
+        if (edit == null || !stillReviewing()) return;
+        await dio.post(authorLinksPath(scope), data: edit);
+      } else {
+        final confirmed = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+                  title: Text(ctx.l10n.bookLinkRemoveConfirm),
+                  content: Text('${unlink.ebook}\n${unlink.audio}'),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: Text(ctx.l10n.commonCancel)),
+                    FilledButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: Text(ctx.l10n.bookLinkUnlink)),
+                  ],
+                ));
+        if (confirmed != true || !stillReviewing()) return;
+        await dio.delete('${authorLinksPath(scope)}/${unlink.id}',
+            data: {'revision': view.revision});
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(context.l10n.bookLinkChanged)));
+      }
+    }
+    if (mounted && scope == _scope) {
+      ref.read(bookLinksChanged(scope.instance).notifier).state++;
+      await _load();
+    }
+  }
+
+  void _showActions(BookLinkView view) {
     final author = _author;
     if (author == null) return;
     showAuthorActions(context,
+        onLinkFormats: view.revision == null ? null : () => _editLink(view),
         service: _service,
         settings: LibrarySettingsService(
             dio: ref.read(backendClientProvider),
@@ -249,6 +329,17 @@ class _ChaptarrAuthorDetailScreenState
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(
+        authProvider.select((state) => state.asData?.value.user?.isAdmin));
+    final links = ref.watch(bookLinksProvider(_scope));
+    final view = !links.isLoading
+        ? links.asData?.value ?? const BookLinkView()
+        : const BookLinkView();
+    final linked = <String, BookFormatLink>{};
+    for (final link in view.links.where((l) => l.matches(_books))) {
+      linked[link.ebook] = link;
+      linked[link.audio] = link;
+    }
     final title =
         _author?.authorName ?? widget.authorName ?? context.l10n.adminAuthor;
     final groupedBooks = _groupedBooks();
@@ -256,12 +347,39 @@ class _ChaptarrAuthorDetailScreenState
     final otherBooks = <List<ChaptarrBook>>[];
     // A title belongs up top when either of its format records is monitored.
     // Append into each bucket so the existing newest-first order stays stable.
-    for (final records in groupedBooks) {
+    final shown = <int>{};
+    for (var records in groupedBooks) {
+      final link = linked[records.first.groupKey];
+      if (link != null) {
+        if (!shown.add(link.id)) continue;
+        records = link.copies;
+      }
       if (records.any((book) => book.monitored)) {
         monitoredBooks.add(records);
       } else {
         otherBooks.add(records);
       }
+    }
+
+    Widget card(List<ChaptarrBook> records) {
+      final link = linked[records.first.groupKey];
+      if (link == null) return _bookCard(records);
+      return ExpansionTile(
+        key: PageStorageKey('linked:${widget.instanceId}:${link.id}'),
+        title: Text(records.first.title),
+        subtitle: Text(context.l10n.bookLinkedCopies),
+        children: [
+          for (final b in records)
+            ListTile(
+                title: Text(copyLabel(context, b)),
+                subtitle: Text('${b.title}\n${copyState(context, b)}'),
+                onTap: () => _openBookGroup([b], exactCopy: true)),
+          if (view.revision != null)
+            TextButton(
+                onPressed: () => _editLink(view, unlink: link),
+                child: Text(context.l10n.bookLinkUnlink)),
+        ],
+      );
     }
 
     return Scaffold(
@@ -271,7 +389,7 @@ class _ChaptarrAuthorDetailScreenState
         title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
           IconButton(
-              onPressed: _author == null ? null : _showActions,
+              onPressed: _author == null ? null : () => _showActions(view),
               icon: const Icon(Icons.more_vert),
               tooltip: context.l10n.adminAuthorActions),
           IconButton(
@@ -292,18 +410,33 @@ class _ChaptarrAuthorDetailScreenState
                     children: [
                       if (_error != null)
                         ErrorBanner(message: _error!, onRetry: _load),
+                      if (links.hasError)
+                        ErrorBanner(
+                            message: context.l10n.bookLinkUnavailable,
+                            onRetry: _load),
+                      if (view.revision != null && !_isLoading)
+                        for (final link in view.links
+                            .where((l) => !linked.containsValue(l)))
+                          ListTile(
+                              title: Text(context.l10n.bookLinkStale),
+                              subtitle: Text('${link.ebook} · ${link.audio}'),
+                              trailing: IconButton(
+                                  tooltip: context.l10n.bookLinkUnlink,
+                                  icon: const Icon(Icons.link_off),
+                                  onPressed: () =>
+                                      _editLink(view, unlink: link))),
                       if (_author != null) _AuthorSummaryCard(author: _author!),
                       const SizedBox(height: 4),
                       if (monitoredBooks.isNotEmpty) ...[
                         _BookSectionHeading(
                             title: context.l10n.adminTrackedBooks),
-                        ...monitoredBooks.map(_bookCard),
+                        ...monitoredBooks.map(card),
                       ],
                       if (otherBooks.isNotEmpty) ...[
                         if (monitoredBooks.isNotEmpty)
                           _BookSectionHeading(
                               title: context.l10n.adminOtherBooks),
-                        ...otherBooks.map(_bookCard),
+                        ...otherBooks.map(card),
                       ],
                       if (_books.isEmpty && !_isLoading)
                         Padding(
@@ -345,6 +478,9 @@ ChaptarrBook _withMonitored(ChaptarrBook b, bool monitored) => ChaptarrBook(
       title: b.title,
       authorId: b.authorId,
       foreignBookId: b.foreignBookId,
+      foreignEditionId: b.foreignEditionId,
+      added: b.added,
+      linkStateKnown: b.linkStateKnown,
       titleSlug: b.titleSlug,
       overview: b.overview,
       releaseDate: b.releaseDate,

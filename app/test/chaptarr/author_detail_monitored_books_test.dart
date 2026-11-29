@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cantinarr/core/network/backend_client.dart';
+import 'package:cantinarr/core/models/user_profile.dart';
+import 'package:cantinarr/core/providers/realtime_provider.dart';
+import 'package:cantinarr/features/auth/logic/auth_provider.dart';
 import 'package:cantinarr/features/chaptarr/ui/chaptarr_author_detail_screen.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -16,9 +19,18 @@ typedef _Request = ({
   dynamic body,
 });
 
+class _Admin extends AuthNotifier {
+  @override
+  Future<AuthState> build() async => const AuthState(
+      user: UserProfile(id: 1, username: 'admin', role: 'admin'));
+}
+
 /// Serves an author and its books through the same proxied paths used by the
 /// real detail screen, while recording monitor updates for interaction tests.
 class _FakeAdapter implements HttpClientAdapter {
+  int revision = 0;
+  List<Map<String, dynamic>> links = [];
+  bool conflict = false;
   _FakeAdapter(
     List<Map<String, dynamic>> books, {
     this.deferMonitorPuts = false,
@@ -77,7 +89,31 @@ class _FakeAdapter implements HttpClientAdapter {
     ));
 
     dynamic response = <String, dynamic>{};
-    if (options.method == 'GET' && path.endsWith('/author/7')) {
+    if (path.endsWith('/authors/7/book-links')) {
+      if (options.method == 'POST') {
+        if (conflict) return ResponseBody.fromString('{}', 409);
+        links = [
+          {
+            'id': 1,
+            'ebook': requestBody['ebook'],
+            'audiobook': requestBody['audiobook'],
+            'copies': books
+          }
+        ];
+        revision++;
+      }
+      response = {'revision': revision, 'links': links};
+    } else if (options.method == 'DELETE' && path.endsWith('/book-links/1')) {
+      revision++;
+      links = [];
+    } else if (options.method == 'GET' && path.endsWith('/book/93')) {
+      response = {
+        ...books.singleWhere((b) => b['id'] == 93),
+        'added': '2026-12-01T10:00:00Z'
+      };
+    } else if (options.method == 'GET' && path.endsWith('/bookfile')) {
+      response = [];
+    } else if (options.method == 'GET' && path.endsWith('/author/7')) {
       response = {
         'id': 7,
         'authorName': 'Marcus Aurelius',
@@ -138,6 +174,7 @@ Future<_FakeAdapter> _pumpDetail(
   WidgetTester tester,
   List<Map<String, dynamic>> books, {
   bool deferMonitorPuts = false,
+  bool admin = false,
 }) async {
   tester.view.physicalSize = const Size(390, 844);
   tester.view.devicePixelRatio = 1;
@@ -153,7 +190,12 @@ Future<_FakeAdapter> _pumpDetail(
 
   await tester.pumpWidget(
     ProviderScope(
-      overrides: [backendClientProvider.overrideWithValue(dio)],
+      overrides: [
+        backendClientProvider.overrideWithValue(dio),
+        if (admin) authProvider.overrideWith(_Admin.new),
+        if (admin)
+          realtimeEventsProvider.overrideWithValue(const Stream.empty()),
+      ],
       child: const MaterialApp(
         home: ChaptarrAuthorDetailScreen(
           instanceId: 'inst1',
@@ -225,6 +267,91 @@ Future<void> _waitForPendingMonitorPuts(
 }
 
 void main() {
+  testWidgets('review four native rows, conflict, link, open one, unlink',
+      (tester) async {
+    final rows = [
+      for (final (id, key, format) in [
+        (40, 'gr:34291', 'audiobook'),
+        (152, 'gr:34291', 'ebook'),
+        (93, 'hc:1494006', 'audiobook'),
+        (203, 'hc:1494006', 'ebook'),
+      ])
+        {
+          ..._book(
+              id: id,
+              title: 'Dalemark',
+              groupKey: key,
+              releaseDate: DateTime(1994),
+              monitored: id == 40 || id == 203,
+              mediaType: format),
+          'foreignEditionId': 'edition:$id',
+          'added': '2026-11-29T00:27:09Z',
+        },
+    ];
+    final adapter = await _pumpDetail(tester, rows, admin: true);
+    Future<void> link() async {
+      await tester.tap(find.byTooltip('Author actions'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Link formats…'));
+      await tester.tap(find.text('Link formats…'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining(' · #203'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining(' · #40'));
+      await tester.pumpAndSettle();
+      final preview = tester.widget<Text>(find.textContaining(' · #203'));
+      for (final id in [40, 152, 93, 203]) {
+        expect(preview.data, contains(' · #$id'));
+      }
+      await tester.tap(find.text('Link formats…'));
+      await tester.pumpAndSettle();
+    }
+
+    adapter.conflict = true;
+    await link();
+    expect(_card('gr:34291'), findsOneWidget);
+    expect(_card('hc:1494006'), findsOneWidget);
+    adapter.conflict = false;
+    await link();
+    expect(_card('gr:34291'), findsNothing);
+    expect(_card('hc:1494006'), findsNothing);
+    await tester.tap(find.text('Linked copies'));
+    await tester.pumpAndSettle();
+    final choice = find.textContaining(' · #93');
+    await tester.ensureVisible(choice);
+    await tester.tap(choice);
+    await tester.pumpAndSettle();
+    expect(
+        adapter.requests
+            .where((r) => r.path.endsWith('/bookfile'))
+            .map((r) => r.query['bookId']),
+        ['93']);
+    // Numeric ID reused between the file screen and opening its detail sheet.
+    await tester.tap(find.textContaining(' · #93'));
+    await tester.pumpAndSettle();
+    expect(
+        find.textContaining('Could not verify linked copies'), findsOneWidget);
+    expect(adapter.requests.where((r) => r.path.endsWith('/history')), isEmpty);
+    Navigator.of(tester
+            .element(find.textContaining('Could not verify linked copies')))
+        .pop();
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Unlink copies'));
+    await tester.tap(find.text('Unlink copies'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(
+        of: find.byType(AlertDialog), matching: find.text('Unlink copies')));
+    await tester.pumpAndSettle();
+    expect(_card('gr:34291'), findsOneWidget);
+    expect(_card('hc:1494006'), findsOneWidget);
+    expect(
+        adapter.requests
+            .where((r) => r.method != 'GET')
+            .every((r) => r.path.contains('/book-links')),
+        isTrue);
+  });
   group('ChaptarrAuthorDetailScreen monitored books', () {
     testWidgets(
         'promotes monitored titles and keeps release-date order in both groups',

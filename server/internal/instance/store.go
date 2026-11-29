@@ -423,6 +423,14 @@ func (s *Store) Update(inst *Instance) error {
 	// membership: the same record ids mean different media there, so the next
 	// poll must re-seed rather than diff against the old server's queue.
 	if oldURL != inst.URL {
+		if inst.ServiceType == "chaptarr" {
+			if _, err := tx.Exec(`UPDATE book_format_links SET retired_at=CURRENT_TIMESTAMP WHERE instance_id=? AND retired_at IS NULL`, inst.ID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE service_instances SET book_link_revision=book_link_revision+1 WHERE id=?`, inst.ID); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec("DELETE FROM arr_queue_witness WHERE instance_id = ?", inst.ID); err != nil {
 			return fmt.Errorf("clear instance queue witness: %w", err)
 		}

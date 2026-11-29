@@ -21,6 +21,8 @@ import '../../discover/ui/book_browse_screen.dart';
 import '../../chaptarr/data/chaptarr_api_service.dart';
 import '../../chaptarr/data/chaptarr_image.dart';
 import '../../chaptarr/data/chaptarr_models.dart';
+import '../../chaptarr/data/book_format_links.dart';
+import '../../chaptarr/ui/book_link_controls.dart';
 import '../../chaptarr/logic/book_links.dart';
 import '../../chaptarr/logic/book_identity.dart';
 import '../../chaptarr/logic/book_publication.dart';
@@ -46,6 +48,7 @@ import '../data/book_library_service.dart';
 /// per-format ownership.
 class RequesterBookDetailScreen extends ConsumerStatefulWidget {
   final String foreignId;
+  final String? linkId, copyId;
   final String? titleHint;
   final ChaptarrBook? initialBook;
   final String? instanceId;
@@ -60,6 +63,8 @@ class RequesterBookDetailScreen extends ConsumerStatefulWidget {
   const RequesterBookDetailScreen({
     super.key,
     required this.foreignId,
+    this.linkId,
+    this.copyId,
     this.titleHint,
     this.initialBook,
     this.instanceId,
@@ -85,6 +90,26 @@ class _RequesterBookDetailScreenState
   int _recordsLoadGeneration = 0;
   String? _instanceId;
   bool get _isDiscovery => widget.discovery || widget.discoveryBook != null;
+  bool get _copyRoute => widget.linkId != null || widget.copyId != null;
+  LinkScope get _linkScope => (
+        instance: _instanceId!,
+        author: null,
+        foreign: widget.foreignId,
+        admin: false
+      );
+
+  ChaptarrBook? _selected(BookLinkView? view) {
+    for (final link in view?.links ?? const <BookFormatLink>[]) {
+      if ('${link.id}' != widget.linkId) continue;
+      for (final copy in link.copies) {
+        if ('${copy.id}' == widget.copyId &&
+            copy.foreignBookId == widget.foreignId) {
+          return copy;
+        }
+      }
+    }
+    return null;
+  }
 
   /// The foreignBookId the library files this book under, when the server
   /// reported it differs from [widget.foreignId] (Chaptarr re-keys created
@@ -118,6 +143,8 @@ class _RequesterBookDetailScreenState
   void didUpdateWidget(covariant RequesterBookDetailScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.foreignId != widget.foreignId ||
+        oldWidget.linkId != widget.linkId ||
+        oldWidget.copyId != widget.copyId ||
         // A route refresh can drop its navigation-only search payload. Keep
         // the loaded record; an explicitly supplied new selection replaces it.
         (widget.initialBook != null &&
@@ -135,16 +162,16 @@ class _RequesterBookDetailScreenState
     _recordsLoadGeneration++;
     _instanceId = widget.instanceId ??
         ref.read(instanceProvider).activeChaptarrInstance?.id;
-    _metadata = widget.initialBook;
+    _metadata = _copyRoute ? null : widget.initialBook;
     _chaptarrRecords = const [];
     _filesByBook = const {};
     _canonicalForeignId = null;
     // The id fetch runs whenever no record rode along, so the page waits on
     // it rather than flashing "not found" at a book only that fetch can name.
-    _metadataLoading = widget.initialBook == null;
+    _metadataLoading = !_copyRoute && widget.initialBook == null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_isDiscovery) return;
-      _resolveMetadata(generation);
+      if (!mounted || generation != _loadGeneration || _isDiscovery) return;
+      if (!_copyRoute) _resolveMetadata(generation);
       _resolveChaptarrRecords(generation);
     });
   }
@@ -216,10 +243,26 @@ class _RequesterBookDetailScreenState
     if (service == null) return;
     final recordsGeneration = ++_recordsLoadGeneration;
     try {
-      final books = await service.getBooks();
+      final ChaptarrBook? copy;
+      if (_copyRoute) {
+        if (widget.instanceId == null) return;
+        final view = await ref.read(bookLinksProvider(_linkScope).future);
+        if (!mounted ||
+            generation != _loadGeneration ||
+            recordsGeneration != _recordsLoadGeneration) return;
+        copy = _selected(view);
+        if (copy == null) return;
+      } else {
+        copy = null;
+      }
+      final books = copy == null
+          ? await service.getBooks()
+          : [await service.getBookById(copy.id)];
       final matches = books
           .where((book) =>
-              book.id > 0 && book.foreignBookId == _effectiveForeignId)
+              book.id > 0 &&
+              book.foreignBookId == _effectiveForeignId &&
+              (copy == null || copy.sameCopy(book)))
           .toList(growable: false)
         ..sort((a, b) => a.format.index.compareTo(b.format.index));
       final filesByBook = <int, List<ChaptarrBookFile>>{};
@@ -246,6 +289,15 @@ class _RequesterBookDetailScreenState
         _filesByBook = filesByBook;
       });
     } catch (_) {
+      if (_copyRoute &&
+          mounted &&
+          generation == _loadGeneration &&
+          recordsGeneration == _recordsLoadGeneration) {
+        setState(() {
+          _chaptarrRecords = const [];
+          _filesByBook = const {};
+        });
+      }
       // A transient Chaptarr failure keeps the optional link hidden.
     }
   }
@@ -277,6 +329,7 @@ class _RequesterBookDetailScreenState
   }
 
   Future<void> _refreshBookTruth() async {
+    if (_instanceId != null) ref.invalidate(bookLinksProvider(_linkScope));
     ref.invalidate(bookLibraryDigestProvider(_instanceId));
     ref.invalidate(ownedBooksForInstanceProvider(_instanceId));
     ref.read(libraryRefreshTickProvider.notifier).state++;
@@ -413,6 +466,11 @@ class _RequesterBookDetailScreenState
         });
       },
     );
+    final linkState =
+        _instanceId == null ? null : ref.watch(bookLinksProvider(_linkScope));
+    final view =
+        linkState?.isLoading == false ? linkState?.asData?.value : null;
+    final selected = _selected(view);
     final digest = _instanceId == null
         ? const AsyncData(<OwnedTitle>[])
         : ref.watch(ownedBooksForInstanceProvider(_instanceId));
@@ -424,11 +482,20 @@ class _RequesterBookDetailScreenState
       ),
       // Metadata renders immediately; ownership and request truth resolve in
       // their own rows instead of blanking the whole page behind one digest.
-      body: _resolved(digest.valueOrNull ?? const []),
+      body: _copyRoute && (selected == null || widget.instanceId == null)
+          ? Center(
+              child: linkState?.isLoading == true
+                  ? const CircularProgressIndicator()
+                  : TextButton(
+                      onPressed: _refreshBookTruth,
+                      child: Text(context.l10n.bookLinkUnavailable)))
+          : _resolved(digest.valueOrNull ?? const [], view, selected,
+              linkState?.hasError == true),
     );
   }
 
-  Widget _resolved(List<OwnedTitle> titles) {
+  Widget _resolved(List<OwnedTitle> titles, BookLinkView? view,
+      ChaptarrBook? selected, bool linkError) {
     final libraryMatch = matchBookToLibrary(
       _canonicalForeignId != null
           ? ChaptarrBook(id: 0, title: '', foreignBookId: _effectiveForeignId)
@@ -436,15 +503,26 @@ class _RequesterBookDetailScreenState
               ChaptarrBook(id: 0, title: '', foreignBookId: widget.foreignId),
       titles,
     );
-    final owned = libraryMatch.title;
+    final owned = selected != null &&
+            libraryMatch.title?.foreignBookId != widget.foreignId
+        ? null
+        : libraryMatch.title;
 
-    final live = _chaptarrRecords.isEmpty ? null : _chaptarrRecords.first;
+    final live = selected == null
+        ? _chaptarrRecords.firstOrNull
+        : _chaptarrRecords.where(selected.sameCopy).firstOrNull ?? selected;
     final hintedTitle = widget.titleHint?.trim() ?? '';
     final title = _firstText([
+      selected?.title,
       _metadata?.title,
       live?.title,
       owned?.title,
       hintedTitle,
+      view?.links
+          .expand((l) => l.copies)
+          .where((b) => b.foreignBookId == widget.foreignId)
+          .firstOrNull
+          ?.title,
     ]);
     if (title.isEmpty) {
       return _metadataLoading
@@ -511,8 +589,8 @@ class _RequesterBookDetailScreenState
     final instanceId = _instanceId;
     final downloadsEnabled =
         auth?.connection?.mediaDownloadsEnabledFor(instanceId) ?? false;
-    final ebookFiles = _downloadChoicesFor(BookFormat.ebook);
-    final audiobookFiles = _downloadChoicesFor(BookFormat.audiobook);
+    final ebookFiles = _downloadChoicesFor(BookFormat.ebook, selected);
+    final audiobookFiles = _downloadChoicesFor(BookFormat.audiobook, selected);
     final isAdmin = auth?.user?.isAdmin ?? false;
 
     final requestRefreshTick = ref.watch(libraryRefreshTickProvider);
@@ -638,29 +716,96 @@ class _RequesterBookDetailScreenState
                 style: Theme.of(context).textTheme.bodySmall),
           ],
           const SizedBox(height: 24),
+          if (linkError)
+            TextButton(
+                onPressed: _refreshBookTruth,
+                child: Text(context.l10n.bookLinkUnavailable)),
+          if (selected != null) ...[
+            Text(copyLabel(context, selected)),
+            Text(copyState(context, selected)),
+            Text(context.l10n.bookLinkRequestScope),
+          ],
+          for (final link in view?.links ?? const <BookFormatLink>[])
+            ExpansionTile(
+                key: PageStorageKey('copies:$instanceId:${link.id}'),
+                title: Text(context.l10n.bookLinkedCopies),
+                children: [
+                  for (final b in link.copies)
+                    ListTile(
+                        title: Text(copyLabel(context, b)),
+                        subtitle: Text('${b.title}\n${copyState(context, b)}'),
+                        enabled: selected?.id != b.id,
+                        onTap: () => context.push(Uri(pathSegments: [
+                              '',
+                              'detail',
+                              'book',
+                              b.foreignBookId!
+                            ], queryParameters: {
+                              'source': 'chaptarr',
+                              'instance_id': instanceId!,
+                              'book_link': '${link.id}',
+                              'copy': '${b.id}'
+                            }).toString())),
+                ]),
           if (instanceId == null)
             const CatalogSetupButton(serviceType: 'chaptarr')
           else
             BookFormatPanel(
-              key: ValueKey('book-formats:${widget.foreignId}:$instanceId'),
+              key: ValueKey(
+                  'book-formats:${widget.foreignId}:$instanceId:${widget.copyId}'),
               foreignId: widget.foreignId,
               title: title,
               instanceId: instanceId,
               requestLibraries: requestLibraries(auth?.connection, 'chaptarr'),
               defaultRequestLibraryId:
                   defaultRequestLibrary(auth?.connection, 'chaptarr'),
-              chooseRequestLibrary: true,
+              chooseRequestLibrary: selected == null,
+              onlyFormat: selected == null
+                  ? null
+                  : BookRequestFormat.tryFromValue(selected.mediaType!),
+              verifySelection: selected == null
+                  ? null
+                  : () async {
+                      final scope = _linkScope;
+                      try {
+                        final fresh = await loadBookLinks(
+                            ref.read(backendClientProvider), scope);
+                        final current = _selected(fresh);
+                        if (mounted &&
+                            current != null &&
+                            selected.sameCopy(current) &&
+                            _linkScope == scope) {
+                          return true;
+                        }
+                      } catch (_) {
+                        // Discard the selection on provider or access failures.
+                      }
+                      if (mounted) ref.invalidate(bookLinksProvider(scope));
+                      return false;
+                    },
               searchTerm: widget.searchTerm,
               service: _requestService,
               ownership: ownership,
               ownershipStatusKnown: owned?.statusKnown ?? true,
               identityAmbiguous: libraryMatch.ambiguous,
               refreshTick: requestRefreshTick,
-              onCanonicalForeignId: _onCanonicalForeignId,
-              audiobookListen: BookListenActions(
-                  instanceId: instanceId,
-                  foreignBookId: _effectiveForeignId,
-                  refreshTick: requestRefreshTick),
+              onCanonicalForeignId:
+                  selected == null ? _onCanonicalForeignId : null,
+              audiobookListen: selected != null &&
+                      (selected.mediaType != 'audiobook' ||
+                          view!.links
+                                  .expand((l) => l.copies)
+                                  .where((b) =>
+                                      b.foreignBookId ==
+                                          selected.foreignBookId &&
+                                      b.mediaType == 'audiobook')
+                                  .length !=
+                              1)
+                  ? null
+                  : BookListenActions(
+                      instanceId: instanceId,
+                      foreignBookId: _effectiveForeignId,
+                      refreshTick: requestRefreshTick),
               ebookDownload: !downloadsEnabled || ebookFiles.isEmpty
                   ? null
                   : MediaDownloadChoiceButton(
@@ -695,7 +840,7 @@ class _RequesterBookDetailScreenState
                   ),
             ),
           ],
-          if (_canReportBook(owned)) ...[
+          if (selected == null && _canReportBook(owned)) ...[
             const SizedBox(height: 18),
             // Mirrors the shared ReportProblemButton, but routes through the
             // format picker: an ebook and audiobook are distinct records.
@@ -713,7 +858,7 @@ class _RequesterBookDetailScreenState
               ),
             ),
           ],
-          if (isAdmin && _chaptarrRecords.isNotEmpty) ...[
+          if (selected == null && isAdmin && _chaptarrRecords.isNotEmpty) ...[
             const SizedBox(height: 18),
             Center(
               child: OutlinedButton.icon(
@@ -754,13 +899,16 @@ class _RequesterBookDetailScreenState
     );
   }
 
-  List<MediaDownloadChoice> _downloadChoicesFor(BookFormat format) {
+  List<MediaDownloadChoice> _downloadChoicesFor(
+      BookFormat format, ChaptarrBook? selected) {
     final choices = <MediaDownloadChoice>[];
     for (final record in _chaptarrRecords) {
       if (record.format != format) continue;
+      if (selected != null && !selected.sameCopy(record)) continue;
       final files = _filesByBook[record.id] ?? const [];
       for (var i = 0; i < files.length; i++) {
         final file = files[i];
+        if (selected != null && file.bookId != selected.id) continue;
         final details = [
           if (file.qualityName?.isNotEmpty ?? false) file.qualityName!,
           if (file.size > 0) file.sizeFormatted,

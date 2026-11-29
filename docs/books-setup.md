@@ -139,6 +139,12 @@ Saved history is preserved. Old Open Library requests with verified native bindi
 
 Publication details name their catalog or library source and show edition publisher/format when available. Different editions may have different page counts. Dates more than five years ahead appear as **Date unconfirmed (year)** and move to the undated end of an author's bibliography; Cantinarr keeps the source value rather than inventing a correction.
 
+## Link separate catalog entries on an author page
+
+In **Chaptarr > Library**, open the author and choose **Author actions > Link formats…**. Select an ebook and an audiobook from different catalog IDs. Check every listed copy before confirming. The expanded card shows native record IDs, monitoring and local file counts. **Unlink copies** restores the original cards.
+
+Book Details offers these same copies to people assigned to this library. Selecting one keeps its catalog ID and format for request status. If the provider changes a reviewed copy, Cantinarr shows the native cards separately. Refresh, unlink the stale association, and review the current records. Linking never changes a book in Chaptarr.
+
 ## Requester tags
 
 Enable **Tag requests with requester** in the Chaptarr instance editor to tag new requests after successful delivery. It is off by default. Chaptarr stores these tags on the author for the requested format (eBook or audiobook), so they also apply to that author's other books in the same format. Each subscriber to a shared request gets their own tag and format-specific receipt. Existing tags remain. **Approvals > History** shows the result and offers **Retry tag** for failures without requesting the media again. Disabling tagging cancels unfinished jobs and leaves applied tags. Enabling it does not tag old history.

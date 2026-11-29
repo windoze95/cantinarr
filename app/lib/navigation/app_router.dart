@@ -1281,6 +1281,8 @@ Widget _mediaDetailChild(GoRouterState state) {
     }
     return RequesterBookDetailScreen(
       foreignId: foreignId,
+      linkId: state.uri.queryParameters['book_link'],
+      copyId: state.uri.queryParameters['copy'],
       discoveryBook:
           state.extra is DiscoveryBook ? state.extra! as DiscoveryBook : null,
       discovery: state.uri.queryParameters['source'] == 'openlibrary' ||

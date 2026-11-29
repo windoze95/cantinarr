@@ -16,16 +16,25 @@ Future<void> showAuthorActions(
   required String instanceId,
   required ChaptarrAuthor author,
   LibraryAction? selectedAction,
+  VoidCallback? onLinkFormats,
   VoidCallback? onChanged,
   VoidCallback? onRemoved,
 }) async {
   final action = selectedAction ??
-      await showActionSheet<LibraryAction>(
+      await showActionSheet<Object>(
         context,
         title: author.authorName,
-        actions: libraryActions('author'),
+        actions: [
+          ...libraryActions('author'),
+          if (onLinkFormats != null)
+            SheetAction('link', Icons.link, context.l10n.bookLinkFormats),
+        ],
       );
   if (action == null || !context.mounted) return;
+  if (action == 'link') {
+    onLinkFormats?.call();
+    return;
+  }
   void toast(String message) {
     if (context.mounted) {
       ScaffoldMessenger.of(context)
