@@ -545,6 +545,8 @@ func NewRouter(
 			r.Post("/requests/{id}/delivery", requestHandler.UpdateDelivery)
 			r.Post("/requests/{requestID}/follow/stop", requestHandler.StopTVFollow)
 			r.Get("/requests/book-status", requestHandler.GetBookStatus)
+			r.Get("/requests/book-narrations", requestHandler.Narrations)
+			r.Post("/requests/book-narrations", requestHandler.Narrations)
 			r.Get("/requests/book-library", requestHandler.GetBookLibrary)
 			r.Get("/requests/book-recent", requestHandler.GetBookRecent)
 			r.Get("/requests/book-authors", requestHandler.GetBookAuthors)

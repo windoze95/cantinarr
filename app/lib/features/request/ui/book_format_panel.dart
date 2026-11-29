@@ -10,6 +10,7 @@ import '../../../core/widgets/status_pill.dart';
 import '../data/book_ownership.dart';
 import '../data/request_service.dart';
 import 'request_library_picker.dart';
+import 'book_narrations.dart';
 import 'request_options_sheet.dart';
 
 /// The requester's per-format surface for one book: an eBook row and an
@@ -90,6 +91,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
   bool _hasLiveDetail = false;
   bool _refreshFailed = false;
   List<Map<String, dynamic>> _delivery = const [];
+  bool _hasNarrationRequests = false;
   int _savedGeneration = 0;
   final Set<int> _actions = {};
 
@@ -189,6 +191,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       // Another book (or library) knows nothing about what was requested here.
       _submitted.clear();
       _delivery = const [];
+      _hasNarrationRequests = false;
       _refresh();
     } else if (oldWidget.refreshTick != widget.refreshTick &&
         _inFlight.isEmpty &&
@@ -261,6 +264,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
         .bookDeliveryStatus(widget.foreignId, instanceId: _instanceId);
     if (!mounted || generation != _savedGeneration || data == null) return;
     setState(() {
+      _hasNarrationRequests = data['has_narration_requests'] == true;
       _delivery = ((data['delivery'] as List?) ?? [])
           .map((d) => Map<String, dynamic>.from(d as Map))
           .toList();
@@ -369,6 +373,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
           _savedGeneration++;
           setState(() {
             _requestLibraryId = target;
+            _hasNarrationRequests = false;
             _reportedCanonicalId = null;
             _serverDetail = const BookRequestStatusDetail(isKnown: false);
             _hasLiveDetail = false;
@@ -548,6 +553,10 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
   @override
   Widget build(BuildContext context) {
     final detail = _detail;
+    final narrationBook =
+        detail.isKnown && !_refreshFailed && !widget.identityAmbiguous
+            ? _serverDetail.narrationBookId
+            : null;
     final cancellable = <int>{
       for (final d in _delivery)
         if (!{'complete', 'cancelled'}.contains(d['state']) &&
@@ -618,6 +627,24 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
                     icon: const Icon(Icons.add),
                     label: Text(context.l10n.browseRequestBoth),
                   )),
+              if (_instanceId != null &&
+                  (_hasNarrationRequests || narrationBook != null))
+                BookNarrations(
+                    key: ValueKey((
+                      'narrations',
+                      _instanceId,
+                      widget.foreignId,
+                      narrationBook
+                    )),
+                    service: widget.service,
+                    instanceId: _instanceId!,
+                    libraryName: widget.requestLibraries.length > 1
+                        ? requestLibraryName(
+                            context, widget.requestLibraries, _instanceId)
+                        : null,
+                    work: widget.foreignId,
+                    book: narrationBook ?? 0,
+                    refreshTick: widget.refreshTick),
               for (final d in _delivery)
                 if (!{'complete', 'cancelled'}.contains(d['state']))
                   Padding(

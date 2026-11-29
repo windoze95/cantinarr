@@ -189,6 +189,10 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 		s.dispatchTV(ctx, id, token, r)
 		return
 	}
+	if r.narration != nil {
+		s.dispatchNarration(ctx, id, token, r)
+		return
+	}
 	if r.mediaType == "movie" {
 		s.dispatchMovie(ctx, id, token, r)
 		return

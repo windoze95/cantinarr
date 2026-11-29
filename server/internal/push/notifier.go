@@ -584,7 +584,7 @@ func (n *Notifier) NotifyNewEpisode(seriesTitle string, tmdbID int, instanceID s
 // Chaptarr book record's media type ("ebook"/"audiobook"): a title's two
 // formats are separate records sharing a foreignBookId, and each import
 // alerts on its own.
-func (n *Notifier) NotifyNewBook(title, foreignID, instanceID, format string) {
+func (n *Notifier) NotifyNewBook(title, foreignID, instanceID, format string, bookID int) {
 	client := n.client()
 	if client == nil || title == "" {
 		return
@@ -602,7 +602,7 @@ func (n *Notifier) NotifyNewBook(title, foreignID, instanceID, format string) {
 	if format != "" {
 		data["book_format"] = format
 	}
-	n.deliverContent(client, contentnotify.Import{MediaType: "book", InstanceID: instanceID, ForeignID: foreignID, Format: format}, CategoryNewBook, "chaptarr", foreignID+"|"+format, title, "New book available", bookReadyBody(title, format), data, SendOptions{
+	n.deliverContent(client, contentnotify.Import{MediaType: "book", InstanceID: instanceID, ForeignID: foreignID, Format: format, BookID: bookID}, CategoryNewBook, "chaptarr", foreignID+"|"+format, title, "New book available", bookReadyBody(title, format), data, SendOptions{
 		CollapseID: fmt.Sprintf("%s:%s:%s", CategoryNewBook, foreignID, format),
 	})
 }
@@ -1110,6 +1110,9 @@ func decisionMessage(data map[string]interface{}) (title, body string) {
 	subject, plural := decisionSubject(data, mediaTitle)
 	switch str(data["decision"]) {
 	case "approved":
+		if exact, _ := data["exact_narration"].(bool); exact {
+			return "Request approved", mediaTitle + " was approved for delivery to the library"
+		}
 		verb := " is"
 		if plural {
 			verb = " are"

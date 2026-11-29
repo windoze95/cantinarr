@@ -32,6 +32,16 @@ func dispatchMessage(state string) string {
 // URLs, credentials, or untrusted upstream error bodies.
 func deliveryMessage(state, code string) string {
 	switch code {
+	case "narration_search_accepted":
+		return "The library selected this recording and accepted its search."
+	case "narration_file_verified":
+		return "The library already had a file for this recording when it checked your request."
+	case "narration_changed":
+		return "The library could not confirm this recording. Check the choices again; no substitute was requested."
+	case "narration_unavailable":
+		return "Could not verify this recording with the library. Your selection is saved."
+	case "narration_search_uncertain":
+		return "This recording was selected, but its search could not be confirmed. Retry checks the original search. Ask a library administrator if it remains unconfirmed."
 	case "music_metadata_refresh":
 		return "Your album is saved. Waiting for its track list before the first search."
 	case "music_target_changed":
@@ -158,6 +168,9 @@ func (s *Service) deliveryResponse(userID int64, ids []int64, title, instanceID 
 			if stored == StatusDenied && d.State != "complete" {
 				d.State = "cancelled"
 				d.Message = deliveryMessage(d.State, d.Code)
+				if reason := s.deniedNarrationReason(id); reason != "" {
+					d.Message = reason
+				}
 			}
 			// The native import worker may have completed or demoted the row.
 			if d.State == "waiting_library" && stored != StatusPending {
@@ -172,6 +185,9 @@ func (s *Service) deliveryResponse(userID int64, ids []int64, title, instanceID 
 			status := StatusRequested
 			if d.State == "complete" && d.Code != "" {
 				status = d.Code
+				if d.Code == "narration_search_accepted" || d.Code == "narration_file_verified" {
+					status = StatusRequested
+				}
 			}
 			if d.State == "approval" {
 				status = StatusPending
@@ -207,6 +223,17 @@ func (s *Service) deliveryResponse(userID int64, ids []int64, title, instanceID 
 		}
 	}
 	return out, nil
+}
+
+func (s *Service) deniedNarrationReason(id int64) string {
+	var reason string
+	if s.db.QueryRow(`SELECT COALESCE(r.deny_reason,'') FROM request_log r JOIN request_narrations n ON n.request_id=r.id WHERE r.id=?`, id).Scan(&reason) != nil || reason == "Cancelled" {
+		return ""
+	}
+	if reason == "" {
+		return "Recording request denied."
+	}
+	return "Recording request denied: " + reason
 }
 
 func (s *Service) hasDispatch(id int64) bool {
@@ -306,6 +333,17 @@ func (s *Service) DeliveryByID(userID, id int64, includeLive ...bool) (*CreateRe
 			} else if live.Status == StatusAvailable || live.Status == StatusDownloading {
 				out.Status = live.Status
 			}
+		} else if r.narration != nil {
+			savedDeliveryState(out)
+			if len(out.Delivery) == 1 && out.Delivery[0].State == "complete" {
+				status, e := s.liveNarration(context.Background(), userID, id, r.instanceID, r.foreignID, *r.narration)
+				if e == nil {
+					known := true
+					out.StatusKnown = &known
+					out.Status = status
+					out.BookFormats = map[string]string{BookFormatAudiobook: status}
+				}
+			}
 		} else {
 			s.overlayDeliveryTruth(userID, r.mediaType, r.foreignID, out)
 		}
@@ -343,7 +381,7 @@ func (s *Service) DeliveryStatus(userID int64, mediaType, foreignID, instanceID 
 		provider, sourceID = ref.Provider, ref.ID
 		foreignID = ""
 	}
-	where := `COALESCE(r.foreign_id,'')=?`
+	where := `COALESCE(r.foreign_id,'')=? AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)`
 	args := []any{mediaType, id, foreignID}
 	if ref != nil {
 		where = `r.catalog_provider=? AND r.catalog_id=?`
@@ -389,6 +427,12 @@ func (s *Service) DeliveryStatus(userID int64, mediaType, foreignID, instanceID 
 	if err != nil {
 		return nil, err
 	}
+	if mediaType == "book" && ref == nil {
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_log r JOIN request_narrations n ON n.request_id=r.id WHERE r.user_id=? AND r.instance_id=? AND r.foreign_id=?)`, userID, id, foreignID).Scan(&out.HasNarrationRequests)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if len(includeLive) == 0 || includeLive[0] {
 		s.overlayDeliveryTruth(userID, mediaType, foreignID, out)
 	} else {
@@ -405,7 +449,7 @@ func (s *Service) DeliveryStatus(userID int64, mediaType, foreignID, instanceID 
 func (s *Service) activeDeliveryStatus(userID int64, mediaType, foreignID, instanceID string) (*StatusResponse, error) {
 	if mediaType != "music" {
 		var count int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM request_dispatch d JOIN request_log r ON r.id=d.request_id WHERE r.media_type=? AND r.foreign_id=? AND r.status='pending' AND d.state NOT IN ('complete','cancelled') AND (r.user_id=? OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=?))`, mediaType, foreignID, userID, userID).Scan(&count); err != nil {
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM request_dispatch d JOIN request_log r ON r.id=d.request_id WHERE r.media_type=? AND r.foreign_id=? AND r.status='pending' AND d.state NOT IN ('complete','cancelled') AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id) AND (r.user_id=? OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=?))`, mediaType, foreignID, userID, userID).Scan(&count); err != nil {
 			return nil, err
 		}
 		if count == 0 {
@@ -424,5 +468,5 @@ func (s *Service) activeDeliveryStatus(userID int64, mediaType, foreignID, insta
 	if !active {
 		return nil, nil
 	}
-	return &StatusResponse{RequestID: saved.RequestID, CatalogRef: saved.CatalogRef, Delivery: saved.Delivery, Status: saved.Status, StatusKnown: saved.StatusKnown, StatusUnknownReason: saved.StatusUnknownReason, BookFormats: saved.BookFormats, BookFormatWaits: saved.BookFormatWaits, CanonicalForeignID: saved.CanonicalForeignID}, nil
+	return &StatusResponse{NarrationBookID: saved.NarrationBookID, RequestID: saved.RequestID, CatalogRef: saved.CatalogRef, Delivery: saved.Delivery, Status: saved.Status, StatusKnown: saved.StatusKnown, StatusUnknownReason: saved.StatusUnknownReason, BookFormats: saved.BookFormats, BookFormatWaits: saved.BookFormatWaits, CanonicalForeignID: saved.CanonicalForeignID}, nil
 }

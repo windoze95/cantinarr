@@ -180,6 +180,9 @@ func importMatchesAvailability(event contentnotify.Import, live contentnotify.Av
 		}
 		for _, unit := range live.Units {
 			foreignID := unit.ForeignID
+			if unit.BookID != 0 && event.BookID != unit.BookID {
+				continue
+			}
 			if foreignID == "" {
 				foreignID = live.Subject.ForeignID
 			}

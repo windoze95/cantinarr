@@ -569,7 +569,8 @@ func (s *Service) resolveSonarr(userID int64, instanceID string) (*sonarr.Client
 }
 
 type CreateRequest struct {
-	RequestMode string `json:"request_mode,omitempty"`
+	narration   *narrationChoice // populated only by the native narration endpoint
+	RequestMode string           `json:"request_mode,omitempty"`
 	// Only the library-series intake can set this proof. Public catalog
 	// requests cannot bypass season-choice policy or supply native IDs.
 	tvLibraryScope *tvLibraryScope
@@ -633,22 +634,24 @@ type BookFormatWait struct {
 }
 
 type CreateResponse struct {
-	RequestScope        *TVEpisodeScope       `json:"request_scope,omitempty"`
-	RequestMode         string                `json:"request_mode,omitempty"`
-	SourceSeasons       []int                 `json:"source_seasons,omitempty"`
-	Availability        *Availability         `json:"availability,omitempty"`
-	Following           []TVFollowStatus      `json:"following,omitempty"`
-	QuotaPreview        *requestquota.Preview `json:"quota_preview,omitempty"`
-	Match               *TVMatch              `json:"match,omitempty"`
-	StatusUnknownReason string                `json:"status_unknown_reason,omitempty"`
-	StatusKnown         *bool                 `json:"status_known,omitempty"`
-	RequestID           int64                 `json:"request_id,omitempty"`
-	CatalogRef          *CatalogRef           `json:"catalog_ref,omitempty"`
-	Delivery            []DeliveryState       `json:"delivery,omitempty"`
-	Success             bool                  `json:"success"`
-	Status              string                `json:"status"`
-	Title               string                `json:"title"`
-	BookFormats         map[string]string     `json:"book_formats,omitempty"`
+	HasNarrationRequests bool                  `json:"has_narration_requests,omitempty"`
+	NarrationBookID      int                   `json:"narration_book_id,omitempty"`
+	RequestScope         *TVEpisodeScope       `json:"request_scope,omitempty"`
+	RequestMode          string                `json:"request_mode,omitempty"`
+	SourceSeasons        []int                 `json:"source_seasons,omitempty"`
+	Availability         *Availability         `json:"availability,omitempty"`
+	Following            []TVFollowStatus      `json:"following,omitempty"`
+	QuotaPreview         *requestquota.Preview `json:"quota_preview,omitempty"`
+	Match                *TVMatch              `json:"match,omitempty"`
+	StatusUnknownReason  string                `json:"status_unknown_reason,omitempty"`
+	StatusKnown          *bool                 `json:"status_known,omitempty"`
+	RequestID            int64                 `json:"request_id,omitempty"`
+	CatalogRef           *CatalogRef           `json:"catalog_ref,omitempty"`
+	Delivery             []DeliveryState       `json:"delivery,omitempty"`
+	Success              bool                  `json:"success"`
+	Status               string                `json:"status"`
+	Title                string                `json:"title"`
+	BookFormats          map[string]string     `json:"book_formats,omitempty"`
 	// BookFormatWaits explains, per format, a book_formats entry that reads
 	// "requested" only because the server is finishing it unattended.
 	BookFormatWaits map[string]BookFormatWait `json:"book_format_waits,omitempty"`
@@ -667,6 +670,7 @@ type CreateResponse struct {
 }
 
 type StatusResponse struct {
+	NarrationBookID     int              `json:"narration_book_id,omitempty"`
 	Availability        *Availability    `json:"availability,omitempty"`
 	Following           []TVFollowStatus `json:"following,omitempty"`
 	Match               *TVMatch         `json:"match,omitempty"`
@@ -917,6 +921,7 @@ type effective struct {
 
 // resolvedRequest is a request whose options have all been resolved server-side.
 type resolvedRequest struct {
+	narration             *narrationChoice
 	requestMode           string
 	mediaCoverageRequired bool
 	mediaScope            string
@@ -2824,6 +2829,7 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 		return nil, err
 	}
 	query := "SELECT COALESCE(d.format,r.book_format, 'both'), r.status, COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0), COALESCE(r.park_reason,''), r.requested_at FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE (r.user_id = ? OR r.status = 'pending') AND r.foreign_id = ? AND r.media_type = 'book'"
+	query += " AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)"
 	args := []interface{}{userID, foreignID}
 	if instanceID != "" {
 		if requestedInstanceID != "" {
@@ -2893,6 +2899,7 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 		return nil, fmt.Errorf("read book request status: %w", err)
 	}
 	canonicalForeignID := ""
+	narrationBookID := 0
 	if client != nil {
 		projection, lerr := s.liveBookProjectionCached(client, instanceID)
 		var live map[string]string
@@ -2916,6 +2923,7 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 			}
 			return nil, lerr
 		}
+		narrationBookID = projection.NarrationSources[foreignID]
 		if canonicalForeignID == foreignID {
 			canonicalForeignID = ""
 		}
@@ -2968,9 +2976,9 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 	}
 
 	if len(formats) == 0 {
-		return &StatusResponse{Status: StatusUnavailable}, nil
+		return &StatusResponse{Status: StatusUnavailable, NarrationBookID: narrationBookID}, nil
 	}
-	resp := &StatusResponse{BookFormats: formats, BookFormatWaits: waits, CanonicalForeignID: canonicalForeignID}
+	resp := &StatusResponse{BookFormats: formats, BookFormatWaits: waits, CanonicalForeignID: canonicalForeignID, NarrationBookID: narrationBookID}
 	resp.Status = collapseBookStatuses(formats, collapsed)
 	return resp, nil
 }
@@ -2978,9 +2986,10 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 const bookLiveProjectionTTL = 15 * time.Second
 
 type bookLiveProjection struct {
-	Identities chaptarr.BookIdentityIndex   `json:"identities,omitempty"`
-	Formats    map[string]map[string]string `json:"formats"`
-	Unresolved map[string]bool              `json:"unresolved,omitempty"`
+	NarrationSources map[string]int               `json:"narration_sources,omitempty"`
+	Identities       chaptarr.BookIdentityIndex   `json:"identities,omitempty"`
+	Formats          map[string]map[string]string `json:"formats"`
+	Unresolved       map[string]bool              `json:"unresolved,omitempty"`
 	// Records indexes every live record by its numeric Chaptarr id with that
 	// record's own status and current foreignBookId. Request history persists
 	// the record id it fulfilled, so status reads can follow a record whose
@@ -3060,10 +3069,11 @@ func buildBookLiveProjection(client *chaptarr.Client) (*bookLiveProjection, erro
 		}
 	}
 	projection := &bookLiveProjection{
-		Identities: chaptarr.IndexBookIdentities(books),
-		Formats:    make(map[string]map[string]string),
-		Unresolved: make(map[string]bool),
-		Records:    make(map[int]bookLiveRecord, len(books)),
+		NarrationSources: make(map[string]int),
+		Identities:       chaptarr.IndexBookIdentities(books),
+		Formats:          make(map[string]map[string]string),
+		Unresolved:       make(map[string]bool),
+		Records:          make(map[int]bookLiveRecord, len(books)),
 	}
 	for _, book := range books {
 		if book.ID <= 0 {
@@ -3097,6 +3107,19 @@ func buildBookLiveProjection(client *chaptarr.Client) (*bookLiveProjection, erro
 			recs := records[format]
 			if len(recs) == 0 {
 				continue
+			}
+			if format == BookFormatAudiobook && recs[0].AuthorID > 0 {
+				source := recs[0].ID
+				for _, rec := range recs {
+					if rec.AuthorID != recs[0].AuthorID {
+						source = 0
+						break
+					}
+					source = min(source, rec.ID)
+				}
+				if source > 0 {
+					projection.NarrationSources[id] = source
+				}
 			}
 			status := StatusUnavailable
 			for _, rec := range recs {
@@ -3639,6 +3662,22 @@ func (s *Service) overlayLiveStatuses(userID int64, history []historyRow) {
 			if row.foreignID == "" || row.instanceID == "" {
 				continue
 			}
+			n, err := s.loadNarration(row.log.RequestID)
+			if err != nil {
+				row.log.StatusKnown = false
+				continue
+			}
+			if n != nil {
+				if row.log.Status != StatusDenied {
+					status, e := s.liveNarration(context.Background(), userID, row.log.RequestID, row.instanceID, row.foreignID, *n)
+					if e != nil {
+						row.log.StatusKnown = false
+					} else {
+						row.log.Status = status
+					}
+				}
+				continue
+			}
 			instanceID := row.instanceID
 			if !bookInstanceDone[instanceID] {
 				client, resolvedID, err := s.resolveChaptarr(userID, instanceID)
@@ -3968,6 +4007,10 @@ func (s *Service) loadRequest(requestID int64) (*resolvedRequest, string, error)
 		return nil, "", fmt.Errorf("load request: %w", err)
 	}
 	if r.mediaType == "book" {
+		r.narration, err = s.loadNarration(requestID)
+		if err != nil {
+			return nil, "", err
+		}
 		r.bookFormat = normalizeBookFormat(r.bookFormat)
 		if !validBookFormat(r.bookFormat) {
 			return nil, "", fmt.Errorf("request has unsupported book_format %q", r.bookFormat)

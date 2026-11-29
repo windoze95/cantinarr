@@ -600,7 +600,7 @@ func TestNotifierDisabledClientIsNoop(t *testing.T) {
 	n.NotifyAdmins("request_pending", map[string]interface{}{"title": "X"})
 	n.NotifyNewMovie("The Matrix", 603, seedPushLibrary(t, database, "radarr"))
 	n.NotifyNewEpisode("Severance", 95396, seedPushLibrary(t, database, "sonarr"))
-	n.NotifyNewBook("Ahsoka", "29749107", "books-a", "ebook")
+	n.NotifyNewBook("Ahsoka", "29749107", "books-a", "ebook", 1)
 	n.NotifyUpgradedMovie("The Matrix", 603, "")
 	n.NotifyUpgradedEpisode("Severance", 95396, "")
 	n.NotifyUpgradedBook("Ahsoka", "29749107", "books-a", "ebook")
@@ -942,7 +942,7 @@ func TestNotifyNewBookScopesRecipientsAndCarriesBookIdentity(t *testing.T) {
 	grantPinnedPushFixtures(t, database)
 	n := NewNotifier(database, mgr, nil)
 
-	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "ebook")
+	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "ebook", 1)
 
 	body := cap.waitForNotification(t)
 	ids := userIDsOf(t, body)
@@ -991,7 +991,7 @@ func TestNotifyNewBookAudiobookCopyAndNoUngrantedRecipients(t *testing.T) {
 	grantPinnedPushFixtures(t, database)
 	n := NewNotifier(database, mgr, nil)
 
-	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "audiobook")
+	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "audiobook", 2)
 
 	body := cap.waitForNotification(t)
 	ids := userIDsOf(t, body)
@@ -1017,7 +1017,7 @@ func TestNotifyNewBookNoEligibleRecipientsIsNoop(t *testing.T) {
 	grantPinnedPushFixtures(t, database)
 	n := NewNotifier(database, mgr, nil)
 
-	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "ebook")
+	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "ebook", 1)
 
 	select {
 	case <-cap.ch:

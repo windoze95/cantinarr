@@ -431,7 +431,7 @@ func (h *Handler) bookImported(instanceID string, bookID int, isUpgrade bool) {
 	if isUpgrade {
 		h.content.NotifyUpgradedBook(book.Title, book.ForeignBookID, instanceID, book.MediaType)
 	} else {
-		h.content.NotifyNewBook(book.Title, book.ForeignBookID, instanceID, book.MediaType)
+		h.content.NotifyNewBook(book.Title, book.ForeignBookID, instanceID, book.MediaType, bookID)
 	}
 }
 
