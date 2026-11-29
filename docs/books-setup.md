@@ -25,6 +25,10 @@ One thing that carries straight over: if Chaptarr shares a gateway's network sta
 
 Chaptarr speaks the Readarr `/api/v1` API. Enter just the base URL; Cantinarr appends the API path.
 
+Stock Chaptarr 0.9.1000 supports separate wanted audiobook copies on existing native books. Readers can use **Book Details > Formats > Choose a narration** without extra configuration. This requires a uniquely identifiable native audio edition. An unpinned existing copy is never edited. Catalog-only titles keep their normal format requests: an ordinary unmonitored add can affect an existing record, even after an unsuccessful response. Chaptarr's public wanted route does not create exact ebooks.
+
+[Compare recordings on a phone](https://github.com/windoze95/cantinarr/blob/main/docs/images/narrations-choices.png) · [See an exact request awaiting approval](https://github.com/windoze95/cantinarr/blob/main/docs/images/narrations-approval.png)
+
 Use Chaptarr's **root** URL, never one of its media-scoped prefixes (`/ebook`, `/audiobook`, or a `/readarr/...` compatibility path). Those prefixes exist for Readarr-only clients and change how Chaptarr answers identity lookups; Cantinarr talks to the native API and handles both formats itself.
 
 ## 3. Grant access per user

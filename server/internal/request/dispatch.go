@@ -121,8 +121,11 @@ func (s *Service) createCatalogRequest(userID int64, req *CreateRequest, eff eff
 	formats := []string{""}
 	if req.MediaType == "book" {
 		formats = expandBookFormat(normalizeBookFormat(req.BookFormat))
+		if req.narration != nil {
+			req.quotaKey = "narration:" + foreignID + ":" + req.narration.ForeignEdition
+		}
 	}
-	if req.previewOnly {
+	if req.previewOnly && req.narration == nil {
 		s.prepareCatalogQuota(userID, req, instanceID, foreignID, provider, sourceID)
 	}
 	lockKey := instanceID + "\x00" + provider + ":" + sourceID + ":" + foreignID
@@ -134,7 +137,7 @@ func (s *Service) createCatalogRequest(userID int64, req *CreateRequest, eff eff
 	ids, inserted, err := s.saveDelivery(userID, req, instanceID, foreignID, provider, sourceID, formats, eff.RequiresApproval)
 	lock.Unlock()
 	var exceeded *requestquota.Exceeded
-	if errors.As(err, &exceeded) {
+	if req.narration == nil && errors.As(err, &exceeded) {
 		// Keep ordinary catalog intake independent of provider latency. When
 		// additional units would be refused, a bounded read can prove they
 		// are already available/monitored and therefore require no allowance.
@@ -175,8 +178,21 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 	query := `SELECT r.id,COALESCE(r.book_format,'both'),COALESCE(r.park_reason,''),EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id) FROM request_log r
  WHERE r.media_type=? AND COALESCE(r.instance_id,'')=? AND (?!='' OR COALESCE(r.foreign_id,'')=? OR EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id AND d.canonical_foreign_id=?))
  AND COALESCE(r.catalog_provider,'')=? AND COALESCE(r.catalog_id,'')=? AND r.status='pending'
+ AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)
  AND (r.media_type='book' OR r.user_id=?) ORDER BY r.id`
 	args := []any{req.MediaType, instanceID, provider, foreignID, foreignID, provider, sourceID, userID}
+	if req.narration != nil {
+		var granted bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM user_instance_grants WHERE user_id=? AND instance_id=?)`, userID, instanceID).Scan(&granted); err != nil {
+			return nil, false, err
+		}
+		if !granted {
+			return nil, false, ErrChaptarrInstanceForbidden
+		}
+		query = `SELECT r.id,r.book_format,COALESCE(r.park_reason,''),1 FROM request_log r JOIN request_narrations n ON n.request_id=r.id
+ WHERE r.user_id=? AND r.instance_id=? AND r.foreign_id=? AND n.choice_key=? AND r.status='pending' ORDER BY r.id`
+		args = []any{userID, instanceID, foreignID, req.narration.Key}
+	}
 	if req.MediaType == "music" {
 		where, identityArgs, e := musicIdentityWhere(tx, instanceID, foreignID, provider, sourceID)
 		if e != nil {
@@ -324,6 +340,11 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 			return nil, false, e
 		}
 		createdID = id
+		if n := req.narration; n != nil {
+			if _, err = tx.Exec(`INSERT INTO request_narrations(request_id,choice_key,source_book,source_edition,author_id,foreign_edition,label,library_revision) VALUES(?,?,?,?,?,?,?,?)`, id, n.Key, n.BookID, n.EditionID, n.AuthorID, n.ForeignEdition, n.Label, n.revision[:]); err != nil {
+				return nil, false, err
+			}
+		}
 		for _, f := range missing {
 			jobState := state
 			if req.quotaFree[f] != "" {

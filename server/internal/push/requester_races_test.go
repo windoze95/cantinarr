@@ -87,12 +87,12 @@ func TestRequesterUpgradeEvidenceSuppressesCompletionRewitness(t *testing.T) {
 		{
 			name: "ebook", service: "chaptarr",
 			upgrade:    func(n *Notifier, id string) { n.NotifyUpgradedBook("Requested book", "book-123", id, "ebook") },
-			completion: func(n *Notifier, id string) { n.NotifyNewBook("Requested book", "book-123", id, "ebook") },
+			completion: func(n *Notifier, id string) { n.NotifyNewBook("Requested book", "book-123", id, "ebook", 1) },
 		},
 		{
 			name: "audiobook", service: "chaptarr",
 			upgrade:    func(n *Notifier, id string) { n.NotifyUpgradedBook("Requested book", "book-123", id, "audiobook") },
-			completion: func(n *Notifier, id string) { n.NotifyNewBook("Requested book", "book-123", id, "audiobook") },
+			completion: func(n *Notifier, id string) { n.NotifyNewBook("Requested book", "book-123", id, "audiobook", 2) },
 		},
 		{
 			name: "music", service: "lidarr",

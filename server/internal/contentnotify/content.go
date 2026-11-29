@@ -12,6 +12,7 @@ type Import struct {
 	TmdbID     int
 	ForeignID  string
 	Format     string
+	BookID     int
 	EpisodeIDs []int
 	// RecipientEpisodeIDs narrows evidence after a recipient muted an earlier
 	// witness. Absent entries use EpisodeIDs; present empty entries permit none.
@@ -27,6 +28,7 @@ type Unit struct {
 	Key       string `json:"key"`
 	Label     string `json:"label"`
 	Format    string `json:"format,omitempty"`
+	BookID    int    `json:"book_id,omitempty"`
 	ForeignID string `json:"foreign_id,omitempty"`
 }
 

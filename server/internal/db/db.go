@@ -223,6 +223,22 @@ CREATE TABLE IF NOT EXISTS request_dispatch (
 );
 CREATE INDEX IF NOT EXISTS request_dispatch_due ON request_dispatch(state, next_attempt_at);
 
+-- An exact performance is a separate single-reader intent. Older requests have
+-- no row here and retain their ordinary, format-wide meaning.
+CREATE TABLE IF NOT EXISTS request_narrations (
+    request_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
+    choice_key TEXT NOT NULL,
+    source_book INTEGER NOT NULL,
+    source_edition INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    foreign_edition TEXT NOT NULL,
+    label TEXT NOT NULL,
+    library_revision BLOB NOT NULL,
+    search_book INTEGER NOT NULL DEFAULT 0,
+    search_floor INTEGER NOT NULL DEFAULT 0,
+    search_command INTEGER NOT NULL DEFAULT 0
+);
+
 -- Captured only when a new request is admitted with requester tagging enabled.
 -- A tagging receipt is independent of approval, delivery and live library state.
 ` + requesterTagJobsSQL + `

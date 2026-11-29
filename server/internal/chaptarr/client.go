@@ -233,6 +233,7 @@ type Book struct {
 }
 
 type BookFile struct {
+	MediaType     string          `json:"mediaType,omitempty"`
 	ID            int             `json:"id"`
 	AuthorID      int             `json:"authorId"`
 	BookID        int             `json:"bookId"`

@@ -131,6 +131,23 @@ func (s *Service) requestContentAvailability(ctx context.Context, id int64, read
 		out.Baseline = repairOf > 0
 		return s.requestTVAvailability(ctx, id, r, out, read)
 	case "book":
+		if r.narration != nil {
+			if !accepted[BookFormatAudiobook] {
+				return out, nil
+			}
+			status, err := s.liveNarration(ctx, r.userID, id, r.instanceID, r.foreignID, *r.narration)
+			if err != nil {
+				return out, err
+			}
+			if status == StatusAvailable {
+				var target int
+				if err := s.db.QueryRowContext(ctx, `SELECT book_record_id FROM request_dispatch WHERE request_id=? AND format='audiobook' AND state='complete'`, id).Scan(&target); err != nil {
+					return out, err
+				}
+				out.Units = append(out.Units, contentnotify.Unit{Key: "narration:" + r.narration.Key, Label: "Recording available: " + r.narration.Label, Format: BookFormatAudiobook, ForeignID: r.foreignID, BookID: target})
+			}
+			return out, nil
+		}
 		client, err := s.registry.GetChaptarrClient(r.instanceID)
 		if err != nil {
 			return out, err

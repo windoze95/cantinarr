@@ -108,7 +108,11 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 			}
 		}
 		for _, subscriber := range audience {
-			s.notifier.NotifyUser(subscriber.UserID, "request_decision", map[string]interface{}{"request_id": id, "tmdb_id": r.tmdbID, "media_type": r.mediaType, "foreign_id": r.foreignID, "title": r.title, "instance_id": r.instanceID, "decision": "approved", "status": StatusRequested, "book_format": subscriber.BookFormat})
+			data := map[string]interface{}{"request_id": id, "tmdb_id": r.tmdbID, "media_type": r.mediaType, "foreign_id": r.foreignID, "title": r.title, "instance_id": r.instanceID, "decision": "approved", "status": StatusRequested, "book_format": subscriber.BookFormat}
+			if r.narration != nil {
+				data["exact_narration"] = true
+			}
+			s.notifier.NotifyUser(subscriber.UserID, "request_decision", data)
 		}
 	}
 	if r.mediaType == "book" {
