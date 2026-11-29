@@ -1,4 +1,4 @@
-Play Sun and other icons.
+Play Sun, other icons.
 French UI and metadata.
 Account imports, links.
 AI model fallback.
