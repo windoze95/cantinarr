@@ -53,6 +53,8 @@ The [complete searchable-settings catalog](/reference/generated/settings/) is bu
 | Enable downloaded-file access | Instance path mappings and deployment media roots | [File downloads](/admin/file-downloads/) |
 | Connect a television | Apple TVs | [Apple TV setup](/integrations/guides/apple-tv/) |
 | Choose Discord mentions and server events | Discord Notifications > Server Discord Notifications (admins) | [Discord](/integrations/discord/) |
+| Post updates to a Telegram chat | Telegram Notifications (admins) | [Telegram](/integrations/telegram/) |
+| Send updates as JSON to your own receiver | Webhooks (admins) | [Webhooks](/integrations/webhooks/) |
 | Route metadata and AI traffic | Outbound Proxy | [Proxy setup](/integrations/outbound-proxy/) |
 
 ## Deployment-only choices

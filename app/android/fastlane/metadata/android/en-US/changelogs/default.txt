@@ -1,12 +1,12 @@
 Play Sun and other icons.
 French UI and metadata.
-Account imports and links.
+Account imports, links.
 AI model fallback.
 Household library access.
 Missing episodes, follows, extra copies.
-Only my requests alerts.
+Only my requests; Telegram/webhooks.
 Back to Discover; clearer status.
-HTTPS sign-in by default.
+HTTPS sign-in default.
 Account-scoped artwork.
 Re-search expired Grabs.
 Verify Sonarr imports.

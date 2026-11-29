@@ -22,7 +22,7 @@ In Settings > Account > App icon, try Play Sign, Play Dome, Original, and Play S
 
 Cold launch: check Play Sun has no tile.
 
-In Settings > Notifications > Push Notifications, test Only my requests. Movie, episode, book-format, and music alerts should follow your requests and selected library. Check shared books, season following, other household requests, saved choices, and opt-outs. Discord remains separate; older servers hide the switch.
+In Settings > Notifications > Push Notifications, test Only my requests. Movie, episode, book-format, and music alerts follow your requests and selected library. Check shared books, season following, other household requests, saved choices, and opt-outs. Discord remains separate; older servers hide the switch. Admins: test Telegram and Webhooks.
 
 iPhone: test completed/canceled left-edge Back swipes on direct and nested pages, list position, tabs, and resume. Drawer swipes still work. Protected editors use button Back; Keep editing retains the draft and position, and Discard exits.
 

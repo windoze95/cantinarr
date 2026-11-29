@@ -38,6 +38,7 @@ export default defineConfig({
         'integrations/download-clients', 'integrations/media-servers',
         'integrations/audiobookshelf', 'integrations/guides/apple-tv',
         'integrations/instant-updates', 'integrations/push', 'integrations/discord',
+        'integrations/telegram', 'integrations/webhooks',
         'integrations/monitoring', 'integrations/tdarr', 'integrations/guides/oidc',
         'integrations/guides/plex-sign-in', 'integrations/discovery-providers',
         'integrations/outbound-proxy', 'integrations/mcp', 'integrations/seerr-api',
