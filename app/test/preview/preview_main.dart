@@ -237,6 +237,44 @@ class _StubAdapter implements HttpClientAdapter {
         'issued_by': 'admin',
         'created_at': '2026-09-21T10:00:00Z',
       };
+    } else if (path.endsWith('/api/admin/telegram-notifications')) {
+      // A saved Telegram chat with a delivery, so the form and history lay
+      // out instead of the error state.
+      body = {
+        'enabled': true,
+        'has_bot_token': true,
+        'chat_id': '-1001234567890',
+        'topic_id': '42',
+        'silent': false,
+        'poster': true,
+        'events': {'request_pending': true, 'request_available': true},
+        'grouping_minutes': 2,
+        'recent': [
+          {
+            'event': 'request_available',
+            'status': 'sent',
+            'detail': 'Delivered to Telegram.',
+            'updated_at': 1800000000,
+          },
+        ],
+      };
+    } else if (path.endsWith('/api/admin/webhook-notifications')) {
+      body = {
+        'enabled': true,
+        'has_url': true,
+        'has_secret': false,
+        'use_proxy': false,
+        'events': {'request_pending': true, 'request_denied': true},
+        'grouping_minutes': 1,
+        'recent': [
+          {
+            'event': 'request_pending',
+            'status': 'pending',
+            'detail': 'The webhook answered HTTP 503. It will be tried again.',
+            'updated_at': 1800000000,
+          },
+        ],
+      };
     } else if (path.endsWith('/api/admin/discovery-settings')) {
       // Must beat the generic '/discover' branch below.
       body = {
