@@ -163,8 +163,8 @@ a newer production version prevents an older promotion. Verify Play review/publi
 that users can actually install the release.
 
 For a coordinated release, **Publish stable Android APK** (`android-apk.yml`) checks
-GitHub's latest stable release daily. It uses the Android build recorded in that release's
-candidate manifest and waits until the exact version code is live on Play production. Then
+the 12 most recent stable GitHub releases daily, so a server-only patch does not hide an
+Android build still in review. It uses the Android build recorded in each release's candidate manifest and waits until the exact version code is live on Play production. Then
 it downloads the Play distribution-signed universal APK, verifies the certificate, package and
 version, and attaches the APK and its SHA-256 checksum. PR and beta builds cannot publish an
 APK. The optional `PLAY_APP_SIGNING_CERT_SHA256` repository variable pins the Play app signing

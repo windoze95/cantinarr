@@ -58,25 +58,40 @@ def asset_names(version, code):
     return apk, apk + ".sha256"
 
 
+def is_stable(release):
+    return valid_tag(release["tag_name"]) and not release["draft"] and not release["prerelease"]
+
+
 def select(tag):
-    explicit = bool(tag)
-    if explicit and not valid_tag(tag):
-        raise ReleaseError("Use an existing stable vX.Y.Z release tag")
+    if tag:
+        if not valid_tag(tag):
+            raise ReleaseError("Use an existing stable vX.Y.Z release tag")
+        release = api(repo_path(f"releases/tags/{tag}"))
+        if release["tag_name"] != tag or not is_stable(release):
+            raise ReleaseError("APK publishing requires an existing stable vX.Y.Z release")
+        releases = [release]
+    else:
+        # A server-only release can become Latest before a previous Android
+        # candidate clears Play review. Keep checking both, not just Latest.
+        releases = [release for release in api(repo_path("releases?per_page=100"))
+                    if is_stable(release)][:12]
+    candidates = [item for release in releases if (item := candidate(release, bool(tag)))]
+    emit({"candidates": json.dumps(candidates, separators=(",", ":"))})
+
+
+def candidate(release, explicit):
     repo = os.environ["GITHUB_REPOSITORY"]
-    release = api(repo_path(f"releases/tags/{tag}" if explicit else "releases/latest"))
     tag = release["tag_name"]
-    if not valid_tag(tag) or release["draft"] or release["prerelease"]:
-        raise ReleaseError("APK publishing requires an existing stable vX.Y.Z release")
+    assets = {asset["name"]: asset for asset in release["assets"]}
+    if "release-candidate.json" not in assets:
+        print(f"{tag} has no recorded release candidate yet")
+        return None
     sha = api(repo_path(f"commits/{tag}"))["sha"]
     if not SHA.fullmatch(sha):
         raise ReleaseError("GitHub did not resolve the stable tag to a commit")
     ancestry = api(repo_path(f"compare/{UNIFIEDPUSH}...{sha}"))["status"]
     if ancestry not in ("ahead", "identical"):
         print(f"{tag} predates UnifiedPush; no sideload asset is due")
-        return
-    assets = {asset["name"]: asset for asset in release["assets"]}
-    if "release-candidate.json" not in assets:
-        print(f"{tag} has no recorded release candidate yet")
         return
     manifest = json.loads(command("gh", "release", "download", tag, "--repo", repo,
                                   "--pattern", "release-candidate.json", "--output", "-"))
@@ -96,15 +111,20 @@ def select(tag):
     if all(assets.get(name, {}).get("state") == "uploaded" for name in names) and not explicit:
         print(f"{tag} already has the APK and checksum")
         return
-    emit({"tag": tag, "version": version, "version_code": code, "sha": sha})
+    return {"tag": tag, "version": version, "version_code": code, "sha": sha}
+
+
+def empty_starter(asset):
+    return asset.get("state") == "starter" and asset.get("size") == 0
 
 
 def attach(staged, release, tag, repo, sha):
-    existing = {asset["name"] for asset in release["assets"]}
+    existing = {asset["name"]: asset for asset in release["assets"]}
     with TemporaryDirectory() as directory:
         pending = []
         for path in staged:
-            if path.name in existing:
+            asset = existing.get(path.name)
+            if asset is not None and not empty_starter(asset):
                 command("gh", "release", "download", tag, "--repo", repo, "--pattern",
                         path.name, "--dir", directory)
                 if digest(Path(directory) / path.name) != digest(path):
@@ -113,7 +133,12 @@ def attach(staged, release, tag, repo, sha):
                 pending.append(path)
         for path in pending:
             # Recheck release and source just before each write. Do not clobber a concurrent upload.
-            stable_release(tag, sha)
+            current = stable_release(tag, sha)
+            fresh = next((asset for asset in current["assets"] if asset["name"] == path.name), None)
+            if fresh is not None and empty_starter(fresh):
+                # GitHub may leave a zero-byte starter with this name after a 502.
+                # Delete by ID, never by name, and never delete an uploaded asset.
+                command("gh", "api", "--method", "DELETE", repo_path(f"releases/assets/{int(fresh['id'])}"))
             command("gh", "release", "upload", tag, str(path), "--repo", repo)
     actual = {asset["name"]: asset for asset in stable_release(tag, sha)["assets"]}
     for path in staged:

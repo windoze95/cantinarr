@@ -40,19 +40,41 @@ class AndroidApkReleaseTest(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo"}), \
              patch.object(publish, "api") as api, patch.object(publish, "command") as gh, \
              patch.object(publish, "emit") as emit:
-            api.side_effect = [release, {"sha": self.sha}, {"status": "behind"}]
+            api.side_effect = [[release], {"sha": self.sha}, {"status": "behind"}]
             publish.select("")
             gh.assert_not_called()
-            emit.assert_not_called()
-            api.side_effect = [release, {"sha": self.sha}, {"status": "ahead"}]
+            emit.assert_called_once_with({"candidates": "[]"})
+            emit.reset_mock()
+            api.side_effect = [[release], {"sha": self.sha}, {"status": "ahead"}]
             gh.return_value = json.dumps(manifest)
             publish.select("")
-            emit.assert_called_once_with({"tag": self.tag, "sha": self.sha, "version": "1.2.1", "version_code": "512"})
-            api.side_effect = [release, {"sha": self.sha}, {"status": "ahead"}]
+            self.assertEqual(json.loads(emit.call_args.args[0]["candidates"]),
+                             [{"tag": self.tag, "version": "1.2.1", "version_code": "512", "sha": self.sha}])
+            api.side_effect = [[release], {"sha": self.sha}, {"status": "ahead"}]
             android["sha"] = "b" * 40
             gh.return_value = json.dumps(manifest)
             with self.assertRaisesRegex(publish.ReleaseError, "exact Android candidate"):
                 publish.select("")
+
+    def test_server_only_latest_does_not_hide_older_android_candidate(self):
+        latest = self.release | {"tag_name": "v1.2.1", "assets": [{"name": "release-candidate.json"}]}
+        coordinated = self.release | {"assets": [{"name": "release-candidate.json"}]}
+        ref = "refs/heads/release/1.2.0"
+        android = {"schema": 1, "platform": "android", "channel": "candidate",
+                   "repository": "test/repo", "sha": self.sha, "ref": ref,
+                   "version": "1.2.0", "build_number": "512"}
+        manifest = {"schema": 1, "sha": self.sha, "ref": ref, "components": {"android": android}}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo"}), \
+             patch.object(publish, "api", side_effect=[
+                 [latest, coordinated], {"sha": "b" * 40}, {"status": "ahead"},
+                 {"sha": self.sha}, {"status": "ahead"},
+             ]) as api, patch.object(publish, "command", side_effect=[
+                 json.dumps({"components": {"server": {}}}), json.dumps(manifest),
+             ]), patch.object(publish, "emit") as emit:
+            publish.select("")
+            self.assertEqual(api.call_args_list[0].args, ("repos/test/repo/releases?per_page=100",))
+            self.assertEqual([item["tag"] for item in json.loads(emit.call_args.args[0]["candidates"])],
+                             ["v1.2.0"])
 
     def test_pending_play_release_never_attaches(self):
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo"}), \
@@ -115,3 +137,24 @@ class AndroidApkReleaseTest(unittest.TestCase):
                 publish.attach([apk, checksum], existing, self.tag, "test/repo", self.sha)
                 self.assertEqual([call.args[2] for call in command.call_args_list], ["download", "upload"])
                 output.assert_called_once_with("https://example.invalid/app.apk")
+
+
+    def test_only_zero_byte_starter_is_removed_before_retry(self):
+        with TemporaryDirectory() as directory:
+            apk = Path(directory) / "app.apk"
+            apk.write_bytes(b"verified apk")
+            starter = {"name": apk.name, "state": "starter", "size": 0, "id": 540}
+            initial = self.release | {"assets": [starter]}
+            after = self.release | {"assets": [
+                {"name": apk.name, "digest": "sha256:" + publish.digest(apk),
+                 "browser_download_url": "https://example.invalid/app.apk"}
+            ]}
+            with patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo"}), \
+                 patch.object(publish, "stable_release", side_effect=[initial, after]), \
+                 patch.object(publish, "command") as gh:
+                publish.attach([apk], initial, self.tag, "test/repo", self.sha)
+                self.assertEqual(gh.call_args_list[0].args,
+                                 ("gh", "api", "--method", "DELETE", "repos/test/repo/releases/assets/540"))
+                self.assertEqual(gh.call_args_list[1].args[2], "upload")
+            self.assertFalse(publish.empty_starter(starter | {"state": "uploaded"}))
+            self.assertFalse(publish.empty_starter(starter | {"size": 1}))
