@@ -58,7 +58,7 @@ jobs:
       - name: Install the Play API client and APK verification tools
         run: |
           gem install fastlane --version 2.241.2 --no-document
-          sdkmanager 'build-tools;36.0.0'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;36.0.0'
       - name: Verify and attach the Play distribution APK
         env:
           GH_TOKEN: ${{ github.token }}
