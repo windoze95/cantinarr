@@ -162,6 +162,23 @@ production without uploading another AAB. Repeating an already completed promoti
 a newer production version prevents an older promotion. Verify Play review/publishing state and
 that users can actually install the release.
 
+For a coordinated release, **Publish stable Android APK** (`android-apk.yml`) checks
+GitHub's latest stable release daily. It uses the Android build recorded in that release's
+candidate manifest and waits until the exact version code is live on Play production. Then
+it downloads the Play distribution-signed universal APK, verifies the certificate, package and
+version, and attaches the APK and its SHA-256 checksum. PR and beta builds cannot publish an
+APK. The optional `PLAY_APP_SIGNING_CERT_SHA256` repository variable pins the Play app signing
+certificate, not the upload certificate. Set it if Play offers universal APKs signed with
+different keys.
+
+To attach immediately once both releases are live, or retry an older coordinated release,
+dispatch the workflow from main with its existing `vX.Y.Z` tag. Reruns accept identical assets
+and refuse to overwrite different ones. The workflow does not create releases or change the
+latest server tag, so mobile-only promotions without a matching stable GitHub release do not
+get an APK here. For the first UnifiedPush APK, test the actual release asset on Android
+without Google Play Services: fresh install, working ntfy delivery and notification taps,
+and in-place upgrade from an earlier Play-signed build.
+
 For a server release, tag the tested candidate SHA:
 
 ```bash

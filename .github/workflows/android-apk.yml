@@ -1,0 +1,63 @@
+name: Publish stable Android APK
+
+on:
+  schedule:
+    - cron: '41 12 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing stable release tag (blank uses Latest)'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-release
+  cancel-in-progress: false
+
+jobs:
+  github-apk:
+    if: github.ref == 'refs/heads/main'
+    name: Attach stable Android APK to GitHub
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Find a stable release with a recorded Android candidate
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: python3 scripts/publish_android_apk.py select "$TAG"
+      - uses: ruby/setup-ruby@v1
+        if: steps.candidate.outputs.tag != ''
+        with:
+          ruby-version: '3.3'
+      - name: Install the Play API client and APK verification tools
+        if: steps.candidate.outputs.tag != ''
+        run: |
+          gem install fastlane --version 2.241.2 --no-document
+          sdkmanager 'build-tools;36.0.0'
+      - name: Verify and attach the Play distribution APK
+        if: steps.candidate.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_APP_SIGNING_CERT_SHA256: ${{ vars.PLAY_APP_SIGNING_CERT_SHA256 }}
+          TAG: ${{ steps.candidate.outputs.tag }}
+          VERSION: ${{ steps.candidate.outputs.version }}
+          VERSION_CODE: ${{ steps.candidate.outputs.version_code }}
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
+        run: |
+          umask 077
+          export PLAY_JSON_KEY_PATH
+          PLAY_JSON_KEY_PATH=$(mktemp)
+          trap 'rm -f "$PLAY_JSON_KEY_PATH"' EXIT
+          printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON" > "$PLAY_JSON_KEY_PATH"
+          unset PLAY_SERVICE_ACCOUNT_JSON
+          python3 scripts/publish_android_apk.py publish "$TAG" "$VERSION" "$VERSION_CODE" "$CANDIDATE_SHA" "$ANDROID_HOME/build-tools/36.0.0"
