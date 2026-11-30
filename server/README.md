@@ -103,7 +103,7 @@ Optional env vars for deployment tuning: the server loads `.env` from its proces
 | `CANTINARR_CODEX_BIN` | auto-discovered | Optional path to `codex-app-server` or the full `codex` CLI; official container images bundle the tested 0.162.0 app-server at `/usr/local/bin/codex-app-server` |
 | `CANTINARR_CODEX_RUNTIME_DIR` | `/dev/shm/cantinarr-codex` | Absolute Linux tmpfs/ramfs directory used for server-owned, ephemeral per-session Codex state; if it already exists, it must be owned by the server user with mode `0700` |
 | `CANTINARR_MEDIA_ROOTS` | unset | Comma-separated absolute server/container paths forming the outer filesystem allowlist for completed-media downloads. Empty disables downloads. Mount libraries read-only beneath these roots, then map each arr-reported prefix to a path inside them from that instance's settings; `/` and aliases of `/` are refused |
-| `CANTINARR_PUSH_GATEWAY_URL` | unset | Push gateway origin; setting it **enables** push notifications. The community relay is `https://push.cantinarr.com`; its former name `https://push.julian.codes` is still accepted and rewritten to the new one at start (same gateway, same enrollment) |
+| `CANTINARR_PUSH_GATEWAY_URL` | unset | Push gateway origin for APNs and FCM. The community relay is `https://push.cantinarr.com`; its former name `https://push.julian.codes` is still accepted and rewritten to the new one at start (same gateway, same enrollment). Direct Android delivery through ntfy is configured independently. |
 | `CANTINARR_PUSH_API_KEY` | unset | Optional pinned gateway key -- leave blank and the server auto-enrolls on first start, persisting its issued key encrypted in the DB; a pinned key the gateway refuses is logged, never replaced |
 | `CANTINARR_PUSH_ENROLL_TOKEN` | unset | Shared enroll token, only for gateways with gated enrollment |
 | `CANTINARR_APPLE_APP_IDS` | unset | Comma-separated `TeamID.BundleID` values served in `/.well-known/apple-app-site-association` for native Apple passkeys |
@@ -883,6 +883,14 @@ POST   /api/devices/push-token               # register this device's push token
                                              #   the apns_token field name is the historical wire
                                              #   contract and carries either platform's token)
 DELETE /api/devices/push-token/{deviceID}
+GET    /api/devices/push-registration        # current device, route and capability status
+PUT    /api/devices/push-registration        # stage a transport, conditional on revision
+DELETE /api/devices/push-registration        # disable this device, conditional on revision
+PUT    /api/devices/push-registration/subscription  # binding-specific maintenance credential
+POST   /api/devices/push-registration/confirm       # confirm encrypted challenge
+DELETE /api/devices/push-registration/binding       # retire one binding with its deletion credential
+GET    /api/admin/push-notifications/unifiedpush    # approved ntfy origin and optional private IP
+PUT    /api/admin/push-notifications/unifiedpush    # admin only; invalidate old direct routes
 GET|PUT /api/notifications/preferences       # account master + per-category opt in/out; read-only server_policy
 POST   /api/notifications/test               # test push to own devices
 ```
@@ -1109,6 +1117,8 @@ The pass rides the observation sweeper's existing goroutine, every 60th one-minu
 
 ### Push notifications
 
+Android can also use UnifiedPush without Google Play Services. An administrator approves one HTTPS ntfy origin in Push Notifications, then each Android device can select its own transport. Cantinarr Server verifies the subscription with an encrypted challenge before activating it, and sends RFC 8291 messages directly to ntfy with VAPID. Each device has at most one active route. Gateway deliveries target tenant-scoped device IDs, including for previous app versions.
+
 Cantinarr never holds APNs or FCM credentials; it talks to a self-hosted push gateway and forwards each device's platform + token verbatim (iOS and Android ride the same registry and send path). Setting `CANTINARR_PUSH_GATEWAY_URL` enables push -- with no API key the server **auto-enrolls** on first start and persists its issued key encrypted in the DB (delete the `push_api_key` settings row to force re-enrollment). Enrollment self-heals: a gateway that is down is retried on a backoff that starts at 60s and doubles up to 30 minutes, and stored device tokens are re-registered once it comes up. A stored auto-enrolled key the gateway refuses (401, for example after the gateway's database was replaced) is discarded on the spot and the server re-enrolls on the same backoff, then re-registers every stored device token with its new tenant. An explicit `CANTINARR_PUSH_API_KEY` is never replaced (there is nothing to replace it with): a refusal is logged and shows up as the "Push notifications are not being delivered" issue until the operator fixes or clears the key.
 
 **Delivery failures report themselves.** Sends are fire-and-forget and are never retried, so a gateway outage silently swallows alerts -- and a notification nobody receives is indistinguishable from one nobody needed to send, which makes push the one dependency that cannot report its own failure through the usual channel. Two consecutive failed sends therefore open one `source=system` admin-only issue (dedupe key `system:push-delivery`); further failures refresh it and count the notifications lost in `occurrences`, and the next successful send resolves it with `resolution_kind=push_delivery_restored`. One failure is treated as a blip. No probe is involved: real sends already report success or failure, which is cheaper than a synthetic test and reports what actually failed. The issue is the right surface precisely because it is visible in the app without any notification being delivered; the alert it raises rides the usual hold-down and lands once delivery recovers, telling the admin their alerts were lost.
@@ -1308,7 +1318,7 @@ The pool holds **exactly one connection** (SQLite is single-writer), so every qu
 | Video availability | `media_availability_scans` (scan generations, configuration fingerprint and freshness), `media_availability_items` (native items and playable coverage), `media_availability_households` (explicit local user/library associations; retired atomically by account linking), `request_media_modes` (missing-content or explicit library-copy intent), `request_tv_follows` (approved selected-season follow state and leases), `request_tv_follow_episodes` (canonical episode identities, exclusions and monitoring/search receipts) |
 | Apple TV | `apple_tv_devices` (stable identity, address, encrypted pairing credentials, revision), `apple_tv_grants` (per-TV adult access; cascades on user/TV deletion) |
 | Hardcover OAuth | `hardcover_connections` (encrypted access/refresh-token pair, credential revision and reconnect flag), `hardcover_instance_connections` (one selected OAuth connection per Chaptarr instance; explicit sharing and final-link credential cleanup) |
-| Push | `push_tokens` (one per device), `notification_prefs` (account master, categories, and requester-only content scope), `settings.push_notification_policy` (server master and allowed categories), `content_alert_claims` (durable new-content dedupe, 10-minute window; also counted as the 12-per-window alert storm breaker, per `storm_scope` — broadcast and upgrade alerts spend separate budgets, silent upgrade claims spend none) |
+| Push | `push_tokens` (legacy migration source), `push_device_state` (choice revision and proof rate), `push_bindings` (one active and one candidate per device, encrypted credentials), `push_relay_cleanup` (pending gateway removals), `notification_prefs` (account master, categories, requester scope), `settings.push_notification_policy` and `settings.unifiedpush_config` (server policy and optional ntfy destination), `content_alert_claims` (durable dedupe and storm limits) |
 | Discord | `discord_notifications` (event outbox and delivery receipts), `discord_user_preferences` (personal IDs and opt-in categories), `discord_availability` (per-request notification receipts and the last observation key, never library truth); encrypted destination settings in `settings` |
 | AI access | `user_ai_settings` (explicit personal selection and default-off `model_fallback_enabled`), `user_ai_credentials` (per-provider encrypted personal API keys), `user_codex_accounts` (personal encrypted OpenAI OAuth authorization), `shared_codex_account` (singleton encrypted included authorization), `user_grok_accounts` / `shared_grok_account` (the xAI Grok OAuth equivalents); `users.ai_shared_enabled` stores the included-access grant, while `settings` stores the daily health-check switch/timestamp |
 | AI configuration history | `external_setting_changes` (append-only AI/MCP quality-profile/custom-format outcomes, server-held before/applied snapshots, and linked quality-profile restores), `profile_change_proposals` (quality-profile changes parked by external MCP agents awaiting in-app admin approval; server-held plans and drift hashes, one pending per profile) |
@@ -1363,7 +1373,8 @@ server/
 │   ├── proxy/                # Credential-scrubbing arr reverse proxy (read-only for users)
 │   ├── contentnotify/        # Channel-neutral import and saved-request availability identities
 │   ├── discordnotify/        # Encrypted Discord webhook, event outbox, availability observation, personal preferences and admin API
-│   ├── push/                 # Push gateway client, auto-enroll, prefs, notifier
+│   ├── push/                 # Device bindings, relay client, registration, preferences and notification routing
+│   ├── unifiedpush/          # ntfy destination validation, constrained dialer and encrypted Web Push sender
 │   ├── qbittorrent/          # qBittorrent WebUI v2 client
 │   ├── radarr/               # Radarr API v3 client
 │   ├── remediation/          # Issues, agent runner, approvals, auto-dispatch, budgets

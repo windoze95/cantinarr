@@ -11,7 +11,7 @@ Use the appropriate Cantinarr self-test or administrator test, then inspect the 
 
 ## Check the four delivery gates
 
-1. **Gateway:** the server has a configured push gateway and can reach it.
+1. **Delivery service:** for APNs or Firebase, the server can reach the configured gateway. For UnifiedPush, check that the approved ntfy service is reachable, the distributor is listening, and **Delivery on this device** shows **Active**.
 2. **Server policy:** push and the relevant category are allowed.
 3. **User preference:** this person has enabled receiving push and that category.
 4. **Device:** the app is signed in, registered, and allowed notifications by the operating system.

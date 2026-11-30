@@ -5,6 +5,7 @@ AI model fallback.
 Household library access.
 Missing episodes, follows, extra copies.
 Only my requests alerts.
+Optional ntfy notifications without Google Play Services.
 Back to Discover; clearer status.
 HTTPS sign-in by default.
 Account-scoped artwork.

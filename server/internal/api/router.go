@@ -166,6 +166,12 @@ func NewRouter(
 		// clients.) Previously an empty go-chi/cors allowlist sat here, which
 		// that library treats as allow-all — the opposite of this intent.
 		r.Use(middleware.SetHeader("Content-Type", "application/json"))
+		if pushHandler != nil {
+			limiter := auth.NewRateLimiter(60, time.Minute)
+			r.With(limiter.Middleware).Put("/devices/push-registration/subscription", pushHandler.Maintain)
+			r.With(limiter.Middleware).Post("/devices/push-registration/confirm", pushHandler.Maintain)
+			r.With(limiter.Middleware).Delete("/devices/push-registration/binding", pushHandler.Maintain)
+		}
 
 		// WebSocket (auth handled via subprotocol header)
 		r.Get("/ws", wsHub.ServeWS)
@@ -256,6 +262,8 @@ func NewRouter(
 			r.Use(authService.AuthMiddleware)
 			r.With(auth.RequirePermission(auth.PermissionAdmin)).Get("/push-notifications", pushHandler.ServerPolicy)
 			r.With(auth.RequirePermission(auth.PermissionAdmin)).Put("/push-notifications", pushHandler.ServerPolicy)
+			r.With(auth.RequirePermission(auth.PermissionAdmin)).Get("/push-notifications/unifiedpush", pushHandler.UnifiedPushSettings)
+			r.With(auth.RequirePermission(auth.PermissionAdmin)).Put("/push-notifications/unifiedpush", pushHandler.UnifiedPushSettings)
 			discordHandler := discordNotifications.Handler
 			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Get("/discord-notifications", discordHandler)
 			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Put("/discord-notifications", discordHandler)
@@ -301,7 +309,7 @@ func NewRouter(
 
 			// Setup checklist: which features are configured, derived live on
 			// every request (drives the app's setup wizard + reminders).
-			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Get("/setup-status", setupStatusHandler(cfg, instanceStore, creds, aiHandler, serverSettings, remediationService, authService))
+			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Get("/setup-status", setupStatusHandler(cfg, instanceStore, creds, aiHandler, serverSettings, remediationService, authService, pushHandler))
 			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Put("/setup-status/skips", setupSkipHandler(serverSettings))
 
 			// Update availability + the admin-configured management-portal URL the
@@ -524,6 +532,9 @@ func NewRouter(
 		r.Group(func(r chi.Router) {
 			r.Use(authService.AuthMiddleware)
 			r.Post("/devices/push-token", pushHandler.Register)
+			r.Get("/devices/push-registration", pushHandler.Registration)
+			r.Put("/devices/push-registration", pushHandler.Registration)
+			r.Delete("/devices/push-registration", pushHandler.Registration)
 			r.Delete("/devices/push-token/{deviceID}", pushHandler.Delete)
 			r.Get("/notifications/preferences", pushHandler.GetPreferences)
 			r.Put("/notifications/preferences", pushHandler.UpdatePreferences)

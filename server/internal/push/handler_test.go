@@ -15,7 +15,7 @@ import (
 
 // withUser returns a request carrying authenticated claims for userID.
 func withUser(r *http.Request, userID int64) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), auth.ClaimsKey, &auth.Claims{UserID: userID, Role: "user"}))
+	return r.WithContext(context.WithValue(r.Context(), auth.ClaimsKey, &auth.Claims{UserID: userID, DeviceID: "dev-1", Role: "user"}))
 }
 
 func TestGetPreferencesDefaults(t *testing.T) {
@@ -105,7 +105,7 @@ func TestRegisterPushDisabledStoresLocallyAndIsNoop(t *testing.T) {
 	// A user owning a device, but push disabled (nil manager).
 	mustExec(t, database, "INSERT INTO users (id, username, password_hash, role) VALUES (7, 'alice', '', 'user')")
 	mustExec(t, database, "INSERT INTO devices (id, user_id, device_name) VALUES ('dev-1', 7, 'iPhone')")
-	h := NewHandler(database, nil, nil)
+	h := NewHandler(database, NewManager(database, testCipher(t), "", "", "", "", nil), nil)
 
 	body := `{"device_id":"dev-1","apns_token":"tok-1","platform":"ios"}`
 	rr := httptest.NewRecorder()
@@ -117,7 +117,7 @@ func TestRegisterPushDisabledStoresLocallyAndIsNoop(t *testing.T) {
 	}
 	// The local row must be stored even with push disabled.
 	var count int
-	if err := database.QueryRow("SELECT COUNT(*) FROM push_tokens WHERE device_id = 'dev-1' AND token = 'tok-1'").Scan(&count); err != nil {
+	if err := database.QueryRow("SELECT COUNT(*) FROM push_bindings WHERE device_id = 'dev-1' AND credential LIKE 'enc:v1:%' AND slot='candidate'").Scan(&count); err != nil {
 		t.Fatalf("count tokens: %v", err)
 	}
 	if count != 1 {
@@ -171,6 +171,7 @@ func TestTestPushSendsToCaller(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	mgr := NewManager(database, nil, srv.URL, "pgk_test", "", "Cantinarr", nil)
+	seedAudienceDevices(t, database)
 	h := NewHandler(database, mgr, nil)
 
 	rr := httptest.NewRecorder()
@@ -192,9 +193,9 @@ func TestTestPushSendsToCaller(t *testing.T) {
 	select {
 	case body := <-gotBody:
 		to, _ := body["to"].(map[string]any)
-		ids, _ := to["user_ids"].([]any)
-		if len(ids) != 1 || ids[0] != "7" {
-			t.Errorf("user_ids = %v, want [\"7\"]", ids)
+		ids, _ := to["device_ids"].([]any)
+		if len(to) != 1 || len(ids) != 1 || ids[0] != "fixture-7" {
+			t.Errorf("unexpected targets: %v", to)
 		}
 	default:
 		t.Fatal("gateway never received a notification")
@@ -294,7 +295,7 @@ func TestHandlerRegisterUnauthorizedInvalidatesStoredKey(t *testing.T) {
 		t.Fatalf("status = %d, want 200; body=%s", rr.Code, rr.Body.String())
 	}
 	var count int
-	if err := database.QueryRow("SELECT COUNT(*) FROM push_tokens WHERE device_id = 'dev-1' AND token = 'tok-1'").Scan(&count); err != nil {
+	if err := database.QueryRow("SELECT COUNT(*) FROM push_bindings WHERE device_id = 'dev-1' AND credential LIKE 'enc:v1:%'").Scan(&count); err != nil {
 		t.Fatalf("count tokens: %v", err)
 	}
 	if count != 1 {
@@ -325,8 +326,8 @@ func TestHandlerRegisterUnauthorizedInvalidatesStoredKey(t *testing.T) {
 	if g.enrollCount() != 1 {
 		t.Errorf("enroll calls = %d, want 1", g.enrollCount())
 	}
-	if ids := g.registeredIDsWith("pgk_enrolled"); len(ids) != 1 || ids[0] != "dev-1" {
-		t.Errorf("devices registered with the new tenant = %v, want [dev-1]", ids)
+	if ids := g.registeredIDsWith("pgk_enrolled"); len(ids) != 1 || ids[0] == "dev-1" {
+		t.Errorf("devices registered with the new tenant = %v, want one confirmed binding", ids)
 	}
 	if k := storedPushKey(t, database, cipher); k != "pgk_enrolled" {
 		t.Errorf("stored push key = %q, want pgk_enrolled", k)

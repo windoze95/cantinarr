@@ -4,6 +4,8 @@ Sign in with a bare hostname and broken HTTPS. Stay on the address screen; never
 
 Report issues with your device, iOS version, and server version.
 
+On a server with Android ntfy delivery enabled, verify your existing iPhone still receives APNs alerts and opens the selected title.
+
 With AI off, one stuck Sonarr season download should open one issue and respect your Problem reports push preference.
 
 On 1.1.0, test Plex/Jellyfin/Emby scanning, household Library access only, in-library copy and missing-episode requests, and season following. Scanning or associating a library must not start a download.

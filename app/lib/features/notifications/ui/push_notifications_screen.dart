@@ -1,8 +1,6 @@
 import 'notification_labels.dart';
 import 'package:cantinarr/l10n/l10n.dart';
-import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -39,24 +37,31 @@ class _PushNotificationsScreenState
 
   /// Whether the push status section is shown at all (mobile only — web has
   /// no push registration, just the in-tab WebSocket updates).
-  static final bool _pushSupported =
-      !kIsWeb && (Platform.isIOS || Platform.isAndroid);
+  bool get _pushSupported => ref.read(pushServiceProvider).isSupported;
 
   /// Current OS notification authorization status. Mirrors the strings from
   /// [PushService.authorizationStatus]: `authorized`, `denied`,
   /// `notDetermined`, `provisional`, or `ephemeral`.
   String _authStatus = 'notDetermined';
   bool _sendingTest = false;
+  Map<String, dynamic>? _delivery;
+  ValueNotifier<int>? _deliveryChanges;
+  bool get _android => ref.read(pushServiceProvider).isAndroid;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (_android) {
+      _deliveryChanges = ref.read(pushServiceProvider).deliveryChanges;
+      _deliveryChanges!.addListener(_refreshDelivery);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
   @override
   void dispose() {
+    _deliveryChanges?.removeListener(_refreshDelivery);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -99,12 +104,40 @@ class _PushNotificationsScreenState
         _authStatus = status;
         _isLoading = false;
       });
+      if (_android) await _refreshDelivery();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _error = _friendlyError(e);
         _isLoading = false;
       });
+    }
+  }
+
+  Future<void> _refreshDelivery() async {
+    try {
+      final status = await ref.read(pushServiceProvider).android.describe();
+      if (mounted) setState(() => _delivery = status);
+    } catch (_) {
+      if (mounted) setState(() => _delivery = {'state': 'unavailable'});
+    }
+  }
+
+  Future<void> _choose(String mode) async {
+    setState(() => _saving = true);
+    try {
+      await ref.read(pushServiceProvider).android.reconcile(choose: mode);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(context.l10n.pushSetupUnavailable)));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+        await _refreshDelivery();
+        await _refreshAuthStatus();
+      }
     }
   }
 
@@ -146,6 +179,9 @@ class _PushNotificationsScreenState
           .updatePreferences(updated);
       if (!mounted) return;
       setState(() => _prefs = saved);
+      if (previous.pushEnabled && !saved.pushEnabled && _android) {
+        await ref.read(pushServiceProvider).registerForPush();
+      }
       if (!previous.pushEnabled &&
           saved.pushEnabled &&
           saved.serverEnabled &&
@@ -291,6 +327,7 @@ class _PushNotificationsScreenState
 
     return [
       _SectionHeader(title: context.l10n.notificationStatus),
+      if (_android && _delivery != null) ..._deviceControls(canReceive),
       _statusRow(),
       if (denied)
         Padding(
@@ -345,6 +382,55 @@ class _PushNotificationsScreenState
         ),
       ),
       const SizedBox(height: 8),
+    ];
+  }
+
+  List<Widget> _deviceControls(bool canReceive) {
+    final d = _delivery!;
+    final choice = d['choice'] as String?;
+    final text = switch (d['state']) {
+      'active' => context.l10n.pushActive,
+      'waiting' => context.l10n.pushWaitingDistributor,
+      'legacy' => context.l10n.pushLegacySaved,
+      'verifying' => context.l10n.pushVerifying,
+      'retrying' => context.l10n.pushRetrying,
+      'unavailable' || 'reconnecting' => context.l10n.pushSetupUnavailable,
+      _ when choice == 'off' => context.l10n.pushDeviceOff,
+      _ when d['google'] != true && d['distributors'] == 0 =>
+        context.l10n.pushInstallDistributor,
+      _ => context.l10n.pushNotRegistered,
+    };
+    final details = [
+      text,
+      if (d['previousRoute'] == 'android') context.l10n.pushFirebaseStillActive,
+      if (d['previousRoute'] == 'unifiedpush') context.l10n.pushDirectStillActive,
+      if (d['olderServer'] == true) context.l10n.pushServerUpdate,
+    ];
+    return [
+      ListTile(
+        title: Text(context.l10n.pushDeviceDelivery),
+        subtitle: Text(details.join('\n')),
+        trailing: PopupMenuButton<String>(
+          enabled: !_saving,
+          onSelected: _choose,
+          icon: const Icon(Icons.tune),
+          itemBuilder: (_) => [
+            PopupMenuItem(
+                value: 'android',
+                enabled:
+                    canReceive && d['google'] == true && d['relay'] == true,
+                child: const Text('Firebase')),
+            PopupMenuItem(
+                value: 'unifiedpush',
+                enabled: canReceive &&
+                    d['direct'] == true &&
+                    (d['distributors'] as int? ?? 0) > 0,
+                child: const Text('UnifiedPush')),
+            PopupMenuItem(
+                value: 'off', child: Text(context.l10n.pushDeviceOff)),
+          ],
+        ),
+      )
     ];
   }
 

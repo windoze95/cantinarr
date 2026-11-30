@@ -22,6 +22,7 @@ class _ServerPushNotificationsScreenState
   PushNotificationPolicy? _policy;
   bool _saving = false;
   String? _error;
+  Map<String, dynamic>? _unified;
 
   @override
   void initState() {
@@ -39,10 +40,65 @@ class _ServerPushNotificationsScreenState
           _error = null;
         });
       }
+      try {
+        final config =
+            await ref.read(notificationPrefsServiceProvider).getUnifiedPush();
+        if (mounted) setState(() => _unified = config);
+      } catch (_) {/* Older servers have no direct delivery settings. */}
     } catch (_) {
       if (mounted) {
         setState(() => _error = context.l10n.notificationServerReadError);
       }
+    }
+  }
+
+  Future<void> _editService() async {
+    final config = _unified!;
+    var enabled = config['enabled'] == true;
+    var origin = config['origin'] as String? ?? '';
+    var pin = config['private_address'] as String? ?? '';
+    final save = await showDialog<bool>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+            builder: (context, update) => AlertDialog(
+                  title: const Text('UnifiedPush · ntfy'),
+                  content: SingleChildScrollView(
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    SwitchListTile(
+                        title: Text(context.l10n.pushAllowDirect),
+                        value: enabled,
+                        onChanged: (v) => update(() => enabled = v)),
+                    TextFormField(
+                        initialValue: origin,
+                        onChanged: (v) => origin = v.trim(),
+                        decoration: InputDecoration(
+                            labelText: context.l10n.pushOrigin)),
+                    TextFormField(
+                        initialValue: pin,
+                        onChanged: (v) => pin = v.trim(),
+                        decoration: InputDecoration(
+                            labelText: context.l10n.pushPrivateAddress)),
+                  ])),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: Text(context.l10n.appCancel)),
+                    TextButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        child: Text(context.l10n.pushSave))
+                  ],
+                )));
+    if (save != true || !mounted) return;
+    final next = {'enabled': enabled, 'origin': origin, 'private_address': pin};
+    setState(() => _saving = true);
+    try {
+      await ref.read(notificationPrefsServiceProvider).saveUnifiedPush(next);
+      if (mounted) setState(() => _unified = next);
+    } catch (_) {
+      if (mounted)
+        setState(() => _error = context.l10n.notificationServerSaveError);
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -88,6 +144,13 @@ class _ServerPushNotificationsScreenState
                   padding: const EdgeInsets.symmetric(vertical: 16),
                   children: [
                     if (_saving) const LinearProgressIndicator(),
+                    if (_unified != null)
+                      ListTile(
+                          title: const Text('UnifiedPush · ntfy'),
+                          subtitle: Text(_unified!['enabled'] == true
+                              ? context.l10n.pushActive
+                              : context.l10n.pushDeviceOff),
+                          onTap: _saving ? null : _editService),
                     Padding(
                         padding: EdgeInsets.symmetric(horizontal: 16),
                         child: Text(context.l10n.notificationServerPolicyHelp)),

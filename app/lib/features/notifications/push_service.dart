@@ -9,6 +9,7 @@ import '../../core/storage/secure_storage.dart';
 import '../../navigation/app_router.dart';
 import '../auth/logic/auth_provider.dart';
 import 'notification_prefs_service.dart';
+import 'android_push_registration.dart';
 
 /// Bridges native push registration (APNs on iOS, FCM on Android) to the
 /// Cantinarr backend.
@@ -41,12 +42,21 @@ class PushService {
   /// The last push token successfully sent to the backend, used to avoid
   /// redundant registration calls when the token hasn't changed.
   String? _registeredToken;
+  late final android = AndroidPushRegistration(_ref);
+  final deliveryChanges = ValueNotifier<int>(0);
+  bool get isAndroid => !kIsWeb && Platform.isAndroid;
 
-  bool get _isSupported =>
+  bool get isSupported =>
       _supported ?? (!kIsWeb && (Platform.isIOS || Platform.isAndroid));
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     switch (call.method) {
+      case 'onDeliveryChanged':
+        deliveryChanges.value++;
+      case 'onDeliveryTap':
+        await drainAndroidTap();
+      case 'onFirebaseTokenChanged':
+        if (isAndroid) await registerForPush();
       case 'onApnsToken':
         final token = call.arguments as String?;
         if (token != null && token.isNotEmpty && token != _registeredToken) {
@@ -62,11 +72,16 @@ class PushService {
   /// the device with the backend. Safe to call repeatedly; a no-op on
   /// unsupported platforms.
   Future<void> registerForPush() async {
-    if (!_isSupported) return;
+    if (!isSupported) return;
     try {
+      // Inline auth restoration publishes the validated session on return.
+      await Future<void>.delayed(Duration.zero);
+      if (isAndroid) {
+        await android.reconcile();
+        return;
+      }
       // Let an auth restoration finish publishing its state before reading the
       // connection. Policy lookup must never delay login or prompt a muted user.
-      await Future<void>.delayed(Duration.zero);
       final account = _ref.read(authProvider).valueOrNull;
       if (account?.isAuthenticated != true) return;
       final prefs =
@@ -91,7 +106,7 @@ class PushService {
         await _sendToken(token);
       }
     } catch (e) {
-      debugPrint('Push: registerForPush failed: $e');
+      debugPrint('Push registration unavailable (${e.runtimeType})');
     }
   }
 
@@ -100,7 +115,7 @@ class PushService {
   /// `ephemeral` (Android only ever reports the first three). On unsupported
   /// platforms (or on any failure) reports `notDetermined`.
   Future<String> authorizationStatus() async {
-    if (!_isSupported) return 'notDetermined';
+    if (!isSupported) return 'notDetermined';
     try {
       return await _channel.invokeMethod<String>('getAuthorizationStatus') ??
           'notDetermined';
@@ -113,7 +128,7 @@ class PushService {
   /// Opens this app's page in the system Settings so the user can change
   /// notification permissions. A no-op on unsupported platforms.
   Future<void> openSystemSettings() async {
-    if (!_isSupported) return;
+    if (!isSupported) return;
     try {
       await _channel.invokeMethod<bool>('openNotificationSettings');
     } catch (e) {
@@ -126,7 +141,7 @@ class PushService {
   /// and on Android (no public numeric-badge API — launcher dots are
   /// automatic, so the native side succeeds without doing anything).
   Future<void> setBadgeCount(int count) async {
-    if (!_isSupported) return;
+    if (!isSupported) return;
     try {
       await _channel.invokeMethod('setBadgeCount', {'count': count});
     } catch (e) {
@@ -138,13 +153,31 @@ class PushService {
   /// and signals the native side that subsequent (warm) taps can be delivered
   /// live. Call once at startup, after the router exists. No-op off iOS.
   Future<void> handleInitialNotification() async {
-    if (!_isSupported) return;
+    if (!isSupported) return;
     try {
+      if (isAndroid) {
+        await drainAndroidTap();
+        return;
+      }
       final args = await _channel.invokeMethod('getInitialNotification');
       if (args != null) _routeNotification(args);
     } catch (e) {
       debugPrint('Push: getInitialNotification failed: $e');
     }
+  }
+
+  Future<void> drainAndroidTap() async {
+    if (!isAndroid) return;
+    try {
+      final payload = await android.takeTap();
+      if (payload != null) _routeNotification(payload);
+    } catch (_) {
+      // Keystore may be temporarily unavailable during cold restoration.
+    }
+  }
+
+  Future<void> invalidateAndroid() async {
+    if (isAndroid) await android.invalidateLocally();
   }
 
   /// Routes a tapped notification to the right screen from its custom payload:
@@ -266,10 +299,11 @@ class PushService {
         final tmdbId = _asInt(data['tmdb_id']);
         if (tmdbId == null || tmdbId <= 0) return;
         final mediaType = data['media_type'] == 'tv' ? 'tv' : 'movie';
-        final instanceId = mediaType == 'tv'
-            ? _asTrimmedString(data['instance_id']) : null;
+        final instanceId =
+            mediaType == 'tv' ? _asTrimmedString(data['instance_id']) : null;
         final suffix = instanceId == null
-            ? '' : '?instance_id=${Uri.encodeQueryComponent(instanceId)}';
+            ? ''
+            : '?instance_id=${Uri.encodeQueryComponent(instanceId)}';
         router.push('/detail/$mediaType/$tmdbId$suffix');
       case 'issue_created':
         // A coalesced alert stands for a whole wave of incidents, so it carries
@@ -338,8 +372,12 @@ class PushService {
   /// Removes this device's push token from the backend. Best-effort; call
   /// before clearing auth state on logout.
   Future<void> unregister() async {
-    if (!_isSupported) return;
+    if (!isSupported) return;
     try {
+      if (isAndroid) {
+        await android.clear();
+        return;
+      }
       final storage = _ref.read(storageServiceProvider);
       final deviceId = await storage.read(key: StorageKeys.deviceId);
       if (deviceId == null || deviceId.isEmpty) return;

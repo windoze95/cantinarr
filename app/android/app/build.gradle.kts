@@ -70,4 +70,11 @@ dependencies {
     // architecture; see PushMessagingService/MainActivity).
     implementation("com.google.firebase:firebase-messaging:25.1.1")
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.work:work-runtime:2.10.1")
+    implementation("org.unifiedpush.android:connector:3.3.6") {
+        exclude(group = "com.google.crypto.tink", module = "tink")
+    }
+    // Both the connector and secure storage must use one Android Tink runtime.
+    implementation("com.google.crypto.tink:tink-android:1.24.0")
+    testImplementation("junit:junit:4.13.2")
 }
