@@ -94,12 +94,29 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 
 	// The device must exist and belong to the caller. This both authorizes the
 	// write and guarantees the push_tokens FK (device_id -> devices.id) holds.
-	if !h.deviceBelongsToUser(req.DeviceID, claims.UserID) {
+	if platform != "ios" && platform != "android" {
+		writeJSON(w, 400, map[string]string{"error": "unsupported platform"})
+		return
+	}
+	if claims.DeviceID != req.DeviceID || !h.deviceBelongsToUser(req.DeviceID, claims.UserID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "device not found"})
 		return
 	}
 
-	if err := h.upsertToken(claims.UserID, req.DeviceID, platform, req.APNSToken); err != nil {
+	if h.mgr == nil {
+		writeJSON(w, 503, map[string]string{"error": "push registry unavailable"})
+		return
+	}
+	if err := h.prefs.checkMasters(claims.UserID); err != nil {
+		writeTestPolicyError(w, err)
+		return
+	}
+	id, err := h.mgr.registerLegacy(claims.UserID, req.DeviceID, platform, req.APNSToken)
+	if errors.Is(err, errStaleBinding) {
+		writeJSON(w, 409, map[string]string{"error": "device has a managed registration"})
+		return
+	}
+	if err != nil {
 		h.logger.Error("push: upsert token", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save token"})
 		return
@@ -114,7 +131,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		if client := h.mgr.Ensure(ctx); client != nil {
-			if err := client.RegisterDevice(ctx, claims.UserID, req.DeviceID, platform, req.APNSToken); err != nil {
+			if err := h.mgr.reconcileRelay(ctx, client, id); err != nil {
 				h.logger.Error("push: register device with gateway", "err", err, "device_id", req.DeviceID)
 				h.reportIfUnauthorized(client, err)
 			}
@@ -140,10 +157,12 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Ownership-checked delete: only remove a row that belongs to the caller.
-	res, err := h.db.Exec(
-		"DELETE FROM push_tokens WHERE device_id = ? AND user_id = ?",
-		deviceID, claims.UserID,
-	)
+	if claims.DeviceID != deviceID || !h.deviceBelongsToUser(deviceID, claims.UserID) {
+		writeJSON(w, 403, map[string]string{"error": "current device required"})
+		return
+	}
+	res, err := h.db.Exec(`DELETE FROM push_bindings WHERE device_id=? AND maintenance='' AND
+		NOT EXISTS(SELECT 1 FROM push_device_state WHERE device_id=? AND managed=1)`, deviceID, deviceID)
 	if err != nil {
 		h.logger.Error("push: delete token", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete token"})
@@ -152,15 +171,6 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "token not found"})
 		return
-	}
-
-	if client := h.client(); client != nil {
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
-		if err := client.DeleteDevice(ctx, deviceID); err != nil {
-			h.logger.Error("push: delete device from gateway", "err", err, "device_id", deviceID)
-			h.reportIfUnauthorized(client, err)
-		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]bool{"success": true})
@@ -282,7 +292,7 @@ func (h *Handler) runTestPush(w http.ResponseWriter, r *http.Request, userID int
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "push not configured"})
 		return
 	}
-	if err != nil {
+	if err != nil && (resp == nil || resp.Sent == 0) {
 		h.logger.Error("push: send test notification", "err", err, "user_id", userID)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to send test notification"})
 		return
@@ -311,20 +321,23 @@ func (h *Handler) sendTestPush(ctx context.Context, userID int64) (*SendResponse
 	// that couldn't reach the gateway at startup still kicks enrollment.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	client := h.mgr.Ensure(ctx)
-	if client == nil {
-		return nil, errPushNotConfigured
-	}
 	if err := h.prefs.checkMasters(userID); err != nil {
 		return nil, err
 	}
-	resp, err := client.Send(ctx, []int64{userID}, "Cantinarr", "Push notifications are working", map[string]any{"type": "test"})
-	if err != nil {
-		h.reportIfUnauthorized(client, err)
-		return nil, err
+	client := h.mgr.Client()
+	if client == nil && !h.mgr.DirectEnabled() {
+		client = h.mgr.Ensure(ctx)
+		if client == nil {
+			return nil, errPushNotConfigured
+		}
 	}
-	pruneDeadTokens(h.db, h.logger, resp)
-	return resp, nil
+	return h.mgr.dispatch(ctx, client, []int64{userID}, "Cantinarr", "Push notifications are working",
+		map[string]any{"type": "test"}, SendOptions{}, func(ids []int64) []int64 {
+			if h.prefs.checkMasters(userID) != nil {
+				return nil
+			}
+			return ids
+		})
 }
 
 // reportIfUnauthorized hands a 401 from the gateway to the manager, which
@@ -340,17 +353,9 @@ func (h *Handler) reportIfUnauthorized(client *Client, err error) {
 // countPushTokens returns how many push tokens are registered for a user.
 func (h *Handler) countPushTokens(userID int64) (int, error) {
 	var n int
-	err := h.db.QueryRow("SELECT COUNT(*) FROM push_tokens WHERE user_id = ?", userID).Scan(&n)
+	err := h.db.QueryRow(`SELECT COUNT(*) FROM push_bindings b JOIN devices d ON d.id=b.device_id
+		WHERE d.user_id=? AND d.revoked_at IS NULL AND b.slot='active' AND (b.expires=0 OR b.expires>unixepoch())`, userID).Scan(&n)
 	return n, err
-}
-
-// client returns the cached gateway client, or nil when push is unconfigured or
-// the gateway has not yet enrolled. It never triggers enrollment.
-func (h *Handler) client() *Client {
-	if h.mgr == nil {
-		return nil
-	}
-	return h.mgr.Client()
 }
 
 // deviceBelongsToUser reports whether device_id names a (non-revoked) device
@@ -362,26 +367,6 @@ func (h *Handler) deviceBelongsToUser(deviceID string, userID int64) bool {
 		deviceID,
 	).Scan(&owner)
 	return err == nil && owner == userID
-}
-
-// upsertToken stores (or refreshes) the APNs token for a device. The UNIQUE
-// (device_id) constraint makes re-registration replace the prior token.
-func (h *Handler) upsertToken(userID int64, deviceID, platform, token string) error {
-	id, err := newID()
-	if err != nil {
-		return err
-	}
-	_, err = h.db.Exec(
-		`INSERT INTO push_tokens (id, device_id, user_id, platform, token, last_seen_at)
-		 VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-		 ON CONFLICT(device_id) DO UPDATE SET
-			user_id = excluded.user_id,
-			platform = excluded.platform,
-			token = excluded.token,
-			last_seen_at = CURRENT_TIMESTAMP`,
-		id, deviceID, userID, platform, token,
-	)
-	return err
 }
 
 // newID returns a random hex id for a push_tokens row.

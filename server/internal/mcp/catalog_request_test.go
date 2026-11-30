@@ -134,6 +134,8 @@ func TestAutomaticMCPRequestNotifiesOnceWithDiscordDisabled(t *testing.T) {
 	for _, statement := range []string{
 		`INSERT INTO users(id,username,password_hash,role) VALUES(1,'requester','','user'),(2,'admin','','admin')`,
 		`INSERT INTO notification_prefs(user_id,request_auto_approved) VALUES(2,1)`,
+		`INSERT INTO devices(id,user_id,device_name) VALUES('admin-phone',2,'test')`,
+		`INSERT INTO push_bindings(id,device_id,slot,transport,gateway_row) VALUES('binding','admin-phone','active','ios','relay-row')`,
 	} {
 		if _, err := database.Exec(statement); err != nil {
 			t.Fatal(err)

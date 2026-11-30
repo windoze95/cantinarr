@@ -8,7 +8,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
-import com.google.firebase.messaging.FirebaseMessaging
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -28,7 +27,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        PushMessagingService.ensureAlertsChannel(this)
+        PushAlerts.ensureChannel(this)
         captureTapFromIntent(intent)
     }
 
@@ -69,7 +68,6 @@ class MainActivity : FlutterActivity() {
         // The engine (and with it Dart's tap handler) is going away; a tap that
         // arrives now must cold-start rather than post to a dead channel.
         PushBridge.channel = null
-        PushBridge.dartTapReady = false
         appIconChannel?.setMethodCallHandler(null)
         appIconChannel = null
         mediaAppsChannel?.setMethodCallHandler(null)
@@ -89,28 +87,22 @@ class MainActivity : FlutterActivity() {
 
     private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "deliveryOwner", "deliveryStatus", "deliveryAllowed", "prepareDelivery", "clearDelivery", "activateDelivery", "retryDelivery",
+            "startDistributor", "legacyDelivery", "sameFirebaseToken" -> AndroidDelivery.handle(this, call, result)
+            "pendingDeliveryTap" -> result.success(runCatching { PushAlerts.pending(this, call.argument<String>("owner").orEmpty()) }.getOrNull())
+            "takeDeliveryTap" -> result.success(runCatching { PushAlerts.take(this, call.argument<String>("owner").orEmpty(),call.argument<String>("handle").orEmpty()) }.getOrNull())
             "requestPermission" -> requestNotificationPermission(result)
             "getApnsToken" ->
                 // FCM has a pull API (unlike APNs' callback-only delivery), so
                 // there is no native cache: resolve the live token. Fails null
                 // (never throws to Dart) so de-Googled devices degrade silently.
-                FirebaseMessaging.getInstance().token
-                    .addOnSuccessListener { token -> result.success(token) }
-                    .addOnFailureListener { result.success(null) }
+                AndroidDelivery.firebaseToken(this, call.argument<String>("owner").orEmpty(), result)
             "getAuthorizationStatus" -> result.success(authorizationStatus())
             "openNotificationSettings" -> result.success(openNotificationSettings())
             "setBadgeCount" ->
                 // Android has no public numeric app-icon badge API; channel
                 // notification dots are automatic. Deliberate no-op.
                 result.success(null)
-            "getInitialNotification" -> {
-                // Dart pulls the cold-start tap (if any) and signals it's ready
-                // for live taps from here on.
-                PushBridge.dartTapReady = true
-                val payload = PushBridge.pendingTapPayload
-                PushBridge.pendingTapPayload = null
-                result.success(payload)
-            }
             else -> result.notImplemented()
         }
     }
@@ -122,27 +114,8 @@ class MainActivity : FlutterActivity() {
     /// getInitialNotification (cold start) — the AppDelegate state machine.
     private fun captureTapFromIntent(intent: Intent?) {
         if (intent == null) return
-        if (!intent.getBooleanExtra(PushBridge.EXTRA_FROM_PUSH, false)) return
-        // Recents redelivers the historical launch intent: without this guard,
-        // every reopen from recents would re-route to a stale notification.
-        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
-
-        val extras = intent.extras ?: return
-        val payload = mutableMapOf<String, Any?>()
-        for (key in extras.keySet()) {
-            if (key == PushBridge.EXTRA_FROM_PUSH) continue
-            // FCM data values are strings; anything else here is a system extra.
-            val value = extras.getString(key) ?: continue
-            payload[key] = value
-        }
-        // Consume the marker so a redelivered copy of this intent can't replay.
-        intent.removeExtra(PushBridge.EXTRA_FROM_PUSH)
-
-        val channel = PushBridge.channel
-        if (PushBridge.dartTapReady && channel != null) {
-            channel.invokeMethod("onNotificationTap", payload)
-        } else {
-            PushBridge.pendingTapPayload = payload
+        if (runCatching { PushAlerts.capture(this, intent) }.getOrDefault(false)) {
+            PushBridge.channel?.invokeMethod("onDeliveryTap", null)
         }
     }
 

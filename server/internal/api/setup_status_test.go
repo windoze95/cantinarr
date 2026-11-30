@@ -91,7 +91,7 @@ func TestSetupStatusAddPeopleUsesCurrentNonAdminAccounts(t *testing.T) {
 	if err := store.Create(server); err != nil {
 		t.Fatal(err)
 	}
-	handler := setupStatusHandler(&config.Config{}, store, creds, nil, nil, nil, auth.NewService(database, "test-secret"))
+	handler := setupStatusHandler(&config.Config{}, store, creds, nil, nil, nil, auth.NewService(database, "test-secret"), nil)
 	check := func(want bool) {
 		t.Helper()
 		rec := httptest.NewRecorder()
@@ -299,7 +299,7 @@ func TestSetupSkipsPersistForEveryItem(t *testing.T) {
 	get := func() []setupItem {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		setupStatusHandler(&config.Config{}, store, creds, nil, settings, nil, auth.NewService(database, "test-secret"))(rec, httptest.NewRequest(http.MethodGet, "/api/admin/setup-status", nil))
+		setupStatusHandler(&config.Config{}, store, creds, nil, settings, nil, auth.NewService(database, "test-secret"), nil)(rec, httptest.NewRequest(http.MethodGet, "/api/admin/setup-status", nil))
 		var response struct {
 			Items []setupItem `json:"items"`
 		}

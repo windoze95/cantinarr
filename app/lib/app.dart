@@ -111,6 +111,7 @@ class _CantinarrAppState extends ConsumerState<CantinarrApp>
     // session immediately instead of waiting for the periodic retry.
     if (state == AppLifecycleState.resumed) {
       ref.read(authProvider.notifier).reconnectNow();
+      ref.read(pushServiceProvider).drainAndroidTap();
       // Re-sync the approvals badges in case the queue changed (or another
       // admin acted) while we were backgrounded. No-op for non-admins.
       ref.read(pendingApprovalsProvider.notifier).refresh();
@@ -327,6 +328,14 @@ class _CantinarrAppState extends ConsumerState<CantinarrApp>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(authProvider, (_, next) {
+      final auth = next.valueOrNull;
+      if (auth?.isAuthenticated == true && !auth!.isReconnecting) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) ref.read(pushServiceProvider).drainAndroidTap();
+        });
+      }
+    });
     final authState = ref.watch(authProvider);
 
     // Surface the auto-dispatch circuit-breaker notice to admins.

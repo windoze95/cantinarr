@@ -10,6 +10,7 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/credentials"
 	"github.com/windoze95/cantinarr-server/internal/downloads"
 	"github.com/windoze95/cantinarr-server/internal/instance"
+	"github.com/windoze95/cantinarr-server/internal/push"
 	"github.com/windoze95/cantinarr-server/internal/remediation"
 	"github.com/windoze95/cantinarr-server/internal/serversettings"
 )
@@ -113,7 +114,7 @@ func buildSetupItems(f setupFacts) []setupItem {
 		{
 			Key:         "push",
 			Title:       "Push notifications",
-			Description: "For device alerts, set CANTINARR_PUSH_GATEWAY_URL on the server to https://push.cantinarr.com. It's free to use.",
+			Description: "For APNs or Firebase alerts, set CANTINARR_PUSH_GATEWAY_URL to https://push.cantinarr.com. It's free to use. For Android without Google Play Services, configure ntfy in Push Notifications.",
 			Configured:  f.Push,
 		},
 		{
@@ -199,7 +200,7 @@ func buildSetupItems(f setupFacts) []setupItem {
 
 // setupStatusHandler answers the admin setup checklist: which features are
 // configured right now. Everything is re-derived per request.
-func setupStatusHandler(cfg *config.Config, store *instance.Store, creds *credentials.Registry, aiHandler *ai.Handler, serverSettings *serversettings.Service, remediationSvc *remediation.Service, authService *auth.Service) http.HandlerFunc {
+func setupStatusHandler(cfg *config.Config, store *instance.Store, creds *credentials.Registry, aiHandler *ai.Handler, serverSettings *serversettings.Service, remediationSvc *remediation.Service, authService *auth.Service, notifications *push.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var facts setupFacts
 		if authService != nil {
@@ -247,7 +248,7 @@ func setupStatusHandler(cfg *config.Config, store *instance.Store, creds *creden
 		if aiHandler != nil {
 			facts.AI = aiHandler.ProviderConfigured()
 		}
-		facts.Push = cfg.PushGatewayURL != ""
+		facts.Push = cfg.PushGatewayURL != "" || notifications.DirectEnabled()
 		if serverSettings != nil {
 			facts.DiscoveryChosen = serverSettings.DiscoveryChosen()
 			facts.DiscoverySource = serverSettings.Get().DiscoverySource

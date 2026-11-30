@@ -122,7 +122,7 @@ func TestClientSend(t *testing.T) {
 	srv := newMockGateway(t, http.StatusOK, `{"sent":1,"failed":0}`, &got)
 
 	c := NewClient(srv.URL, "pgk_test")
-	resp, err := c.Send(context.Background(), []int64{7, 9}, "Title", "Body", map[string]any{"type": "request_decision"})
+	resp, err := c.Send(context.Background(), []string{"binding-a", "binding-b"}, "Title", "Body", map[string]any{"type": "request_decision"})
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -134,9 +134,9 @@ func TestClientSend(t *testing.T) {
 		t.Errorf("method/path = %q %q, want POST /v1/notifications", got.method, got.path)
 	}
 	to, _ := got.body["to"].(map[string]any)
-	ids, _ := to["user_ids"].([]any)
-	if len(ids) != 2 || ids[0] != "7" || ids[1] != "9" {
-		t.Errorf("user_ids = %v, want [\"7\" \"9\"]", ids)
+	ids, _ := to["device_ids"].([]any)
+	if len(to) != 1 || len(ids) != 2 || ids[0] != "binding-a" || ids[1] != "binding-b" {
+		t.Errorf("unexpected relay targets: %v", to)
 	}
 	notif, _ := got.body["notification"].(map[string]any)
 	if notif["title"] != "Title" || notif["body"] != "Body" {
@@ -153,7 +153,7 @@ func TestClientSendNon2xxIsError(t *testing.T) {
 	srv := newMockGateway(t, http.StatusUnauthorized, `{"error":{"code":"unauthorized"}}`, &got)
 
 	c := NewClient(srv.URL, "pgk_bad")
-	resp, err := c.Send(context.Background(), []int64{1}, "t", "b", nil)
+	resp, err := c.Send(context.Background(), []string{"device"}, "t", "b", nil)
 	if err == nil {
 		t.Fatal("expected error for non-2xx response, got nil")
 	}
@@ -169,7 +169,7 @@ func TestClientUnauthorizedIsTyped(t *testing.T) {
 	const envelope = `{"error":{"code":"unauthorized","message":"invalid tenant key"}}`
 	srv := newMockGateway(t, http.StatusUnauthorized, envelope, &got)
 
-	_, err := NewClient(srv.URL, "pgk_stale").Send(context.Background(), []int64{1}, "t", "b", nil)
+	_, err := NewClient(srv.URL, "pgk_stale").Send(context.Background(), []string{"device"}, "t", "b", nil)
 	if err == nil {
 		t.Fatal("expected an error for a 401 reply, got nil")
 	}
@@ -180,10 +180,10 @@ func TestClientUnauthorizedIsTyped(t *testing.T) {
 	if !errors.As(err, &se) {
 		t.Fatalf("error %T is not a *StatusError", err)
 	}
-	if se.Status != http.StatusUnauthorized || se.Method != http.MethodPost || se.Path != "/v1/notifications" || se.Body != envelope {
-		t.Errorf("StatusError = %+v, want 401 POST /v1/notifications with the gateway's envelope", se)
+	if se.Status != http.StatusUnauthorized || se.Method != http.MethodPost || se.Path != "/v1/notifications" {
+		t.Errorf("StatusError = %+v, want 401 POST /v1/notifications", se)
 	}
-	if want := "push gateway POST /v1/notifications returned status 401: " + envelope; err.Error() != want {
+	if want := "push gateway POST /v1/notifications returned status 401"; err.Error() != want {
 		t.Errorf("error text = %q, want %q", err.Error(), want)
 	}
 
