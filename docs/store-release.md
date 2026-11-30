@@ -86,6 +86,12 @@ go through PRs targeting the release branch; merge those fixes back to main thro
 Every source change invalidates the previous candidate combination and requires new builds and
 verification. Keep unrelated features on main.
 
+For an iOS production update, write the customer-facing What’s New text in the frozen
+candidate’s `app/ios/fastlane/metadata/en-US/release_notes.txt`. Start with
+`Cantinarr X.Y.Z` on its own line and describe the actual changes below it. TestFlight
+`what_to_test.txt` is separate. The production workflow rejects stale notes before upload and
+checks the exact editable version and its uploaded en-US text before submitting for review.
+
 Merge the version/release-notes PR into the release branch. `app/pubspec.yaml` supplies the iOS
 and Android marketing version; build numbers are allocated by each store workflow. The release
 branch name supplies the server version. For the first coordinated 1.0 release, use
@@ -209,7 +215,8 @@ requiring a mobile update users cannot obtain.
 ### 4. Close the release
 
 Verify the GHCR digests, GitHub Release assets, store availability, and the recorded versions on
-real installations. Update the Umbrel catalog's version and `tag@<multi-arch digest>` in a small
+real installations. On the public App Store, verify both the version and its What’s New text.
+Update the Umbrel catalog's version and `tag@<multi-arch digest>` in a small
 PR; the other catalogs either follow stable `latest` or have tag-update bots (details in
 `AGENTS.md`). If the release branch gained fixes, merge it back to main through a PR using
 **Create a merge commit**. This retains the released commit and its tag in main's history,
