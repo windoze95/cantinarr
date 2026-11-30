@@ -52,6 +52,44 @@ platform :ios do
     )
   end
 
+  private_lane :check_production_notes do |options|
+    version = ENV["APP_VERSION"].to_s
+    UI.user_error!("APP_VERSION must identify the selected iOS release") unless version.match?(/\A[0-9]+\.[0-9]+\.[0-9]+\z/)
+    metadata = ENV.fetch("APP_STORE_METADATA_PATH", "./fastlane/metadata")
+    path = File.join(metadata, "en-US", "release_notes.txt")
+    UI.user_error!("Missing public iOS release notes: #{path}") unless File.file?(path)
+
+    local = File.read(path, encoding: "UTF-8").gsub("\r\n", "\n").strip
+    heading, body = local.split("\n", 2)
+    unless heading == "Cantinarr #{version}" && !body.to_s.strip.empty? && local.length <= 4000
+      UI.user_error!("Public iOS release notes must start with Cantinarr #{version}, describe this release, and be at most 4000 characters")
+    end
+
+    app = Spaceship::ConnectAPI::App.find("codes.julian.cantinarr")
+    UI.user_error!("Cantinarr was not found in App Store Connect") unless app
+    live = app.get_live_app_store_version(platform: "IOS")
+    if live
+      UI.user_error!("Cantinarr #{version} is already live") if live.version_string == version
+      previous = live.get_app_store_version_localizations.find { |entry| entry.locale == "en-US" }
+      previous_body = previous&.whats_new.to_s.strip.sub(/\ACantinarr [0-9]+(?:\.[0-9]+){1,2} *\r?\n/, "")
+      if previous_body.split.join(" ") == body.split.join(" ")
+        UI.user_error!("Public iOS release notes repeat the live version's notes; write the changes for Cantinarr #{version}")
+      end
+    end
+
+    if options[:readback]
+      editable = app.get_edit_app_store_version(platform: "IOS")
+      unless editable && editable.version_string == version
+        UI.user_error!("App Store Connect does not have the selected editable iOS version #{version}")
+      end
+      uploaded = editable.get_app_store_version_localizations.find { |entry| entry.locale == "en-US" }
+      unless uploaded&.whats_new.to_s.gsub("\r\n", "\n").strip == local
+        UI.user_error!("App Store Connect What's New does not match the frozen en-US notes for Cantinarr #{version}; not submitting")
+      end
+      UI.message("Verified App Store Connect What's New for Cantinarr #{version}")
+    end
+  end
+
   desc "Push App Store metadata + screenshots (no binary)"
   lane :metadata do
     api_key = app_store_connect_api_key(
@@ -59,7 +97,10 @@ platform :ios do
       issuer_id: ENV["APP_STORE_CONNECT_ISSUER_ID"],
       key_content: Base64.decode64(ENV["APP_STORE_CONNECT_API_KEY_B64"]),
       is_key_content_base64: false,
+      set_spaceship_token: true,
     )
+
+    check_production_notes if ENV["APP_STORE_PRODUCTION_SUBMISSION"] == "true"
 
     # deliver unconditionally fetches the App Store review-detail record while
     # syncing metadata, and an app that has never had a review contact set has
@@ -146,11 +187,14 @@ platform :ios do
       issuer_id: ENV["APP_STORE_CONNECT_ISSUER_ID"],
       key_content: Base64.decode64(ENV["APP_STORE_CONNECT_API_KEY_B64"]),
       is_key_content_base64: false,
+      set_spaceship_token: true,
     )
 
     version = ENV["APP_VERSION"]
     build = ENV["APP_BUILD_NUMBER"].to_s
     UI.user_error!("APP_BUILD_NUMBER must identify the exact tested build") unless build.match?(/\A[1-9][0-9]*\z/)
+
+    check_production_notes(readback: true)
 
     deliver(
       api_key: api_key,
