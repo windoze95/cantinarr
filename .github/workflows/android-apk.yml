@@ -1,0 +1,78 @@
+name: Publish stable Android APK
+
+on:
+  schedule:
+    - cron: '41 12 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing stable release tag (blank checks recent stable tags)'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-release
+  cancel-in-progress: false
+
+jobs:
+  select:
+    if: github.ref == 'refs/heads/main'
+    name: Find Android release candidates
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      candidates: ${{ steps.candidate.outputs.candidates }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Find recent stable releases with a recorded Android candidate
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: python3 scripts/publish_android_apk.py select "$TAG"
+
+  github-apk:
+    needs: select
+    if: needs.select.outputs.candidates != '' && needs.select.outputs.candidates != '[]'
+    name: Attach Android APK to ${{ matrix.release.tag }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        release: ${{ fromJSON(needs.select.outputs.candidates) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+      - name: Install the Play API client and APK verification tools
+        run: |
+          gem install fastlane --version 2.241.2 --no-document
+          sdkmanager 'build-tools;36.0.0'
+      - name: Verify and attach the Play distribution APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_APP_SIGNING_CERT_SHA256: ${{ vars.PLAY_APP_SIGNING_CERT_SHA256 }}
+          TAG: ${{ matrix.release.tag }}
+          VERSION: ${{ matrix.release.version }}
+          VERSION_CODE: ${{ matrix.release.version_code }}
+          CANDIDATE_SHA: ${{ matrix.release.sha }}
+        run: |
+          umask 077
+          export PLAY_JSON_KEY_PATH
+          PLAY_JSON_KEY_PATH=$(mktemp)
+          trap 'rm -f "$PLAY_JSON_KEY_PATH"' EXIT
+          printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON" > "$PLAY_JSON_KEY_PATH"
+          unset PLAY_SERVICE_ACCOUNT_JSON
+          python3 scripts/publish_android_apk.py publish "$TAG" "$VERSION" "$VERSION_CODE" "$CANDIDATE_SHA" "$ANDROID_HOME/build-tools/36.0.0"
