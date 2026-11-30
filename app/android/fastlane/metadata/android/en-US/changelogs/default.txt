@@ -1,16 +1,16 @@
 Play Sun and other icons.
-French UI and metadata.
+French UI, metadata.
 Account imports and links.
 AI model fallback.
 Household library access.
 Missing episodes, follows, extra copies.
 Only my requests alerts.
-Optional ntfy notifications without Google Play Services.
+UnifiedPush (ntfy).
 Back to Discover; clearer status.
 HTTPS sign-in by default.
 Account-scoped artwork.
-Re-search expired Grabs.
+Retry expired Grabs.
 Verify Sonarr imports.
 Book formats and narrations.
-Stuck alerts without AI.
-Save settings without scrolling.
+Stuck alerts, no AI.
+Save without scrolling.
