@@ -1,9 +1,28 @@
 # frozen_string_literal: true
 
+require 'base64'
+
 # Download the distribution-signed universal APK for a completed Play release.
 module PlaySignedApk
   PACKAGE = 'codes.julian.cantinarr'
   SCOPE = 'https://www.googleapis.com/auth/androidpublisher'
+
+  def self.certificate_digest(value)
+    return unless value.is_a?(String)
+
+    case value
+    when /\A[0-9a-fA-F]{64}\z/
+      value.downcase
+    when /\A(?:[0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2}\z/
+      value.delete(':').downcase
+    when /\A(?:[A-Za-z0-9+\/]{43}|[A-Za-z0-9_-]{43})=?\z/
+      normalized = value.delete_suffix('=').tr('-_', '+/')
+      bytes = Base64.strict_decode64(normalized + '=')
+      bytes.unpack1('H*') if bytes.bytesize == 32 && Base64.strict_encode64(bytes) == normalized + '='
+    end
+  rescue ArgumentError
+    nil
+  end
 
   def self.fetch(service, code, output, pinned_cert: nil)
     # The promotion job requests a completed rollout. The read-only endpoint
@@ -15,11 +34,11 @@ module PlaySignedApk
     end
     return nil unless published
     groups = Array(service.list_generatedapks(PACKAGE, code).generated_apks)
-    groups = groups.select { |g| g.generated_universal_apk && (!pinned_cert || g.certificate_sha256_hash&.downcase == pinned_cert) }
+    groups = groups.select { |g| g.generated_universal_apk && (!pinned_cert || certificate_digest(g.certificate_sha256_hash) == pinned_cert) }
     abort 'Expected one Play-signed universal APK; check the app signing certificate selection' unless groups.one?
     group = groups.first
-    cert = group.certificate_sha256_hash.to_s.downcase
-    abort 'Invalid signing certificate fingerprint from Play' unless cert.match?(/\A[0-9a-f]{64}\z/)
+    cert = certificate_digest(group.certificate_sha256_hash)
+    abort 'Invalid signing certificate fingerprint from Play' unless cert
     service.download_generatedapk(PACKAGE, code, group.generated_universal_apk.download_id, download_dest: output)
     cert
   end
