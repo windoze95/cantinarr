@@ -31,6 +31,29 @@ class PlaySignedApkTest < Minitest::Test
     assert_equal ['universal', 'app.apk'], stub.instance_variable_get(:@download)
   end
 
+  def test_normalizes_play_certificate_encodings_without_changing_pin
+    digest = 'fb' * 32
+    bytes = [digest].pack('H*')
+    [digest.upcase, digest.upcase.scan(/../).join(':'),
+     Base64.strict_encode64(bytes), Base64.urlsafe_encode64(bytes, padding: false)].each do |value|
+      group = OpenStruct.new(certificate_sha256_hash: value,
+                             generated_universal_apk: OpenStruct.new(download_id: 'universal'))
+      stub = service(groups: [group])
+      assert_equal digest, PlaySignedApk.fetch(stub, 512, 'app.apk', pinned_cert: digest)
+      assert_equal ['universal', 'app.apk'], stub.instance_variable_get(:@download)
+    end
+  end
+
+  def test_rejects_invalid_certificate_values_before_download
+    [nil, 'a' * 63, ('a:' * 31) + 'aa', 'a' * 43, Base64.strict_encode64('a' * 31)].each do |value|
+      group = OpenStruct.new(certificate_sha256_hash: value,
+                             generated_universal_apk: OpenStruct.new(download_id: 'universal'))
+      stub = service(groups: [group])
+      capture_io { assert_raises(SystemExit) { PlaySignedApk.fetch(stub, 512, 'app.apk') } }
+      assert_nil stub.instance_variable_get(:@download)
+    end
+  end
+
   def test_never_downloads_staged_or_different_version
     [service(status: 'RELEASE_LIFECYCLE_STATE_IN_REVIEW'), service(code: '511')].each do |stub|
       assert_nil PlaySignedApk.fetch(stub, 512, 'app.apk')
