@@ -1,39 +1,9 @@
-After upgrade, check sign-in, browsing, requests, downloads, passkeys, connect links, and push on 1.0.1 and 1.1.0 servers. Admins: check Request Defaults profiles and OpenAI OAuth models.
+Upgrade from 1.1.0 with a signed-in account. Verify the session, passkeys, preferences, sign-in links, and push notification taps after a cold launch. Test both a 1.2.0 server and a supported older server. Also verify that the 1.1.0 app still works with the 1.2.0 server.
 
-Sign in with a bare hostname and broken HTTPS. Stay on the address screen; never fall back to HTTP. For a LAN server without TLS, enter its `http://` address. Switch accounts or book/music assignments and check that protected artwork from the previous session stays hidden.
+Request a Chaptarr audiobook with a specific narration, then check the title, edition, and formats after approval. Request an ebook alone and make sure the audiobook is not added. Check that a failed handoff does not show as completed.
 
-Report issues with your device, iOS version, and server version.
+For a blocked Sonarr import, review the available files, select the intended episodes, and verify the result. Retry a stale Sonarr or Radarr grab from its release list. Request a Lidarr album and verify that the requested album is searched when its tracks are ready.
 
-With AI off, one stuck Sonarr season download should open one issue and respect your Problem reports push preference.
+On iPhone, try completed and canceled edge swipes, open a title from a push notification, and verify that Back returns to Discover. In a settings form, scroll while editing and check that Save stays reachable.
 
-On 1.1.0, test Plex/Jellyfin/Emby scanning, household Library access only, in-library copy and missing-episode requests, and season following. Scanning or associating a library must not start a download.
-
-Save an AI provider and model, check its API or OAuth endpoint, and try a chat with tool lookups.
-
-Optional fallback uses provider-managed defaults or rolling aliases for OpenAI OAuth, Gemini, xAI API, and Grok OAuth. Check that unsupported providers hide the switch, the saved choice stays unchanged, and chat and administrator notices identify the replacement.
-
-User onboarding now has labeled Import users and Invite user actions, explicit account linking for Plex/Jellyfin/Emby/Audiobookshelf, and separate sign-in, request, and media-access status. Test importing, existing-account mapping, interrupted retries, and recipient account setup.
-
-French: check device language and Settings > Account > App language. Test Metadata language options independently. Compare titles, summaries, posters, Trakt, library, Releases, Downloads, and My reports with providers. Switch with a title open, then restart and sign out. Missing translations should retain source text; requests should target the same title. Older servers should explain the update requirement and keep the preference.
-
-Check English and French in app and iOS settings. Choices should survive upgrade, and regional variants should survive restart.
-
-In Settings > Account > App icon, try Play Sign, Play Dome, Original, and Play Sun. Check dark/tinted appearance, restart, upgrade, push taps, and auth links with an alternate icon.
-
-Cold launch: check Play Sun has no tile.
-
-In Settings > Notifications > Push Notifications, test Only my requests. Movie, episode, book-format, and music alerts should follow your requests and selected library. Check shared books, season following, other household requests, saved choices, and opt-outs. Discord remains separate; older servers hide the switch.
-
-iPhone: test completed/canceled left-edge Back swipes on direct and nested pages, list position, tabs, and resume. Drawer swipes still work. Protected editors use button Back; Keep editing retains the draft and position, and Discard exits.
-
-Open a title from a notification after sign-in. With no previous page, toolbar Back should return to that title's Discover tab.
-
-Discovery: check badges after sign-in refresh, titles absent from your libraries, and complete shows with an empty upcoming season. Real library failures must still show Status unknown.
-
-In Radarr and Sonarr Interactive search, grab one release and check the queue. With the updated server, an expired selection should ask you to search again.
-
-Sonarr: compare pending, importing, and blocked episodes. In Review import, select files from a test pack and a second download. Check copy/move modes, competing episodes, and partial results. Check results again should verify the same submission. Force import should confirm one file.
-
-Books: request both formats or add a missing format. Only that title should be tracked. Choose a narration and verify the approved recording.
-
-Edit Discover or Single sign-on. Check Save above the keyboard, scroll to its usual place, then undo the edit.
+Switch accounts and confirm that protected artwork from the previous account does not remain visible. Confirm a bare hostname with broken HTTPS does not fall back to HTTP, while an explicit LAN HTTP URL still works. Report issues with the app build, device, iOS version, and server version.

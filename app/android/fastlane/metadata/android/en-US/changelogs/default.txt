@@ -1,16 +1,7 @@
-Play Sun and other icons.
-French UI, metadata.
-Account imports and links.
-AI model fallback.
-Household library access.
-Missing episodes, follows, extra copies.
-Only my requests alerts.
-UnifiedPush (ntfy).
-Back to Discover; clearer status.
-HTTPS sign-in by default.
-Account-scoped artwork.
-Retry expired Grabs.
-Verify Sonarr imports.
-Book formats and narrations.
-Stuck alerts, no AI.
-Save without scrolling.
+Get notifications through ntfy without Google Play Services.
+Choose a specific audiobook narration.
+Review and verify files when a Sonarr import gets stuck.
+Lidarr searches the requested album when it is ready.
+System Back stays in Cantinarr from a title opened directly.
+Save settings without scrolling.
+Improved sign-in, artwork privacy, and grab recovery.
