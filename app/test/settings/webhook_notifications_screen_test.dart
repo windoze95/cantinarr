@@ -17,6 +17,7 @@ const _url = 'https://example.com/hook?token=secret_hook_token';
 class _Adapter implements HttpClientAdapter {
   bool fail = false;
   bool notFound = false;
+  bool unreadable = false;
   Map<String, dynamic>? saved;
   Map<String, dynamic>? tested;
   int removes = 0;
@@ -35,6 +36,10 @@ class _Adapter implements HttpClientAdapter {
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
     if (fail) return ResponseBody.fromString('secret_hook_token', 503);
     if (notFound) return ResponseBody.fromString('', 404);
+    if (unreadable) {
+      return ResponseBody.fromString('{"code":"destination_unreadable"}', 409,
+          headers: {Headers.contentTypeHeader: [Headers.jsonContentType]});
+    }
     Map<String, dynamic> body = {};
     if (requestStream != null) {
       final bytes = await requestStream.expand((c) => c).toList();
@@ -284,5 +289,12 @@ void main() {
   testWidgets('an older server is named', (tester) async {
     await _pump(tester, _Adapter()..notFound = true);
     expect(find.textContaining('need a newer server'), findsOneWidget);
+    expect(find.text('Reset and disable'), findsNothing);
+  });
+
+  testWidgets('unreadable webhook settings offer recovery', (tester) async {
+    await _pump(tester, _Adapter()..unreadable = true);
+    expect(find.text('Reset and disable'), findsOneWidget);
+    expect(find.text('Generate'), findsNothing);
   });
 }

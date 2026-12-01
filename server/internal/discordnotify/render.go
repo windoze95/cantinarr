@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,7 +23,21 @@ func webhookDestination(c configuration) string {
 	return u.String()
 }
 
-func (s *Service) requestRecipients(ctx context.Context, a requestAlert, units []Unit) ([]int64, error) {
+type requestAudience map[int64]string // current recipient and requested book format
+
+func (audience requestAudience) wants(format string) bool {
+	for _, selected := range audience {
+		if selected == "" || selected == "both" || selected == format {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) requestRecipients(ctx context.Context, a requestAlert, units []Unit) (requestAudience, error) {
+	if s.source == nil {
+		return nil, ErrDeferred
+	}
 	ids := map[int64]string{a.UserID: a.BookFormat}
 	if a.MediaType == "book" {
 		rows, err := s.db.Query(`SELECT user_id,book_format FROM book_request_waiters WHERE request_id=?`, a.Subject.RequestID)
@@ -43,7 +59,7 @@ func (s *Service) requestRecipients(ctx context.Context, a requestAlert, units [
 			return nil, err
 		}
 	}
-	out := []int64{}
+	out := requestAudience{}
 	for id, format := range ids {
 		if id <= 0 {
 			continue
@@ -59,16 +75,13 @@ func (s *Service) requestRecipients(ctx context.Context, a requestAlert, units [
 				continue
 			}
 		}
-		if s.source != nil {
-			allowed, err := s.source.DiscordAuthorize(ctx, id, a.Subject)
-			if err != nil {
-				return nil, err
-			}
-			if !allowed {
-				continue
-			}
+		allowed, err := s.source.DiscordAuthorize(ctx, id, a.Subject)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, id)
+		if allowed {
+			out[id] = format
+		}
 	}
 	return out, nil
 }
@@ -78,8 +91,9 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 	recipients := []int64{}
 	if kind == RequestAvailable {
 		if s.source == nil {
-			return nil, nil
+			return nil, ErrDeferred
 		}
+		a.Units, a.Username = nil, ""
 		units := map[string]Unit{}
 		for _, part := range a.Parts {
 			current, err := loadRequestAlert(s.db, part.RequestID)
@@ -111,22 +125,32 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 				continue
 			}
 			current.Subject = live.Subject
-			ids, err := s.requestRecipients(ctx, current, verified)
+			audience, err := s.requestRecipients(ctx, current, verified)
 			if err != nil {
 				return nil, err
 			}
-			if len(ids) == 0 {
+			if len(audience) == 0 {
 				continue
 			}
 			a.Subject, a.Title, a.MediaType, a.TvdbID = live.Subject, live.Subject.Title, live.Subject.MediaType, current.TvdbID
-			a.Requesters, a.RequestIDs = append(a.Requesters, current.Username), append(a.RequestIDs, part.RequestID)
-			recipients = append(recipients, ids...)
+			if _, ok := audience[current.UserID]; ok && !slices.Contains(a.Requesters, current.Username) {
+				a.Requesters = append(a.Requesters, current.Username)
+			}
+			if !slices.Contains(a.RequestIDs, part.RequestID) {
+				a.RequestIDs = append(a.RequestIDs, part.RequestID)
+			}
+			recipients = slices.AppendSeq(recipients, maps.Keys(audience))
 			for _, u := range verified {
-				units[u.Key] = u
+				if current.MediaType != "book" || audience.wants(u.Format) {
+					units[u.Key] = u
+				}
 			}
 		}
 		if len(units) == 0 {
 			return nil, nil
+		}
+		if c.destination == destinationTelegram {
+			a.Username = strings.Join(a.Requesters, ", ")
 		}
 		for _, u := range units {
 			a.Units = append(a.Units, u)
@@ -148,18 +172,29 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			a.ActorID = a.UserID
 		}
 		if !adminEvent(kind) {
-			recipients, err = s.requestRecipients(ctx, a, nil)
+			audience, err := s.requestRecipients(ctx, a, nil)
 			if err != nil {
 				return nil, err
 			}
-			if len(recipients) == 0 {
+			if len(audience) == 0 {
 				return nil, nil
+			}
+			recipients = slices.Collect(maps.Keys(audience))
+			if _, ok := audience[a.UserID]; !ok {
+				a.Username = ""
+			}
+			if a.MediaType == "book" {
+				if !audience.wants("ebook") {
+					a.BookFormat = "audiobook"
+				} else if !audience.wants("audiobook") {
+					a.BookFormat = "ebook"
+				}
 			}
 		}
 	} else if a.IssueID > 0 {
 		var reporter int64
 		var source string
-		if err := s.db.QueryRow(`SELECT COALESCE(reporter_id,0),source FROM issues WHERE id=?`, a.IssueID).Scan(&reporter, &source); err != nil {
+		if err := s.db.QueryRow(`SELECT COALESCE(i.reporter_id,0),i.source,COALESCE(u.username,'') FROM issues i LEFT JOIN users u ON u.id=i.reporter_id WHERE i.id=?`, a.IssueID).Scan(&reporter, &source, &a.Username); err != nil {
 			if err == sql.ErrNoRows {
 				return nil, nil
 			}
@@ -169,16 +204,17 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			return nil, nil
 		}
 		if kind != IssueCreated && reporter > 0 {
-			allowed := true
-			var err error
-			if s.source != nil {
-				allowed, err = s.source.DiscordAuthorize(ctx, reporter, a.Subject)
+			if s.source == nil {
+				return nil, ErrDeferred
 			}
+			allowed, err := s.source.DiscordAuthorize(ctx, reporter, a.Subject)
 			if err != nil {
 				return nil, err
 			}
 			if allowed {
 				recipients = append(recipients, reporter)
+			} else {
+				a.Username = ""
 			}
 		}
 	}

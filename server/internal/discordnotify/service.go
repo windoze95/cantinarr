@@ -16,6 +16,8 @@ import (
 
 const settingsKey = "discord_notifications"
 
+var errUnreadableDestination = errors.New("saved notification settings are unreadable")
+
 // configuration is one destination's encrypted settings. A Telegram topic is
 // ThreadID and its poster switch EmbedPoster; a generic webhook URL is Webhook.
 type configuration struct {
@@ -59,7 +61,8 @@ type Service struct {
 	source            Source
 	observeWake       chan struct{}
 	observationMu     sync.Mutex
-	availabilityReads map[int64]time.Time // successful full reads in this process, under observationMu
+	baselineMu        sync.Mutex
+	baseline          scanBaseline
 	availabilityError string
 }
 
@@ -86,30 +89,41 @@ func (s *Service) readConfig(db reader) (configuration, error) {
 
 func (s *Service) readDestination(db reader, destination string) (configuration, error) {
 	c := configuration{destination: destination}
-	name := destinationNames[destination]
 	var stored string
 	err := db.QueryRow("SELECT value FROM settings WHERE key=?", settingsKeys[destination]).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.defaults()
-		err = s.readGeneration(db, &c)
+		return c, nil
+	}
+	if err != nil {
 		return c, err
 	}
-	if err != nil || s.cipher == nil || !secrets.IsEncrypted(stored) {
-		return c, fmt.Errorf("the %s settings could not be read", name)
+	if s.cipher == nil {
+		return c, errors.New("notification settings encryption is unavailable")
+	}
+	if !secrets.IsEncrypted(stored) {
+		return c, errUnreadableDestination
 	}
 	plain, err := s.cipher.Decrypt(stored)
 	if err != nil || json.Unmarshal([]byte(plain), &c) != nil {
-		return configuration{}, fmt.Errorf("the %s settings could not be decrypted", name)
+		return c, errUnreadableDestination
 	}
 	if err = c.normalize(); err != nil {
-		return configuration{}, err
+		return c, errUnreadableDestination
 	}
 	if c.Enabled && !c.hasTarget() {
-		return configuration{}, fmt.Errorf("the %s destination is missing", name)
+		return c, errUnreadableDestination
 	}
 	c.defaults()
-	err = s.readGeneration(db, &c)
-	return c, err
+	if destination == destinationDiscord {
+		err = c.apply(Update{})
+	} else {
+		err = c.applyEvents(nil, nil, nil)
+	}
+	if err != nil {
+		return c, errUnreadableDestination
+	}
+	return c, nil
 }
 
 func (s *Service) writeConfig(tx *sql.Tx, c configuration) error {
@@ -188,7 +202,7 @@ func (s *Service) Start(ctx context.Context) {
 		defer ticker.Stop()
 		for {
 			if err := s.deliverOne(ctx); err != nil {
-				slog.Error("Discord delivery queue could not be processed")
+				slog.Error("Notification delivery queue could not be processed")
 			}
 			select {
 			case <-ctx.Done():
@@ -209,9 +223,6 @@ func (s *Service) deliverOne(ctx context.Context) error {
 	now := s.now().Unix()
 	// A claim lasts longer than the HTTP timeout. A crashed sender may have
 	// posted, so its expired claim is unconfirmed, never eligible for replay.
-	if _, err := s.db.Exec(`UPDATE discord_notifications SET status='unconfirmed',detail='Delivery was interrupted and could not be confirmed; it will not be sent again automatically.',updated_at=?,next_attempt_at=0 WHERE status='sending' AND updated_at<=?`, now, now-30); err != nil {
-		return err
-	}
 	// One sender takes turns: each destination sends at most one post per pass,
 	// so a backlog or cooldown at one never holds up another.
 	var failure error
@@ -224,12 +235,19 @@ func (s *Service) deliverOne(ctx context.Context) error {
 }
 
 func (s *Service) deliverNext(ctx context.Context, destination string, now int64) error {
+	t := tables(destination)
+	if _, err := s.db.Exec(`UPDATE `+t.outbox+` SET status='unconfirmed',detail='Delivery was interrupted and could not be confirmed; it will not be sent again automatically.',updated_at=?,next_attempt_at=0 WHERE `+t.owner+`=? AND status='sending' AND updated_at<=?`, now, destination, now-30); err != nil {
+		return err
+	}
 	c, err := s.readDestination(s.db, destination)
+	if errors.Is(err, errUnreadableDestination) {
+		return nil // The settings screen offers a reset.
+	}
 	if err != nil || !c.Enabled {
 		return err
 	}
 	limit := fmt.Sprintf("The %s delivery retry limit was reached.", destinationNames[destination])
-	if _, err = s.db.Exec(`UPDATE discord_notifications SET status='failed',detail=?,updated_at=?,next_attempt_at=0 WHERE status='pending' AND destination=? AND (attempts>=5 OR created_at<=?)`, limit, now, destination, now-86400); err != nil {
+	if _, err = s.db.Exec(`UPDATE `+t.outbox+` SET status='failed',detail=?,updated_at=?,next_attempt_at=0 WHERE status='pending' AND `+t.owner+`=? AND (attempts>=5 OR created_at<=?)`, limit, now, destination, now-86400); err != nil {
 		return err
 	}
 	if now < c.NotBefore {
@@ -239,7 +257,7 @@ func (s *Service) deliverNext(ctx context.Context, destination string, now int64
 	var attempts int
 	var payload string
 	// Claim atomically; UPDATE RETURNING prevents two workers sending a row.
-	err = s.db.QueryRow(`UPDATE discord_notifications SET status='sending',attempts=attempts+1,updated_at=?,next_attempt_at=0 WHERE id=(SELECT id FROM discord_notifications WHERE status='pending' AND destination=? AND revision=? AND next_attempt_at<=? ORDER BY id LIMIT 1) AND status='pending' RETURNING id,payload,attempts,created_at,COALESCE(request_id,0)`, now, destination, c.Revision, now).Scan(&id, &payload, &attempts, &created, &requestID)
+	err = s.db.QueryRow(`UPDATE `+t.outbox+` SET status='sending',attempts=attempts+1,updated_at=?,next_attempt_at=0 WHERE id=(SELECT id FROM `+t.outbox+` WHERE status='pending' AND `+t.owner+`=? AND revision=? AND next_attempt_at<=? ORDER BY id LIMIT 1) AND status='pending' RETURNING id,payload,attempts,created_at,COALESCE(request_id,0)`, now, destination, c.Revision, now).Scan(&id, &payload, &attempts, &created, &requestID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -254,7 +272,7 @@ func (s *Service) deliverNext(ctx context.Context, destination string, now int64
 			alert.Subject.RequestID = requestID
 		}
 		if !c.Events[eventKind(alert)] {
-			_, err := s.db.Exec(`UPDATE discord_notifications SET status='cancelled',detail='This event category was turned off.',updated_at=? WHERE id=?`, now, id)
+			_, err := s.db.Exec(`UPDATE `+t.outbox+` SET status='cancelled',detail='This event category was turned off.',updated_at=? WHERE id=?`, now, id)
 			return err
 		}
 		external := ""
@@ -298,7 +316,7 @@ func (s *Service) deliverNext(ctx context.Context, destination string, now int64
 	if result.Status != "pending" {
 		next = 0
 	}
-	_, err = s.db.Exec(`UPDATE discord_notifications SET status=?,detail=?,updated_at=?,next_attempt_at=?,attempts=? WHERE id=? AND status='sending'`, result.Status, result.Detail, s.now().Unix(), next, attempts, id)
+	_, err = s.db.Exec(`UPDATE `+t.outbox+` SET status=?,detail=?,updated_at=?,next_attempt_at=?,attempts=? WHERE id=? AND status='sending'`, result.Status, result.Detail, s.now().Unix(), next, attempts, id)
 	return err
 }
 
@@ -325,7 +343,7 @@ func (s *Service) splitMentions(c configuration, id int64, a requestAlert, ids [
 }
 
 // post sends one rendered message to Telegram or a generic webhook. A webhook
-// carries the event time, not the send time, so a retry repeats the same body.
+// keeps the event time while each attempt renders currently authorized data.
 func (s *Service) post(ctx context.Context, c configuration, payload map[string]any, id string, at int64) sendResult {
 	if c.destination == destinationTelegram {
 		return sendTelegram(ctx, s.client, c, payload)

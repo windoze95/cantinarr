@@ -40,6 +40,7 @@ class _TelegramNotificationsScreenState
   TelegramNotificationSettings? _settings;
   DiscordDelivery? _testResult;
   bool _busy = false;
+  bool _canReset = false;
   String? _error;
 
   /// Every visible choice. The bot token is write-only and sent only when
@@ -83,6 +84,7 @@ class _TelegramNotificationsScreenState
   }
 
   void _apply(TelegramNotificationSettings settings) {
+    _canReset = false;
     _settings = settings;
     _enabled = settings.enabled;
     _includeAutoApproved = settings.events['request_auto_approved'] == true;
@@ -117,12 +119,14 @@ class _TelegramNotificationsScreenState
       });
     } catch (e) {
       if (mounted) {
-        setState(() => _error =
-            e is DioException && e.response?.statusCode == 404
-                ? context.l10n
-                    .settingsTelegramNotificationsNeedANewerServerUpdateCantinarr
-                : context
-                    .l10n.settingsCouldNotReadTelegramSettingsAndDeliveryStatus);
+        setState(() {
+          _canReset = destinationNeedsReset(e);
+          if (_canReset) _settings = null;
+          _error = e is DioException && e.response?.statusCode == 404
+              ? context.l10n
+                  .settingsTelegramNotificationsNeedANewerServerUpdateCantinarr
+              : context.l10n.settingsCouldNotReadTelegramSettingsAndDeliveryStatus;
+        });
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -157,8 +161,9 @@ class _TelegramNotificationsScreenState
       _error = null;
     });
     try {
-      final settings =
-          remove ? await _service.remove() : await _service.save(_changes);
+      final settings = remove
+          ? await _service.remove(reset: _canReset)
+          : await _service.save(_changes);
       if (!mounted) return;
       setState(() {
         _apply(settings);
@@ -258,6 +263,9 @@ class _TelegramNotificationsScreenState
                               child: Text(_error!,
                                   style: TextStyle(
                                       color: Theme.of(context).colorScheme.error))),
+                        if (_canReset)
+                          NotificationResetButton(
+                              onReset: _busy ? null : () => _save(remove: true)),
                         if (_settings != null) ...[
                           Text(context
                               .l10n.settingsChooseWhichUpdatesAppearInYourTelegramChat),

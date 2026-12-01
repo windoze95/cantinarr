@@ -17,14 +17,14 @@ You need a Cantinarr administrator account and a Telegram account that can add a
 
 1. In Telegram, message **@BotFather**, send `/newbot`, and copy the token it returns. It looks like `123456789:ABC…`.
 2. Add the bot to your group. For a channel, make the bot an administrator that can post messages.
-3. Find the chat ID. Groups and supergroups have negative IDs such as `-1001234567890`. A public channel can use its `@channelname` instead. To read a group's ID, send a message in the group, then open `https://api.telegram.org/bot<token>/getUpdates` in a browser and find `"chat":{"id":` in the reply. That address contains your token, so do not share it or a screenshot of it.
-4. For a forum-style supergroup, find the topic ID: copy a link to the topic. The last number in `https://t.me/c/1234567890/42` is the topic ID, `42`.
+3. For a public channel, use its `@channelname`. For a private supergroup or channel, use Telegram's **Copy Message Link** on a message. In a link starting with `https://t.me/c/1234567890/`, the chat ID is `-1001234567890`. If a basic group has no message links, use its numeric chat ID if you know it, or choose a supergroup.
+4. For a forum topic, copy a message link inside that topic. In `https://t.me/c/1234567890/42/87`, `42` is the topic ID and `87` identifies the message. Leave **Topic ID** blank to post without targeting a topic.
 5. In Cantinarr, open **Settings > Notifications > Telegram Notifications**.
 6. Enter the **Bot token**, **Chat ID**, and optional **Topic ID**.
 7. Use **Send test message** and check the chat or topic. The test uses the entered values without saving them.
 8. Turn on **Send notifications to Telegram**, choose categories under **Events**, and **Save**.
 
-New Telegram destinations start with requests awaiting approval selected. Turning a category off cancels its waiting posts, and turning it on does not replay old events.
+For an availability-only chat, turn off **Request awaiting approval** and select only **Requested content available** before the first **Save**. Turning a category off cancels its waiting posts, and turning it on does not replay old events.
 
 ## Choose events and options
 
@@ -42,7 +42,7 @@ Availability follows the requested library exactly as it does for [Discord](/int
 
 The first import for a title and library opens a window of the chosen **Grouping time**, from 1 to 60 minutes. Imports for the same title during that window join one post. Each destination keeps its own grouping time, so Telegram can wait 10 minutes for a season pack while Discord keeps its default of one minute.
 
-When Telegram starts posting availability while another destination already does, it receives imports from that point on. When no destination was posting availability, existing files establish a new baseline and are not announced.
+On first setup, Telegram can use another active destination's recent observations. Otherwise, and after a reset or a period with Telegram muted, the first check of existing requests establishes a baseline without posting their files.
 
 ## Understand sharing and delivery history
 

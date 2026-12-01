@@ -44,6 +44,8 @@ Availability requires a successful library read and the requested content in the
 
 ## Telegram posts are missing
 
+If Discord, Telegram, or webhook settings show **Reset and disable**, the stored settings cannot be read. Confirm the reset to forget that destination's credentials and cancel its waiting posts. You can then enter the settings again. Other destinations keep their settings and delivery history.
+
 In **Settings > Notifications > Telegram Notifications**, use **Send test message**, then check the chat or topic. The test does not save or enable anything. If it fails, its result names the reason:
 
 - **Telegram refused the bot token** means the token was mistyped or revoked. Copy it again from @BotFather.

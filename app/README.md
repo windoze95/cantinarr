@@ -221,6 +221,8 @@ Admins open **Server Discord Notifications** (`/settings/discord-notifications/s
 
 **Telegram Notifications** (`/settings/telegram-notifications`, admins) configures one Telegram chat: an encrypted bot token shown only as saved, a numeric chat ID or public `@channelname`, an optional forum topic ID, **Send silently**, **Include posters** (sent as a photo), the same event categories, a grouping time, a test with draft values, and recent deliveries. Telegram has no personal mentions, so there is no per-account Telegram screen.
 
+If stored Discord, Telegram, or webhook settings are unreadable, **Reset and disable** asks for confirmation before clearing that destination and cancelling its waiting posts.
+
 **Webhooks** (`/settings/webhook-notifications`, admins) configures one JSON receiver: a write-only URL and signing secret, **Route through the outbound proxy** (off by default), the same event categories, a grouping time, a `notification.test` delivery with draft values, and recent deliveries. **Generate** creates a `whsec_` signing secret on the device with `Random.secure()` and offers it to copy before saving; the server never returns it.
 
 Both screens validate formats before saving, send only changed fields, disclose what they share, keep drafts through refresh with the standard unsaved-changes guard, appear in settings search, and say when the server is too old for them.

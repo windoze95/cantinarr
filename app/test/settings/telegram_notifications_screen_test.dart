@@ -15,6 +15,8 @@ const _token = '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw';
 class _Adapter implements HttpClientAdapter {
   bool fail = false;
   bool notFound = false;
+  bool unreadable = false;
+  int saves = 0;
   Map<String, dynamic>? saved;
   Map<String, dynamic>? tested;
   int removes = 0;
@@ -35,12 +37,17 @@ class _Adapter implements HttpClientAdapter {
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
     if (fail) return ResponseBody.fromString(_token, 503);
     if (notFound) return ResponseBody.fromString('', 404);
+    if (unreadable && options.method == 'GET') {
+      return ResponseBody.fromString('{"code":"destination_unreadable"}', 409,
+          headers: {Headers.contentTypeHeader: [Headers.jsonContentType]});
+    }
     Map<String, dynamic> body = {};
     if (requestStream != null) {
       final bytes = await requestStream.expand((c) => c).toList();
       if (bytes.isNotEmpty) body = jsonDecode(utf8.decode(bytes));
     }
     if (options.method == 'PUT') {
+      saves++;
       saved = body;
       settings = {
         ...settings,
@@ -53,6 +60,10 @@ class _Adapter implements HttpClientAdapter {
     if (options.method == 'DELETE') {
       removes++;
       settings = {...settings, 'enabled': false, 'has_bot_token': false};
+      if (options.queryParameters['reset'] == 'true') {
+        unreadable = false;
+        return ResponseBody.fromString('', 204);
+      }
     }
     if (options.method == 'POST') {
       tested = body;
@@ -113,6 +124,47 @@ bool _changed(WidgetTester tester) => tester
     .hasChanges();
 
 void main() {
+  testWidgets('first enable saves availability only in one request',
+      (tester) async {
+    final adapter = _Adapter()
+      ..settings['has_bot_token'] = false
+      ..settings['chat_id'] = '';
+    await _pump(tester, adapter);
+    await _show(tester, _tokenField);
+    await tester.enterText(_tokenField, _token);
+    await tester.enterText(_field('Chat ID'), '@cantinarr_alerts');
+    await _tap(tester, 'Send notifications to Telegram');
+    await _tap(tester, 'Events');
+    await _tap(tester, 'Request awaiting approval');
+    await _tap(tester, 'Requested content available');
+    expect(adapter.saves, 0);
+    await _tap(tester, 'Save');
+    expect(adapter.saves, 1);
+    expect(adapter.saved!['enabled'], isTrue);
+    expect(adapter.saved!['bot_token'], _token);
+    final events = adapter.saved!['events'] as Map;
+    expect(events.keys.where((key) => events[key] == true),
+        ['request_available']);
+  });
+
+  testWidgets('unreadable settings can be reset only after confirmation',
+      (tester) async {
+    final adapter = _Adapter()..unreadable = true;
+    await _pump(tester, adapter);
+    const reset = 'Reset and disable';
+    await _tap(tester, reset);
+    await _tap(tester, 'Cancel');
+    expect(adapter.removes, 0);
+    await _tap(tester, reset);
+    await tester.tap(find.widgetWithText(FilledButton, reset));
+    await tester.pumpAndSettle();
+    expect(adapter.removes, 1);
+    expect(find.text(reset), findsNothing);
+    await _show(tester, _tokenField);
+    expect(tester.widget<TextField>(_tokenField).decoration!.labelText,
+        'Bot token');
+  });
+
   testWidgets('loads saved settings and keeps the bot token write-only',
       (tester) async {
     final adapter = _Adapter();
@@ -263,5 +315,6 @@ void main() {
   testWidgets('an older server is named', (tester) async {
     await _pump(tester, _Adapter()..notFound = true);
     expect(find.textContaining('need a newer server'), findsOneWidget);
+    expect(find.text('Reset and disable'), findsNothing);
   });
 }

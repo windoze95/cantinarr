@@ -104,7 +104,7 @@ func TestWebhookPayloadCarriesEveryEvent(t *testing.T) {
 	for _, kind := range []string{IssueCreated, IssueComment, IssueResolved, IssueReopened} {
 		s.ReportChanged(kind, 3, 1, 1)
 	}
-	c, _ := s.readConfig(s.db)
+	c, _ := s.readDestination(s.db, destinationWebhook)
 	if err := s.recordAvailability(c, book, f.views[book], ""); err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +294,69 @@ func TestWebhookDeliveryVerdicts(t *testing.T) {
 			t.Fatalf("redirect followed: %d %+v", len(*hits), d)
 		}
 	})
+}
+
+func TestWebhookRetryRechecksSharedBookUnitsAndRequester(t *testing.T) {
+	s := fixture(t)
+	server, requests := receiver(t, replyWith(503, "5"), replyWith(503, "5"))
+	if err := s.SaveWebhook(WebhookUpdate{Enabled: true, URL: server.URL, Secret: testSecret, Events: &map[string]bool{RequestAvailable: true}}, false); err != nil {
+		t.Fatal(err)
+	}
+	book := seed(t, s, "book")
+	execSQL(t, s, `INSERT INTO users(id,username,password_hash) VALUES(2,'listener','')`)
+	execSQL(t, s, `INSERT INTO book_request_waiters(request_id,user_id,book_format) VALUES(?,1,'ebook'),(?,2,'audiobook')`, book, book)
+	view := Availability{Subject: Subject{RequestID: book, MediaType: "book", Title: "A book", InstanceID: "books"}, Units: []Unit{
+		{Key: "ebook", Label: "Text edition", Format: "ebook"}, {Key: "audio", Label: "Audio edition", Format: "audiobook"},
+	}}
+	f := &fakeSource{views: map[int64]Availability{book: view}, blocked: map[int64]bool{}}
+	s.SetSource(f)
+	observeForAll(t, s, book, view)
+	start := s.now()
+	attempt := func(elapsed time.Duration) {
+		t.Helper()
+		s.now = func() time.Time { return start.Add(elapsed) }
+		if err := s.deliverOne(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempt(time.Minute)
+	f.blocked[1] = true
+	attempt(65 * time.Second)
+	f.blocked[2] = true
+	attempt(70 * time.Second)
+	if len(*requests) != 2 || webhookReceipt(t, s).Status != "cancelled" {
+		t.Fatal("sent without a current recipient")
+	}
+	first, second := (*requests)[0], (*requests)[1]
+	if !verify(testSecret, first) || !verify(testSecret, second) || first.header.Get("webhook-id") != second.header.Get("webhook-id") || first.header.Get("webhook-timestamp") == second.header.Get("webhook-timestamp") {
+		t.Fatal("retry changed identity or failed per-attempt verification")
+	}
+	for i, r := range *requests {
+		var event struct {
+			Timestamp time.Time
+			Data      struct {
+				Units      []Unit
+				Requesters []string
+			}
+		}
+		if err := json.Unmarshal(r.body, &event); err != nil || !event.Timestamp.Equal(start) {
+			t.Fatal("retry changed the event time")
+		}
+		if i == 0 && (len(event.Data.Units) != 2 || !reflect.DeepEqual(event.Data.Requesters, []string{"requester"})) {
+			t.Fatal("first send lost an eligible format or requester")
+		}
+		if i == 1 && (len(event.Data.Units) != 1 || event.Data.Units[0].Format != "audiobook" || len(event.Data.Requesters) != 0) {
+			t.Fatal("retry retained a revoked format or requester")
+		}
+	}
+}
+
+func TestWebhookInvalidSecretCannotSendUnsigned(t *testing.T) {
+	server, requests := receiver(t)
+	got := sendWebhook(context.Background(), configuration{Webhook: server.URL, Secret: "invalid"}, "msg_test", map[string]any{}, time.Unix(100, 0))
+	if got.Status != "failed" || len(*requests) != 0 {
+		t.Fatal("sent with an invalid signing secret")
+	}
 }
 
 func TestWebhookTransportClassFollowsTheProxySwitch(t *testing.T) {

@@ -200,7 +200,11 @@ func sendWebhook(ctx context.Context, c configuration, id string, payload map[st
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("webhook-id", id)
 	req.Header.Set("webhook-timestamp", timestamp)
-	if key, err := signingKey(c.Secret); err == nil {
+	if c.Secret != "" {
+		key, err := signingKey(c.Secret)
+		if err != nil {
+			return sendResult{Status: "failed", Detail: "The webhook signing secret is invalid."}
+		}
 		mac := hmac.New(sha256.New, key)
 		mac.Write([]byte(id + "." + timestamp + "."))
 		mac.Write(body)

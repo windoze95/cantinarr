@@ -47,15 +47,15 @@ Every delivery is one JSON object:
 }
 ```
 
-`timestamp` is when the event happened, in UTC. A retried delivery carries exactly the same body.
+`timestamp` is the recorded event time in UTC. It and `webhook-id` stay the same on retry. Cantinarr checks access and availability again before sending, so the body can change. If no eligible request remains, it cancels the delivery. Deduplicate by `webhook-id` and verify each attempt using its own raw body.
 
 | Field in `data` | Type | Present |
 | --- | --- | --- |
-| `title` | string | Always |
-| `media_type` | string: `movie`, `tv`, `book`, or `music` | Always |
+| `title` | string | Request and report events |
+| `media_type` | string: `movie`, `tv`, `book`, or `music` | Request and report events |
 | `requesters` | array of usernames | Request events |
 | `request_ids` | array of integers | Request events |
-| `reporter` | string, a username | Report events |
+| `reporter` | string, a username | Report events when the reporter can be named |
 | `issue_id` | integer | Report events |
 | `library` | string | When the request names a library |
 | `units` | array of objects with `key`, `label`, and, for books, `format` | `request.available` |
@@ -65,7 +65,7 @@ Every delivery is one JSON object:
 
 A `unit` is one thing that became available: the movie, one episode, one book format (`ebook` or `audiobook`), or a complete album. Its `key` stays the same across file upgrades.
 
-`ids` can contain `tmdb` (movies and TV), `tvdb` (TV), `musicbrainz_release_group` (albums), and, for books, `hardcover_book`, `goodreads_work`, or `openlibrary_work`, depending on the library's metadata source. Numeric identifiers are numbers; the others are strings.
+`ids` can contain `tmdb` (movies and TV), `tvdb` (TV), `musicbrainz_release_group` (albums), and, for books, `hardcover_book`, `goodreads_work`, or `openlibrary_work`, depending on the library's metadata source. TMDB and TVDB IDs are numbers. Album and book IDs are strings, even when they contain only digits.
 
 The payload is a stable contract. Later versions can add event types and fields, but never rename, remove, or retype existing ones. Ignore event types and fields you do not recognize.
 
@@ -110,7 +110,7 @@ def handle(raw_body: bytes, headers: dict) -> None:
         event = webhook.verify(raw_body, headers)
     except WebhookVerificationError:
         return  # answer 400: not from Cantinarr, changed, or too old
-    print(event["type"], event["data"]["title"])
+    print(event["type"], event["data"].get("title", ""))
 ```
 
 The library also rejects a timestamp more than five minutes from the receiver's clock, so keep the receiver's clock synchronized. Libraries for other languages are listed on the [Standard Webhooks site](https://www.standardwebhooks.com/).

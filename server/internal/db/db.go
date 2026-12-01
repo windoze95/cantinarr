@@ -167,9 +167,7 @@ CREATE TABLE IF NOT EXISTS book_request_waiters (
     PRIMARY KEY (request_id, user_id)
 );
 
--- Discord, Telegram, and webhook channel posts record delivery history, never
--- current library availability. Stable event receipts survive retries and
--- process restarts; the destination column is added by migration below.
+-- Older servers treat every row in this outbox as a Discord post.
 CREATE TABLE IF NOT EXISTS discord_notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id INTEGER REFERENCES request_log(id) ON DELETE CASCADE,
@@ -184,6 +182,23 @@ CREATE TABLE IF NOT EXISTS discord_notifications (
     next_attempt_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS discord_notifications_due ON discord_notifications(status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS channel_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    destination TEXT NOT NULL CHECK(destination IN ('telegram','webhook')),
+    request_id INTEGER REFERENCES request_log(id) ON DELETE CASCADE,
+    event_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    detail TEXT NOT NULL DEFAULT 'Waiting to send.',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(destination,event_key)
+);
+CREATE INDEX IF NOT EXISTS channel_notifications_due ON channel_notifications(destination,status,next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS discord_user_preferences (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -200,6 +215,14 @@ CREATE TABLE IF NOT EXISTS discord_availability (
     epoch INTEGER NOT NULL,
     seen TEXT NOT NULL DEFAULT '[]',
     observed_key TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS channel_availability (
+    destination TEXT NOT NULL CHECK(destination IN ('telegram','webhook')),
+    request_id INTEGER NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
+    epoch INTEGER NOT NULL,
+    seen TEXT NOT NULL DEFAULT '[]',
+    observed_key TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(destination,request_id)
 );
 
 -- Durable delivery is separate from approval and from live library state.
@@ -1400,9 +1423,6 @@ func Open(dbPath string) (*sql.DB, error) {
 		// verification/device flow cannot replace a newer connection or deletion.
 		{alter: "ALTER TABLE service_instances ADD COLUMN hardcover_revision INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE discord_availability ADD COLUMN observed_key TEXT NOT NULL DEFAULT ''"},
-		// Telegram and webhook posts share the channel queue. Rows queued before
-		// the column existed belong to Discord and still deliver there.
-		{alter: "ALTER TABLE discord_notifications ADD COLUMN destination TEXT NOT NULL DEFAULT 'discord'"},
 	}
 	for _, m := range migrations {
 		if err := applySchemaMigration(db, m); err != nil {
@@ -1591,7 +1611,7 @@ func migrateDiscordEvents(db *sql.DB) error {
 	    revision INTEGER NOT NULL, payload TEXT NOT NULL,
 	    status TEXT NOT NULL DEFAULT 'pending', detail TEXT NOT NULL DEFAULT 'Waiting to send.',
 	    attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-	    next_attempt_at INTEGER NOT NULL DEFAULT 0, destination TEXT NOT NULL DEFAULT 'discord'
+	    next_attempt_at INTEGER NOT NULL DEFAULT 0
 	);
 	INSERT INTO discord_notifications(id,request_id,event_key,revision,payload,status,detail,attempts,created_at,updated_at,next_attempt_at)
 	SELECT id,request_id,'created:' || request_id,revision,payload,status,detail,attempts,created_at,updated_at,next_attempt_at FROM discord_notifications_legacy;

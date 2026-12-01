@@ -129,9 +129,14 @@ class DiscordNotificationsService {
       ))
               .data!);
 
-  Future<DiscordNotificationSettings> remove() async =>
-      DiscordNotificationSettings.fromJson(
-          (await _dio.delete<Map<String, dynamic>>(path)).data!);
+  Future<DiscordNotificationSettings> remove({bool reset = false}) async {
+    if (reset) {
+      await _dio.delete<void>(path, queryParameters: {'reset': 'true'});
+      return get();
+    }
+    return DiscordNotificationSettings.fromJson(
+        (await _dio.delete<Map<String, dynamic>>(path)).data!);
+  }
 
   Future<DiscordDelivery> test(String webhook,
           {Map<String, dynamic> options = const {}}) async =>

@@ -158,7 +158,7 @@ func TestTelegramAndWebhookAdminRoutes(t *testing.T) {
 	if w := call("POST", "/api/requests", h.requesterToken, `{"media_type":"movie","tmdb_id":550,"title":"A movie"}`); w.Code != 200 {
 		t.Fatalf("create: %d %s", w.Code, w.Body.String())
 	}
-	rows, err := h.database.Query(`SELECT destination FROM discord_notifications ORDER BY destination`)
+	rows, err := h.database.Query(`SELECT destination FROM channel_notifications ORDER BY destination`)
 	if err != nil {
 		t.Fatal(err)
 	}

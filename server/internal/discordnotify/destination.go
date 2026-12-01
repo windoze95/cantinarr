@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// Channel destinations share the queue, the availability observer, and the
-// delivery-time rechecks. Only settings, rendering, and transport differ.
 const (
 	destinationDiscord  = "discord"
 	destinationTelegram = "telegram"
@@ -29,22 +27,17 @@ var destinationNames = map[string]string{destinationDiscord: "Discord", destinat
 // groupingMinutes are the availability windows an administrator can choose.
 var groupingMinutes = map[int]bool{1: true, 2: true, 5: true, 10: true, 15: true, 30: true, 60: true}
 
-// availabilityKey holds the generation of the shared availability receipts.
-// Every destination that posts availability reads the same observations.
-const availabilityKey = "notification_availability"
-
-type generation struct {
-	Epoch int64 `json:"epoch"`
-	Floor int64 `json:"floor"`
+type destinationTables struct {
+	outbox, receipts, owner string
 }
 
-// eventKey keeps Discord's receipts unchanged. Other destinations queue the
-// same event under their own name, so each keeps one row per event.
-func eventKey(destination, key string) string {
+// Only these constants are interpolated into SQL. The legacy tables have no
+// destination column: every row belongs to Discord.
+func tables(destination string) destinationTables {
 	if destination == destinationDiscord {
-		return key
+		return destinationTables{"discord_notifications", "discord_availability", "'discord'"}
 	}
-	return destination + ":" + key
+	return destinationTables{"channel_notifications", "channel_availability", "destination"}
 }
 
 // target is where a destination posts. Changing it cancels waiting posts.
@@ -96,33 +89,14 @@ func (c *configuration) normalize() (err error) {
 	return err
 }
 
-// readGeneration applies the shared availability generation. Installs upgraded
-// from Discord-only releases keep the one Discord's settings recorded until a
-// destination starts a new observation.
-func (s *Service) readGeneration(db reader, c *configuration) error {
-	var stored string
-	err := db.QueryRow("SELECT value FROM settings WHERE key=?", availabilityKey).Scan(&stored)
-	if errors.Is(err, sql.ErrNoRows) {
-		if c.destination == destinationDiscord {
-			return nil
-		}
-		d, err := s.readDestination(db, destinationDiscord)
-		c.AvailabilityEpoch, c.AvailabilityFloor = d.AvailabilityEpoch, d.AvailabilityFloor
-		return err
-	}
-	var g generation
-	if err != nil || json.Unmarshal([]byte(stored), &g) != nil {
-		return errors.New("the availability receipts could not be read")
-	}
-	c.AvailabilityEpoch, c.AvailabilityFloor = g.Epoch, g.Floor
-	return nil
-}
-
 // watching lists the destinations that post availability.
 func (s *Service) watching(db reader) ([]configuration, error) {
 	out := []configuration{}
 	for _, destination := range destinations {
 		c, err := s.readDestination(db, destination)
+		if errors.Is(err, errUnreadableDestination) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -160,12 +134,13 @@ func (s *Service) save(destination string, remove bool, change func(*configurati
 		return fmt.Errorf("add a %s destination before enabling notifications", name)
 	}
 	now := s.now().Unix()
+	t := tables(destination)
 	if previous.Enabled != c.Enabled || previous.target() != c.target() {
 		c.Revision++
 		if previous.credential() != c.credential() {
 			c.NotBefore = 0
 		}
-		if _, err = tx.Exec(`UPDATE discord_notifications SET status='cancelled',detail=?,next_attempt_at=0,updated_at=? WHERE status='pending' AND destination=?`, fmt.Sprintf("Cancelled because the %s configuration changed.", name), now, destination); err != nil {
+		if _, err = tx.Exec(`UPDATE `+t.outbox+` SET status='cancelled',detail=?,next_attempt_at=0,updated_at=? WHERE status='pending' AND `+t.owner+`=?`, fmt.Sprintf("Cancelled because the %s configuration changed.", name), now, destination); err != nil {
 			return err
 		}
 	}
@@ -173,31 +148,13 @@ func (s *Service) save(destination string, remove bool, change func(*configurati
 		if c.Events[kind] {
 			continue
 		}
-		if _, err = tx.Exec(`UPDATE discord_notifications SET status='cancelled',detail='This event category was turned off.',next_attempt_at=0,updated_at=? WHERE status='pending' AND destination=? AND COALESCE(json_extract(payload,'$.kind'),CASE WHEN json_extract(payload,'$.requires_approval')=1 THEN 'request_pending' ELSE 'request_auto_approved' END)=?`, now, destination, kind); err != nil {
+		if _, err = tx.Exec(`UPDATE `+t.outbox+` SET status='cancelled',detail='This event category was turned off.',next_attempt_at=0,updated_at=? WHERE status='pending' AND `+t.owner+`=? AND COALESCE(json_extract(payload,'$.kind'),CASE WHEN json_extract(payload,'$.requires_approval')=1 THEN 'request_pending' ELSE 'request_auto_approved' END)=?`, now, destination, kind); err != nil {
 			return err
 		}
 	}
 	if c.Enabled && c.Events[RequestAvailable] && (!previous.Enabled || !previous.Events[RequestAvailable] || previous.target() != c.target()) {
-		// Receipts are current while another destination is watching, so a
-		// newly watching one joins them. Otherwise the observer was idle and
-		// starts a new baseline, never replaying what arrived meanwhile.
-		watching, err := s.watching(tx)
-		if err != nil {
+		if err = s.startAvailability(tx, &c); err != nil {
 			return err
-		}
-		idle := true
-		for _, w := range watching {
-			idle = idle && w.destination == destination
-		}
-		if idle {
-			c.AvailabilityEpoch++
-			if err = tx.QueryRow(`SELECT COALESCE(MAX(id),0) FROM request_log`).Scan(&c.AvailabilityFloor); err != nil {
-				return err
-			}
-			data, _ := json.Marshal(generation{Epoch: c.AvailabilityEpoch, Floor: c.AvailabilityFloor})
-			if _, err = tx.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", availabilityKey, string(data)); err != nil {
-				return err
-			}
 		}
 	}
 	if err = s.writeConfig(tx, c); err != nil {
@@ -210,11 +167,46 @@ func (s *Service) save(destination string, remove bool, change func(*configurati
 	return nil
 }
 
+// Full reset is explicit. It also works when the old key is unavailable.
+func (s *Service) reset(destination string) error {
+	s.observationMu.Lock()
+	defer s.observationMu.Unlock()
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	t := tables(destination)
+	now := s.now().Unix()
+	if _, err = tx.Exec(`UPDATE `+t.outbox+` SET status='cancelled',detail='Destination reset.',next_attempt_at=0,updated_at=? WHERE `+t.owner+`=? AND status='pending'`, now, destination); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE `+t.outbox+` SET status='unconfirmed',detail='Delivery was interrupted before reset.',next_attempt_at=0,updated_at=? WHERE `+t.owner+`=? AND status='sending'`, now, destination); err != nil {
+		return err
+	}
+	key := settingsKeys[destination]
+	// Keep an epoch even for a legacy destination with no separate counter.
+	if _, err = tx.Exec(`INSERT INTO settings(key,value) SELECT ?,MAX(1,COALESCE(MAX(epoch),0)) FROM `+t.receipts+` WHERE `+t.owner+`=?
+	ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))`, key+"_epoch", destination); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM `+t.receipts+` WHERE `+t.owner+`=?`, destination); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM settings WHERE key=?`, key); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // deliveries lists a destination's recent receipts and any service-wide
 // queueing or availability problem.
 func (s *Service) deliveries(destination string) ([]Delivery, string, error) {
 	recent := []Delivery{}
-	rows, err := s.db.Query(`SELECT COALESCE(request_id,0),status,detail,attempts,updated_at,next_attempt_at,payload FROM discord_notifications WHERE destination=? ORDER BY id DESC LIMIT 20`, destination)
+	t := tables(destination)
+	rows, err := s.db.Query(`SELECT COALESCE(request_id,0),status,detail,attempts,updated_at,next_attempt_at,payload FROM `+t.outbox+` WHERE `+t.owner+`=? ORDER BY id DESC LIMIT 20`, destination)
 	if err != nil {
 		return recent, "", err
 	}

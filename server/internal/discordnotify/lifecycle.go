@@ -3,6 +3,7 @@ package discordnotify
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 )
@@ -17,31 +18,33 @@ func loadRequestAlert(db reader, id int64) (requestAlert, error) {
 
 // queueEvent records one row for every enabled destination that selected it.
 func (s *Service) queueEvent(key string, a requestAlert) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	var failure error
 	for _, destination := range destinations {
-		c, err := s.readDestination(tx, destination)
-		if err != nil {
-			return err
+		if err := s.queueFor(destination, key, a); err != nil && !errors.Is(err, errUnreadableDestination) {
+			failure = err
 		}
-		if !c.Enabled || !c.Events[eventKind(a)] {
-			continue
-		}
-		if err = s.insertEvent(tx, c, key, a, s.now().Unix()); err != nil {
-			return err
-		}
-	}
-	if err = tx.Commit(); err != nil {
-		return err
 	}
 	select {
 	case s.wake <- struct{}{}:
 	default:
 	}
-	return nil
+	return failure
+}
+
+func (s *Service) queueFor(destination, key string, a requestAlert) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	c, err := s.readDestination(tx, destination)
+	if err != nil || !c.Enabled || !c.Events[eventKind(a)] {
+		return err
+	}
+	if err = s.insertEvent(tx, c, key, a, s.now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Service) insertEvent(tx *sql.Tx, c configuration, key string, a requestAlert, due int64) error {
@@ -53,7 +56,13 @@ func (s *Service) insertEvent(tx *sql.Tx, c configuration, key string, a request
 	if a.Subject.RequestID > 0 && a.Kind != RequestAvailable {
 		requestID = a.Subject.RequestID
 	}
-	_, err = tx.Exec(`INSERT INTO discord_notifications(request_id,event_key,revision,payload,created_at,updated_at,next_attempt_at,destination) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING`, requestID, eventKey(c.destination, key), c.Revision, string(payload), s.now().Unix(), s.now().Unix(), max(due, c.NotBefore), c.destination)
+	now := s.now().Unix()
+	args := []any{requestID, key, c.Revision, string(payload), now, now, max(due, c.NotBefore)}
+	if c.destination == destinationDiscord {
+		_, err = tx.Exec(`INSERT INTO discord_notifications(request_id,event_key,revision,payload,created_at,updated_at,next_attempt_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING`, args...)
+	} else {
+		_, err = tx.Exec(`INSERT INTO channel_notifications(request_id,event_key,revision,payload,created_at,updated_at,next_attempt_at,destination) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(destination,event_key) DO NOTHING`, append(args, c.destination)...)
+	}
 	return err
 }
 

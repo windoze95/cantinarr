@@ -115,6 +115,49 @@ func TestTelegramRequestShape(t *testing.T) {
 	}
 }
 
+func TestTelegramFirstEnableSendsOnlySelectedAvailability(t *testing.T) {
+	s := fixture(t)
+	initial, err := s.GetTelegram()
+	if err != nil || initial.Enabled || initial.HasBotToken || !initial.Events[RequestPending] {
+		t.Fatal("expected an unconfigured chat with the pending category preselected")
+	}
+	body := `{"enabled":true,"bot_token":"` + testBotToken + `","chat_id":"` + testChat + `","events":{"request_available":true}}`
+	w := httptest.NewRecorder()
+	s.TelegramHandler(w, httptest.NewRequest("PUT", "/api/admin/telegram-notifications", strings.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("first save: %d", w.Code)
+	}
+	tv := seed(t, s, "tv")
+	pin(t, s, tv)
+	s.RequestCreated(tv, true)
+	s.RequestCreated(seed(t, s, "movie"), false)
+	execSQL(t, s, `INSERT INTO request_dispatch(request_id,state,code,last_attempt_at,attempts) VALUES(?,'attention','retry_limit',100,5)`, tv)
+	s.NotifyUser(1, "request_updated", map[string]any{"request_id": tv, "delivery_state": "attention"})
+	execSQL(t, s, `INSERT INTO issues(id,title,tmdb_id,media_type,reporter_id,source) VALUES(3,'A report',550,'tv',1,'user')`)
+	s.ReportChanged(IssueCreated, 3, 1, 1)
+	s.SetSource(&fakeSource{views: map[int64]Availability{tv: {
+		Subject: Subject{RequestID: tv, MediaType: "tv", Title: "A show", InstanceID: "sonarr-a"},
+		Units:   []Unit{{Key: "episode:1", Label: "S01E01"}},
+	}}})
+	if err := s.scanAvailability(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	start := s.now()
+	s.now = func() time.Time { return start.Add(time.Minute) }
+	calls := telegramCapture(s)
+	if err := s.deliverOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetTelegram()
+	if err != nil || len(*calls) != 1 || len(got.Recent) != 1 || got.Recent[0].Status != "sent" || got.Recent[0].Event != RequestAvailable {
+		t.Fatalf("expected one availability delivery, got %d calls and %v receipts", len(*calls), got.Recent)
+	}
+	text, _ := (*calls)[0].body["text"].(string)
+	if !strings.Contains(text, eventTitles[RequestAvailable]) || !strings.Contains(text, "S01E01") {
+		t.Fatal("unexpected Telegram message on first enable")
+	}
+}
+
 func TestTelegramEscapesHTMLAndStaysWithinLimits(t *testing.T) {
 	a := requestAlert{Kind: RequestApproved, Title: `<b>Tom & Jerry</b> "quoted" > 1`, Username: "<i>name</i>", MediaType: "movie", Subject: Subject{RequestID: 9, TmdbID: 550, InstanceID: "radarr&a", Library: "Films & more"}}
 	text := telegramHTML(a, "https://cantinarr.example", telegramTextLimit)
@@ -362,7 +405,7 @@ func TestTelegramNeverRevealsTheBotToken(t *testing.T) {
 		}
 		seen = append(seen, w.Body.String())
 	}
-	rows, _ := s.db.Query(`SELECT detail FROM discord_notifications`)
+	rows, _ := s.db.Query(`SELECT detail FROM channel_notifications WHERE destination='telegram'`)
 	for rows.Next() {
 		var detail string
 		rows.Scan(&detail)

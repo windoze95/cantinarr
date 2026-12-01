@@ -2511,6 +2511,8 @@
   "settingsSearchHelp": "Essayez un autre mot. Les résultats incluent uniquement les paramètres accessibles à votre compte.",
   "settingsSignOutWarning": "Cet appareil sera déconnecté. Pour vous reconnecter, vous aurez peut-être besoin d’un nouveau lien de connexion, de votre mot de passe ou d’une clé d’accès.",
   "settingsCancel": "Annuler",
+  "settingsResetAndDisableDestination": "Réinitialiser et désactiver",
+  "settingsResetDestinationWarning": "Effacer les réglages et les identifiants de cette destination et annuler ses envois en attente ? Les autres destinations continueront de fonctionner.",
   "settingsSave": "Enregistrer",
   "settingsRetry": "Réessayer",
   "settingsClose": "Fermer",

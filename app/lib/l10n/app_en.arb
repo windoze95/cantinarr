@@ -5488,6 +5488,8 @@
   "settingsSearchHelp": "Try another word. Results only include settings your account can see.",
   "settingsSignOutWarning": "This device will be disconnected. To sign back in you may need a new connect link, or your password or passkey.",
   "settingsCancel": "Cancel",
+  "settingsResetAndDisableDestination": "Reset and disable",
+  "settingsResetDestinationWarning": "Forget this destination’s settings and credentials and cancel its waiting posts? Other destinations will keep working.",
   "settingsSave": "Save",
   "settingsRetry": "Retry",
   "settingsClose": "Close",

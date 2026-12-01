@@ -3,7 +3,7 @@ import 'package:dio/dio.dart';
 import 'discord_notifications_service.dart';
 
 /// Server Telegram settings. The bot token is write-only and reported only as
-/// [hasBotToken]. Deliveries use the same receipts as Discord.
+/// [hasBotToken].
 class TelegramNotificationSettings {
   final bool enabled;
   final bool hasBotToken;
@@ -47,9 +47,14 @@ class TelegramNotificationsService {
       TelegramNotificationSettings.fromJson(
           (await _dio.put<Map<String, dynamic>>(path, data: changes)).data!);
 
-  Future<TelegramNotificationSettings> remove() async =>
-      TelegramNotificationSettings.fromJson(
-          (await _dio.delete<Map<String, dynamic>>(path)).data!);
+  Future<TelegramNotificationSettings> remove({bool reset = false}) async {
+    if (reset) {
+      await _dio.delete<void>(path, queryParameters: {'reset': 'true'});
+      return get();
+    }
+    return TelegramNotificationSettings.fromJson(
+        (await _dio.delete<Map<String, dynamic>>(path)).data!);
+  }
 
   Future<DiscordDelivery> test(Map<String, dynamic> values) async =>
       DiscordDelivery.fromJson(

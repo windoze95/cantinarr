@@ -32,6 +32,8 @@ A ChatGPT or xAI account link is outbound authorization from your server to that
 
 ## Push notifications (iOS and Android)
 
+Separately from phone push, an administrator can publish selected updates to a Discord channel, Telegram chat, or webhook receiver. These posts can share titles, requester or reporter names, library names, availability, and links with readers at that destination. Webhooks can also include request IDs and external media IDs. Turning off personal push does not turn off these server posts.
+
 For an Android device that chooses UnifiedPush, your Cantinarr server stores the subscription encrypted and sends RFC 8291 encrypted notifications directly to the configured ntfy origin, authenticated with VAPID. The service sees the generated topic, timing, size and network addresses. The notification title, body and routing data are decrypted on the phone. The app keeps device-specific registration credentials and pending tap information in Android Keystore-protected storage outside backups. The server does not collect your distributor login. Server policy, personal preferences and phone permissions apply to either transport.
 
 Your server has no default push gateway. Its administrator enables APNs/FCM by setting `CANTINARR_PUSH_GATEWAY_URL`, and notification delivery also follows server policy, your account preferences, and your phone's permissions. The documented setup uses the community relay at `https://push.cantinarr.com`; administrators can choose another compatible gateway or leave it disabled.

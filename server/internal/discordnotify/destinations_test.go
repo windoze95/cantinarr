@@ -39,10 +39,24 @@ func everyEvent() map[string]bool {
 }
 func queued(t *testing.T, s *Service, destination, state string) (n int) {
 	t.Helper()
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM discord_notifications WHERE destination=? AND status=?`, destination, state).Scan(&n); err != nil {
+	store := tables(destination)
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+store.outbox+` WHERE `+store.owner+`=? AND status=?`, destination, state).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n
+}
+
+func observeForAll(t *testing.T, s *Service, id int64, view Availability) {
+	t.Helper()
+	active, err := s.watching(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range active {
+		if err := s.recordAvailability(c, id, view, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // telegramOK answers every Bot API call as a delivered message.
@@ -122,16 +136,13 @@ func TestGroupingWindowsArePerDestination(t *testing.T) {
 		}
 		return v
 	}
-	c, _ := s.readConfig(s.db)
 	start := s.now()
 	for _, step := range []struct {
 		after time.Duration
 		units []string
 	}{{0, nil}, {0, []string{"S01E01"}}, {70 * time.Second, []string{"S01E01", "S01E02"}}} {
 		s.now = func() time.Time { return start.Add(step.after) }
-		if err := s.recordAvailability(c, id, view(step.units...), ""); err != nil {
-			t.Fatal(err)
-		}
+		observeForAll(t, s, id, view(step.units...))
 	}
 	// The second arrival is past Discord's minute but inside Telegram's two.
 	if got := queued(t, s, destinationDiscord, "pending"); got != 2 {
@@ -139,7 +150,7 @@ func TestGroupingWindowsArePerDestination(t *testing.T) {
 	}
 	var due int64
 	var payload string
-	if err := s.db.QueryRow(`SELECT next_attempt_at,payload FROM discord_notifications WHERE destination=?`, destinationTelegram).Scan(&due, &payload); err != nil {
+	if err := s.db.QueryRow(`SELECT next_attempt_at,payload FROM channel_notifications WHERE destination=?`, destinationTelegram).Scan(&due, &payload); err != nil {
 		t.Fatal(err)
 	}
 	var a requestAlert
@@ -162,14 +173,9 @@ func TestDeliveryRechecksAccessForEveryDestination(t *testing.T) {
 	view := Availability{Subject: Subject{RequestID: id, Title: "A title", MediaType: "movie", TmdbID: 550, InstanceID: "sonarr-a"}, Units: []Unit{{Key: "movie", Label: "Ready to watch"}}}
 	f := &fakeSource{views: map[int64]Availability{id: {Subject: view.Subject}}}
 	s.SetSource(f)
-	c, _ := s.readConfig(s.db)
-	if err := s.recordAvailability(c, id, f.views[id], ""); err != nil {
-		t.Fatal(err)
-	}
+	observeForAll(t, s, id, f.views[id])
 	f.views[id] = view
-	if err := s.recordAvailability(c, id, view, ""); err != nil {
-		t.Fatal(err)
-	}
+	observeForAll(t, s, id, view)
 	s.NotifyUser(1, "request_decision", map[string]any{"request_id": id, "decision": "approved"})
 	// The requester lost access after the events were queued.
 	f.blocked = map[int64]bool{1: true}
@@ -201,20 +207,48 @@ func TestUpgradeKeepsQueuedDiscordPostsAndAvailabilityReceipts(t *testing.T) {
 	s := fixture(t)
 	s.db = database
 	execSQL(t, s, `INSERT INTO users(id,username,password_hash) VALUES(1,'requester','')`)
-	allEvents(t, s)
 	id, show := seed(t, s, "movie"), seed(t, s, "tv")
-	s.RequestCreated(id, true)
 	view := Availability{Subject: Subject{RequestID: show, Title: "A show", MediaType: "tv", TmdbID: 551, InstanceID: "sonarr-a"}, Units: []Unit{{Key: "e1", Label: "S01E01"}}}
-	c, _ := s.readConfig(s.db)
-	if err = s.recordAvailability(c, show, view, ""); err != nil {
+	now := s.now().Unix()
+	legacy, _ := json.Marshal(map[string]any{
+		"enabled": true, "webhook_url": testWebhook, "revision": 7,
+		"events":             map[string]bool{RequestPending: true, RequestAvailable: true},
+		"availability_epoch": 4, "availability_floor": id, "not_before": now + 30,
+	})
+	encrypted, err := s.cipher.Encrypt(string(legacy))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if before := queued(t, s, destinationDiscord, "pending"); before != 2 {
-		t.Fatalf("setup queued %d posts", before)
-	}
-	// Return the database to a Discord-only release's shape.
-	execSQL(t, s, `ALTER TABLE discord_notifications DROP COLUMN destination`)
-	execSQL(t, s, `DELETE FROM settings WHERE key=?`, availabilityKey)
+	execSQL(t, s, `DROP TABLE channel_notifications`)
+	execSQL(t, s, `DROP TABLE channel_availability`)
+	// Build the notification tables as a Discord-only server left them.
+	execSQL(t, s, `DROP TABLE discord_notifications;
+	CREATE TABLE discord_notifications (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		request_id INTEGER REFERENCES request_log(id) ON DELETE CASCADE,
+		event_key TEXT NOT NULL UNIQUE,
+		revision INTEGER NOT NULL,
+		payload TEXT NOT NULL,
+		status TEXT NOT NULL DEFAULT 'pending',
+		detail TEXT NOT NULL DEFAULT 'Waiting to send.',
+		attempts INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		next_attempt_at INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX discord_notifications_due ON discord_notifications(status,next_attempt_at);
+	DROP TABLE discord_availability;
+	CREATE TABLE discord_availability (
+		request_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
+		epoch INTEGER NOT NULL, seen TEXT NOT NULL DEFAULT '[]', observed_key TEXT NOT NULL DEFAULT ''
+	)`)
+	execSQL(t, s, `INSERT INTO settings(key,value) VALUES(?,?)`, settingsKey, encrypted)
+	execSQL(t, s, `INSERT INTO discord_availability(request_id,epoch,seen,observed_key) VALUES(?,4,?,'old-key')`, show, `[{"key":"e1","label":"S01E01"}]`)
+	batch, _ := json.Marshal(requestAlert{Kind: RequestAvailable, Subject: view.Subject, Parts: []availabilityPart{{RequestID: show, Units: view.Units}}})
+	execSQL(t, s, `INSERT INTO discord_notifications(request_id,event_key,revision,payload,created_at,updated_at,next_attempt_at,attempts) VALUES
+	(?, 'created:1',7,'{"requires_approval":true}',?,?,?,1)`, id, now, now, now+30)
+	execSQL(t, s, `INSERT INTO discord_notifications(event_key,revision,payload,created_at,updated_at,next_attempt_at) VALUES('available:4:legacy',7,?,?,?,?)`, string(batch), now, now, now+60)
+	execSQL(t, s, `INSERT INTO discord_notifications(event_key,revision,payload,status,created_at,updated_at) VALUES('old',7,'{}','unconfirmed',?,?)`, now, now)
 	database.Close()
 	if database, err = projectdb.Open(path); err != nil {
 		t.Fatal(err)
@@ -226,11 +260,12 @@ func TestUpgradeKeepsQueuedDiscordPostsAndAvailabilityReceipts(t *testing.T) {
 	if queued(t, upgraded, destinationDiscord, "pending") != 2 {
 		t.Fatal("queued Discord rows were not kept")
 	}
-	if c, err = upgraded.readConfig(upgraded.db); err != nil {
-		t.Fatal(err)
+	c, err := upgraded.readConfig(upgraded.db)
+	if err != nil || c.Revision != 7 || c.AvailabilityEpoch != 4 || c.AvailabilityFloor != id || c.NotBefore != now+30 || c.GroupingMinutes != 1 {
+		t.Fatalf("Discord configuration changed during upgrade: %v", err)
 	}
 	// After the batch window closed, a replayed episode would open a new batch.
-	if err = upgraded.recordAvailability(c, show, view, ""); err != nil || queued(t, upgraded, destinationDiscord, "pending") != 2 {
+	if err = upgraded.recordAvailability(c, show, view, "old-key"); err != nil || queued(t, upgraded, destinationDiscord, "pending") != 2 {
 		t.Fatalf("upgrade replayed availability: %v", err)
 	}
 	messages := capture(upgraded)
@@ -239,7 +274,8 @@ func TestUpgradeKeepsQueuedDiscordPostsAndAvailabilityReceipts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(*messages) != 2 || status(t, upgraded, id).Status != "sent" {
+	d := status(t, upgraded, id)
+	if len(*messages) != 2 || d.Status != "sent" || d.Attempts != 2 || queued(t, upgraded, destinationDiscord, "unconfirmed") != 1 {
 		t.Fatalf("queued Discord post did not deliver after the upgrade: %d", len(*messages))
 	}
 	telegram, _ := upgraded.GetTelegram()
@@ -254,8 +290,10 @@ func TestNewlyWatchingDestinationJoinsTheCurrentObservation(t *testing.T) {
 	allEvents(t, s)
 	id := seed(t, s, "tv")
 	view := Availability{Subject: Subject{RequestID: id, Title: "A show", MediaType: "tv", TmdbID: 550, InstanceID: "sonarr-a"}}
+	pin(t, s, id)
+	s.SetSource(&fakeSource{views: map[int64]Availability{id: view}})
 	c, _ := s.readConfig(s.db)
-	if err := s.recordAvailability(c, id, view, ""); err != nil {
+	if err := s.scanAvailability(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	// A second destination does not restart the Discord observation.
@@ -264,10 +302,209 @@ func TestNewlyWatchingDestinationJoinsTheCurrentObservation(t *testing.T) {
 		t.Fatal("enabling Telegram reset the shared availability baseline")
 	}
 	view.Units = []Unit{{Key: "e1", Label: "S01E01"}}
-	if err := s.recordAvailability(c, id, view, ""); err != nil {
-		t.Fatal(err)
-	}
+	observeForAll(t, s, id, view)
 	if queued(t, s, destinationDiscord, "pending") != 1 || queued(t, s, destinationTelegram, "pending") != 1 {
 		t.Fatal("a new episode was not queued for both destinations")
+	}
+}
+
+func TestLegacyQueueContainsOnlyDiscordAtTheSameRevision(t *testing.T) {
+	s := fixture(t)
+	allEvents(t, s)
+	enableTelegram(t, s, everyEvent())
+	enableWebhook(t, s, "https://receiver.example.test", everyEvent())
+	s.RequestCreated(seed(t, s, "movie"), true)
+	for _, dest := range destinations {
+		c, err := s.readDestination(s.db, dest)
+		if err != nil || c.Revision != 1 || queued(t, s, dest, "pending") != 1 {
+			t.Fatalf("%s: expected one pending post at revision 1", dest)
+		}
+	}
+	var legacy, channels int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM discord_notifications WHERE status='pending' AND revision=1 AND next_attempt_at<=?`, s.now().Unix()).Scan(&legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM channel_notifications WHERE revision=1 AND next_attempt_at<=?`, s.now().Unix()).Scan(&channels); err != nil {
+		t.Fatal(err)
+	}
+	if legacy != 1 || channels != 2 {
+		t.Fatalf("Discord sees %d due rows; channel outbox has %d", legacy, channels)
+	}
+}
+
+func TestNewWatcherAfterRestartDoesNotReplayUnobservedImports(t *testing.T) {
+	s := fixture(t)
+	allEvents(t, s)
+	id := seed(t, s, "tv")
+	pin(t, s, id)
+	view := Availability{Subject: Subject{RequestID: id, MediaType: "tv", InstanceID: "sonarr-a"}}
+	source := &fakeSource{views: map[int64]Availability{id: view}}
+	s.SetSource(source)
+	if err := s.scanAvailability(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	view.Units = []Unit{{Key: "episode:1", Label: "S01E01"}}
+	source.views[id] = view
+	restarted := NewService(s.db, s.cipher, s.externalURL)
+	restarted.SetSource(source)
+	restarted.now = s.now
+	enableTelegram(t, restarted, map[string]bool{RequestAvailable: true})
+	if err := restarted.scanAvailability(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if queued(t, restarted, destinationDiscord, "pending") != 1 || queued(t, restarted, destinationTelegram, "pending") != 0 {
+		t.Fatal("an import during downtime is owed only to the existing watcher")
+	}
+}
+
+func TestUnreadableDestinationIsIsolatedAndCanBeReset(t *testing.T) {
+	for _, broken := range destinations {
+		t.Run(broken, func(t *testing.T) {
+			s := fixture(t)
+			server, _ := receiver(t)
+			configure := func(dest string) {
+				switch dest {
+				case destinationDiscord:
+					allEvents(t, s)
+				case destinationTelegram:
+					enableTelegram(t, s, everyEvent())
+				case destinationWebhook:
+					enableWebhook(t, s, server.URL, everyEvent())
+				}
+			}
+			configure(broken)
+			stale, err := s.readDestination(s.db, broken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := seed(t, s, "tv")
+			pin(t, s, old)
+			s.RequestCreated(old, true)
+			s.RequestCreated(seed(t, s, "movie"), true)
+			target := tables(broken)
+			execSQL(t, s, `UPDATE `+target.outbox+` SET revision=0 WHERE status='pending'`)
+			invalid := "enc:v1:unreadable"
+			if broken == destinationWebhook {
+				var err error
+				invalid, err = s.cipher.Encrypt(`{"enabled":true,"webhook_url":"https://receiver.example.test","signing_secret":"invalid"}`)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			execSQL(t, s, `UPDATE settings SET value=? WHERE key=?`, invalid, settingsKeys[broken])
+			for _, dest := range destinations {
+				if dest != broken {
+					configure(dest)
+				}
+			}
+			f := &fakeSource{views: map[int64]Availability{old: {Subject: Subject{RequestID: old, MediaType: "tv", Title: "A show", InstanceID: "sonarr-a"}}}}
+			s.SetSource(f)
+			scan := func() {
+				t.Helper()
+				if err := s.scanAvailability(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scan()
+			v := f.views[old]
+			v.Units = []Unit{{Key: "episode:1", Label: "S01E01"}}
+			f.views[old] = v
+			scan()
+			if f.freshReads != 2 {
+				t.Fatalf("two sweeps made %d provider reads", f.freshReads)
+			}
+			s.RequestCreated(seed(t, s, "movie"), true)
+			// Discord and Telegram share a client, with different success envelopes.
+			s.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"id":"1","ok":true,"result":{"message_id":1}}`))}, nil
+			})
+			start := s.now()
+			s.now = func() time.Time { return start.Add(time.Minute) }
+			send := func() {
+				t.Helper()
+				if err := s.deliverOne(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send()
+			send()
+			for _, dest := range destinations {
+				if dest != broken && queued(t, s, dest, "sent") != 2 {
+					t.Fatalf("%s lost an eligible event", dest)
+				}
+			}
+			handler := map[string]http.HandlerFunc{destinationDiscord: s.Handler, destinationTelegram: s.TelegramHandler, destinationWebhook: s.WebhookHandler}[broken]
+			call := func(method, path string) *httptest.ResponseRecorder {
+				w := httptest.NewRecorder()
+				handler(w, httptest.NewRequest(method, path, nil))
+				return w
+			}
+			if w := call("GET", "/"); w.Code != 409 || !strings.Contains(w.Body.String(), `"destination_unreadable"`) {
+				t.Fatalf("expected an actionable read error, got %d", w.Code)
+			}
+			// Leave one interrupted send and new work for the healthy destinations.
+			s.RequestCreated(seed(t, s, "book"), true)
+			execSQL(t, s, `UPDATE `+target.outbox+` SET status='sending',updated_at=? WHERE request_id=? AND `+target.owner+`=?`, s.now().Unix(), old, broken)
+			if w := call("DELETE", "/?reset=true"); w.Code != 204 {
+				t.Fatalf("reset: %d", w.Code)
+			}
+			c, err := s.readDestination(s.db, broken)
+			if err != nil || c.Enabled || c.hasTarget() || queued(t, s, broken, "unconfirmed") != 1 || queued(t, s, broken, "cancelled") != 1 {
+				t.Fatal("reset did not clear just the saved destination and retire its work")
+			}
+			for _, dest := range destinations {
+				if dest != broken && queued(t, s, dest, "pending") != 1 {
+					t.Fatalf("reset cancelled a waiting %s post", dest)
+				}
+			}
+			restarted := NewService(s.db, s.cipher, s.externalURL)
+			restarted.client, restarted.now = s.client, s.now
+			restarted.SetSource(f)
+			s = restarted
+			configure(broken)
+			// A result from the old activation must not seed the new target.
+			if err := s.recordAvailability(stale, old, Availability{Subject: v.Subject}, "stale"); err != nil {
+				t.Fatal(err)
+			}
+			scan()
+			send()
+			if queued(t, s, broken, "pending")+queued(t, s, broken, "sent") != 0 {
+				t.Fatal("re-enable replayed a retired post or an old episode")
+			}
+			v.Units = append(v.Units, Unit{Key: "episode:2", Label: "S01E02"})
+			f.views[old] = v
+			scan()
+			for _, dest := range destinations {
+				if queued(t, s, dest, "pending") != 1 {
+					t.Fatalf("%s lost the next episode", dest)
+				}
+			}
+		})
+	}
+}
+
+func TestAvailabilityReceiptCommitsWithItsDestinationBatch(t *testing.T) {
+	s := fixture(t)
+	allEvents(t, s)
+	enableTelegram(t, s, map[string]bool{RequestAvailable: true})
+	id := seed(t, s, "tv")
+	pin(t, s, id)
+	s.SetSource(&fakeSource{views: map[int64]Availability{id: {
+		Subject: Subject{RequestID: id, MediaType: "tv", InstanceID: "sonarr-a"},
+		Units:   []Unit{{Key: "episode:1", Label: "S01E01"}},
+	}}})
+	execSQL(t, s, `CREATE TRIGGER offline BEFORE INSERT ON channel_notifications BEGIN SELECT RAISE(ABORT,'test write failure'); END`)
+	if err := s.scanAvailability(context.Background()); err == nil {
+		t.Fatal("lost the queue write error")
+	}
+	if queued(t, s, destinationDiscord, "pending") != 1 {
+		t.Fatal("healthy batch rolled back")
+	}
+	execSQL(t, s, `DROP TRIGGER offline`)
+	if err := s.scanAvailability(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if queued(t, s, destinationTelegram, "pending") != 1 || queued(t, s, destinationDiscord, "pending") != 1 {
+		t.Fatal("recovering the queue write lost or repeated the availability event")
 	}
 }

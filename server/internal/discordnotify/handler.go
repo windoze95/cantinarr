@@ -28,12 +28,35 @@ func reply(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func settingsReadError(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, errUnreadableDestination) {
+		reply(w, http.StatusConflict, map[string]string{"code": "destination_unreadable", "error": message})
+		return
+	}
+	reply(w, http.StatusInternalServerError, map[string]string{"error": message})
+}
+
+func (s *Service) handleReset(w http.ResponseWriter, r *http.Request, destination string) bool {
+	if r.Method != http.MethodDelete || r.URL.Query().Get("reset") != "true" {
+		return false
+	}
+	if err := s.reset(destination); err != nil {
+		reply(w, 500, map[string]string{"error": "The destination could not be reset."})
+	} else {
+		w.WriteHeader(http.StatusNoContent)
+	}
+	return true
+}
+
 // Handler is mounted behind the admin credentials permission in the router.
 func (s *Service) Handler(w http.ResponseWriter, r *http.Request) {
+	if s.handleReset(w, r, destinationDiscord) {
+		return
+	}
 	if r.Method == http.MethodGet {
 		out, err := s.Get()
 		if err != nil {
-			reply(w, 500, map[string]string{"error": "Discord settings and delivery status could not be read."})
+			settingsReadError(w, err, "Discord settings and delivery status could not be read.")
 			return
 		}
 		reply(w, 200, out)
@@ -70,6 +93,9 @@ func (s *Service) Handler(w http.ResponseWriter, r *http.Request) {
 
 // TelegramHandler is mounted behind the admin credentials permission.
 func (s *Service) TelegramHandler(w http.ResponseWriter, r *http.Request) {
+	if s.handleReset(w, r, destinationTelegram) {
+		return
+	}
 	serveDestination(w, r, [4]string{
 		"Telegram settings and delivery status could not be read.",
 		"Invalid Telegram settings.",
@@ -80,6 +106,9 @@ func (s *Service) TelegramHandler(w http.ResponseWriter, r *http.Request) {
 
 // WebhookHandler is mounted behind the admin credentials permission.
 func (s *Service) WebhookHandler(w http.ResponseWriter, r *http.Request) {
+	if s.handleReset(w, r, destinationWebhook) {
+		return
+	}
 	serveDestination(w, r, [4]string{
 		"Webhook settings and delivery status could not be read.",
 		"Invalid webhook settings.",
@@ -94,7 +123,7 @@ func serveDestination[U any](w http.ResponseWriter, r *http.Request, errs [4]str
 	if r.Method == http.MethodGet {
 		out, err := get()
 		if err != nil {
-			reply(w, 500, map[string]string{"error": errs[0]})
+			settingsReadError(w, err, errs[0])
 			return
 		}
 		reply(w, 200, out)

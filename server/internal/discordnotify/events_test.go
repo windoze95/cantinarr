@@ -268,7 +268,7 @@ func TestSharedBookAudienceUsesRequestedFormatAndCurrentAccess(t *testing.T) {
 	}
 	for format, want := range map[string]int64{"ebook": 1, "audiobook": 2} {
 		ids, err := s.requestRecipients(context.Background(), a, []Unit{{Key: format, Format: format}})
-		if err != nil || !reflect.DeepEqual(ids, []int64{want}) {
+		if _, ok := ids[want]; err != nil || !ok || len(ids) != 1 {
 			t.Fatalf("%s: %v %v", format, ids, err)
 		}
 	}
@@ -300,6 +300,22 @@ func TestAuthorizationOutageDoesNotConsumeHTTPAttemptsOrBlockOtherEvents(t *test
 	}
 	if status(t, s, id).Status != "cancelled" {
 		t.Fatal("revoked grant did not cancel")
+	}
+}
+
+func TestDecisionWaitsForAuthorizationSource(t *testing.T) {
+	s := fixture(t)
+	allEvents(t, s)
+	s.SetSource(nil)
+	id := seed(t, s, "movie")
+	s.NotifyUser(1, "request_decision", map[string]any{"request_id": id, "decision": "denied"})
+	messages := capture(s)
+	if err := s.deliverOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	d := status(t, s, id)
+	if d.Status != "pending" || d.Attempts != 0 || len(*messages) != 0 {
+		t.Fatal("a missing authorization source allowed a decision to send")
 	}
 }
 

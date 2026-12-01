@@ -1,4 +1,5 @@
 import 'package:cantinarr/l10n/l10n.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 
 import '../data/discord_notifications_service.dart';
@@ -6,6 +7,48 @@ import 'settings_labels.dart';
 
 /// The availability windows a server accepts, in minutes.
 const notificationGroupingMinutes = [1, 2, 5, 10, 15, 30, 60];
+
+bool destinationNeedsReset(Object error) {
+  if (error is! DioException || error.response?.statusCode != 409) return false;
+  final body = error.response?.data;
+  return body is Map && body['code'] == 'destination_unreadable';
+}
+
+class NotificationResetButton extends StatelessWidget {
+  const NotificationResetButton({super.key, required this.onReset});
+
+  final VoidCallback? onReset;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = context.l10n.settingsResetAndDisableDestination;
+    return OutlinedButton(
+      onPressed: onReset == null
+          ? null
+          : () async {
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: Text(label),
+                  content: Text(context.l10n.settingsResetDestinationWarning),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: Text(context.l10n.settingsCancel),
+                    ),
+                    FilledButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: Text(label),
+                    ),
+                  ],
+                ),
+              );
+              if (confirmed == true && context.mounted) onReset?.call();
+            },
+      child: Text(label),
+    );
+  }
+}
 
 /// Event categories, shared by every notification destination.
 class NotificationEventsTile extends StatelessWidget {

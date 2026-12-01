@@ -54,9 +54,14 @@ class WebhookNotificationsService {
       WebhookNotificationSettings.fromJson(
           (await _dio.put<Map<String, dynamic>>(path, data: changes)).data!);
 
-  Future<WebhookNotificationSettings> remove() async =>
-      WebhookNotificationSettings.fromJson(
-          (await _dio.delete<Map<String, dynamic>>(path)).data!);
+  Future<WebhookNotificationSettings> remove({bool reset = false}) async {
+    if (reset) {
+      await _dio.delete<void>(path, queryParameters: {'reset': 'true'});
+      return get();
+    }
+    return WebhookNotificationSettings.fromJson(
+        (await _dio.delete<Map<String, dynamic>>(path)).data!);
+  }
 
   Future<DiscordDelivery> test(Map<String, dynamic> values) async =>
       DiscordDelivery.fromJson(

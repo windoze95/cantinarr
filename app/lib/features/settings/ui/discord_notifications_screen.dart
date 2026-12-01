@@ -36,6 +36,7 @@ class _DiscordNotificationsScreenState
   bool _enabled = false;
   bool _includeAutoApproved = false;
   bool _busy = false;
+  bool _canReset = false;
   String? _error;
 
   Map<String, bool> get _selectedEvents =>
@@ -75,6 +76,7 @@ class _DiscordNotificationsScreenState
   }
 
   void _saved(DiscordNotificationSettings settings) {
+    _canReset = false;
     _settings = settings;
     _enabled = settings.enabled;
     _includeAutoApproved = settings.includeAutoApproved;
@@ -119,12 +121,14 @@ class _DiscordNotificationsScreenState
       });
     } catch (e) {
       if (mounted) {
-        setState(() => _error =
-            e is DioException && e.response?.statusCode == 404
-                ? context.l10n
-                    .settingsDiscordNotificationsNeedANewerServerUpdateCantinarr
-                : context
-                    .l10n.settingsCouldNotReadDiscordSettingsAndDeliveryStatus);
+        setState(() {
+          _canReset = destinationNeedsReset(e);
+          if (_canReset) _settings = null;
+          _error = e is DioException && e.response?.statusCode == 404
+              ? context.l10n
+                  .settingsDiscordNotificationsNeedANewerServerUpdateCantinarr
+              : context.l10n.settingsCouldNotReadDiscordSettingsAndDeliveryStatus;
+        });
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -147,7 +151,7 @@ class _DiscordNotificationsScreenState
     });
     try {
       final settings = remove
-          ? await _service.remove()
+          ? await _service.remove(reset: _canReset)
           : await _service.save(_enabled, _webhook.text, _includeAutoApproved,
               options: _modern ? _options : const {});
       if (!mounted) return;
@@ -250,6 +254,9 @@ class _DiscordNotificationsScreenState
                                       color: Theme.of(context)
                                           .colorScheme
                                           .error))),
+                        if (_canReset)
+                          NotificationResetButton(
+                              onReset: _busy ? null : () => _save(remove: true)),
                         if (_settings != null) ...[
                           Text(_modern
                               ? context.l10n
