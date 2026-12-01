@@ -41,6 +41,8 @@ const _routableSettingsPaths = {
   '/settings/request-settings',
   '/settings/discord-notifications',
   '/settings/discord-notifications/server',
+  '/settings/telegram-notifications',
+  '/settings/webhook-notifications',
   '/settings/seerr-api',
   '/settings/discovery',
   '/settings/devices',
@@ -62,6 +64,20 @@ const _routableSettingsPaths = {
 };
 
 void main() {
+  test('Telegram and webhook destinations are admin search results', () {
+    for (final (query, id, route) in [
+      ('telegram', 'screen.telegram-notifications', '/settings/telegram-notifications'),
+      ('signing secret', 'screen.webhook-notifications', '/settings/webhook-notifications'),
+    ]) {
+      final hit = searchSettingsIndex(query, _adminGates)
+          .singleWhere((entry) => entry.id == id);
+      expect(hit.route, route);
+      expect(hit.section, 'Notifications');
+      expect(searchSettingsIndex(query, _userGates).where((e) => e.id == id),
+          isEmpty);
+    }
+  });
+
   test('French search resolves translated labels and keeps routes and gates',
       () {
     final french = lookupAppLocalizations(const Locale('fr'));

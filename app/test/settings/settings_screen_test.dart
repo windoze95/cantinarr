@@ -267,6 +267,33 @@ void main() {
     );
   });
 
+  testWidgets('Telegram Notifications and Webhooks follow Discord for admins',
+      (tester) async {
+    await _pumpSettings(
+      tester,
+      _settings(source: AiAccessSource.shared),
+      isAdmin: true,
+    );
+    await _dragSettingsUntilFound(tester, find.text('Webhooks'));
+    final discord = tester.getTopLeft(find.text('Discord Notifications')).dy;
+    final telegram = tester.getTopLeft(find.text('Telegram Notifications')).dy;
+    final webhooks = tester.getTopLeft(find.text('Webhooks')).dy;
+    expect(discord < telegram && telegram < webhooks, isTrue);
+    expect(find.text('Post request and report updates to a Telegram chat'),
+        findsOneWidget);
+    expect(find.text('Send request and report updates as JSON to a URL'),
+        findsOneWidget);
+  });
+
+  testWidgets('Telegram Notifications and Webhooks are hidden from non-admins',
+      (tester) async {
+    await _pumpSettings(tester, _settings(source: AiAccessSource.shared));
+    await _dragSettingsUntilFound(tester, find.text('Discord Notifications'));
+    expect(find.text('Discord Notifications'), findsOneWidget);
+    expect(find.text('Telegram Notifications'), findsNothing);
+    expect(find.text('Webhooks'), findsNothing);
+  });
+
   testWidgets('Profile approvals row is hidden from non-admins',
       (tester) async {
     await _pumpSettings(tester, _settings(source: AiAccessSource.shared));

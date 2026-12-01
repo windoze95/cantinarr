@@ -85,6 +85,7 @@ func fixture(t *testing.T) *Service {
 		t.Fatal(err)
 	}
 	s := NewService(database, cipher, func() string { return "https://cantinarr.example" })
+	s.SetSource(&fakeSource{})
 	s.now = func() time.Time { return time.Unix(1800000000, 0) }
 	if _, err = database.Exec(`INSERT INTO users(id,username,password_hash) VALUES(1,'requester','')`); err != nil {
 		t.Fatal(err)

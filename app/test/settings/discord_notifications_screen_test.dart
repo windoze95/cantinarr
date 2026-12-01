@@ -20,6 +20,7 @@ class _Adapter implements HttpClientAdapter {
   bool hasWebhook = true;
   bool fail = false;
   bool notFound = false;
+  bool unreadable = false;
   String testStatus = 'sent';
   Map<String, dynamic>? saved;
   Map<String, dynamic>? tested;
@@ -32,6 +33,10 @@ class _Adapter implements HttpClientAdapter {
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
     if (fail) return ResponseBody.fromString('secret_webhook_token', 503);
     if (notFound) return ResponseBody.fromString('', 404);
+    if (unreadable) {
+      return ResponseBody.fromString('{"code":"destination_unreadable"}', 409,
+          headers: {Headers.contentTypeHeader: [Headers.jsonContentType]});
+    }
     Map<String, dynamic> body = {};
     if (requestStream != null) {
       final bytes = await requestStream.expand((c) => c).toList();
@@ -284,6 +289,36 @@ void main() {
     final adapter = _Adapter()..notFound = true;
     await _pump(tester, adapter);
     expect(find.textContaining('need a newer server'), findsOneWidget);
+    expect(find.text('Reset and disable'), findsNothing);
+  });
+
+  testWidgets('unreadable Discord settings offer recovery', (tester) async {
+    await _pump(tester, _Adapter()..unreadable = true);
+    expect(find.text('Reset and disable'), findsOneWidget);
+    expect(_webhookField, findsNothing);
+  });
+
+  testWidgets('servers with a fixed minute are not sent a grouping time',
+      (tester) async {
+    final adapter = _Adapter()..enabled = true;
+    await _pump(tester, adapter);
+    expect(find.text('Grouping time'), findsNothing);
+    await _tap(tester, 'Save');
+    expect(adapter.saved!.containsKey('grouping_minutes'), isFalse);
+  });
+
+  testWidgets('servers that report a grouping time can change it',
+      (tester) async {
+    final adapter = _Adapter()..enabled = true;
+    adapter.settings['grouping_minutes'] = 1;
+    await _pump(tester, adapter);
+    await _show(tester, find.text('1 minute'));
+    await tester.tap(find.text('1 minute'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('5 minutes').last);
+    await tester.pumpAndSettle();
+    await _tap(tester, 'Save');
+    expect(adapter.saved!['grouping_minutes'], 5);
   });
 
   testWidgets('toggling an event on and back off leaves no draft',

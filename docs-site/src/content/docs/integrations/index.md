@@ -36,7 +36,7 @@ The client still needs to be configured in the library manager that sends downlo
 ## Other connections
 
 - [Instant updates](/integrations/instant-updates/) from library managers.
-- [Phone push notifications](/integrations/push/) and [Discord alerts](/integrations/discord/).
+- [Phone push notifications](/integrations/push/), [Discord alerts](/integrations/discord/), [Telegram alerts](/integrations/telegram/), and [webhooks](/integrations/webhooks/).
 - [OIDC single sign-on](/integrations/guides/oidc/) and [Plex sign-in](/integrations/guides/plex-sign-in/).
 - [Discovery providers](/integrations/discovery-providers/) for catalogs and recommendations.
 - [AI providers](/admin/ai/) for the assistant and remediation.

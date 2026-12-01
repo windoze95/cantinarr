@@ -40,7 +40,7 @@ Cantinarr lets your household and friends browse and request movies, TV shows, e
 ## Features
 
 - Movie, season, ebook, audiobook, and album requests with approvals and per-user limits.
-- Live availability, download progress, and Discord or push (free for the foreseeable future) notifications.
+- Live availability, download progress, and Discord, Telegram, webhook, or push (free for the foreseeable future) notifications.
 - Library and download queue management across multiple service instances.
 - Plex, Jellyfin, Emby, and Audiobookshelf account access and playback links.
 - Connect links, passkeys, Plex sign-in, and OpenID Connect.

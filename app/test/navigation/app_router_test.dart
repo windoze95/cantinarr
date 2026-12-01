@@ -451,6 +451,8 @@ void main() {
       '/settings/users',
       '/settings/request-settings',
       '/settings/discord-notifications/server',
+      '/settings/telegram-notifications',
+      '/settings/webhook-notifications',
       '/settings/seerr-api',
       '/settings/push-notifications/server',
       '/settings/agent-approval-rules',

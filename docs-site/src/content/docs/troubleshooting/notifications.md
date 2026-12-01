@@ -40,6 +40,29 @@ In **Discord Notifications > Server Discord Notifications**, use **Send test mes
 
 Check **Send notifications to Discord** and the relevant category under **Events**. For a personal ping, also enable **Allow Discord mentions**, then save **Mention me in Discord**, your numeric user IDs, and event choices on the personal page. Use **Test my mentions** and check Discord server/channel notification settings.
 
-Availability requires a successful library read and the requested content in the selected library. TV episodes are grouped over 60 seconds; albums must be complete. Existing files establish a baseline when availability is enabled and are not announced. Read recent deliveries and any warning about a library that cannot be read or a TV match that needs attention in **Request Defaults > TV matches**. An **unconfirmed** send is not resent automatically because it may already have posted.
+Availability requires a successful library read and the requested content in the selected library. Availability posts wait for the destination's **Grouping time**, one minute by default; albums must be complete. Existing files establish a baseline when availability is enabled and are not announced. Read recent deliveries and any warning about a library that cannot be read or a TV match that needs attention in **Request Defaults > TV matches**. An **unconfirmed** send is not resent automatically because it may already have posted.
 
-Remove webhook URLs and device tokens from any screenshots or support reports. See [Discord setup](/integrations/discord/) and [push setup](/integrations/push/).
+## Telegram posts are missing
+
+If Discord, Telegram, or webhook settings show **Reset and disable**, the stored settings cannot be read. Confirm the reset to forget that destination's credentials and cancel its waiting posts. You can then enter the settings again. Other destinations keep their settings and delivery history.
+
+In **Settings > Notifications > Telegram Notifications**, use **Send test message**, then check the chat or topic. The test does not save or enable anything. If it fails, its result names the reason:
+
+- **Telegram refused the bot token** means the token was mistyped or revoked. Copy it again from @BotFather.
+- **chat not found** or **not a member** means the bot is not in that chat or the chat ID is wrong. Add the bot to the group, or make it an administrator of the channel. Group and supergroup IDs are negative.
+- **message thread not found** means the topic ID does not belong to that group.
+- A group that Telegram upgraded to a supergroup has a new chat ID, which the delivery names.
+- **Delivery unconfirmed** means the server could not reach Telegram. Telegram requests use the [outbound proxy](/integrations/outbound-proxy/) when one is set, so check the proxy and the server's internet access.
+
+If the test arrives but updates do not, check **Send notifications to Telegram** and the category under **Events**. Availability posts wait for the **Grouping time**. When Telegram asks Cantinarr to slow down, posts stay waiting in recent deliveries until the time it requested.
+
+## Webhook deliveries are missing or rejected
+
+On **Settings > Notifications > Webhooks**, use **Send test message** and watch the receiver. A test that the receiver rejects as unverified usually means the receiver holds a different signing secret. Generate a new one, copy it into the receiver, and save. Official libraries also reject a timestamp more than five minutes from the receiver's clock.
+
+- **The webhook could not be reached** means no answer arrived. Check the URL and that the server can reach the receiver. Turn **Route through the outbound proxy** on only for an internet host.
+- **The webhook answered HTTP** with `408`, `429`, or a `5xx` status is retried automatically.
+- **The webhook refused the message** with another `4xx` status is not retried. Fix the receiver or the URL. Redirects are not followed, so use the final URL.
+- A receiver can see the same delivery twice after a timeout. Retries keep the same `webhook-id`, so discard a message already processed.
+
+Remove webhook URLs, bot tokens, signing secrets, and device tokens from any screenshots or support reports. See [Discord setup](/integrations/discord/), [Telegram setup](/integrations/telegram/), [webhooks](/integrations/webhooks/), and [push setup](/integrations/push/).

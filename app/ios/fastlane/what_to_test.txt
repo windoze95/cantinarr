@@ -1,5 +1,7 @@
 After upgrade, check sign-in, browsing, requests, downloads, passkeys, connect links, and push on 1.0.1 and 1.1.0 servers. Admins: check Request Defaults profiles and OpenAI OAuth models.
 
+Test Telegram/webhook alerts.
+
 Sign in with a bare hostname and broken HTTPS. Stay on the address screen; never fall back to HTTP. For a LAN server without TLS, enter its `http://` address. Switch accounts or book/music assignments and check that protected artwork from the previous session stays hidden.
 
 Report issues with your device, iOS version, and server version.

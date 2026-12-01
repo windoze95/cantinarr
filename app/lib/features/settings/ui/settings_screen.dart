@@ -482,6 +482,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               subtitle: context.l10n.settingsDiscordNotificationsDescription,
               onTap: () => context.push('/settings/discord-notifications'),
             ),
+            if (user?.isAdmin == true) ...[
+              _SettingsTile(
+                icon: Icons.send_outlined,
+                title: context.l10n.settingsTelegramNotifications,
+                subtitle: context.l10n.settingsTelegramNotificationsDescription,
+                onTap: () => context.push('/settings/telegram-notifications'),
+              ),
+              _SettingsTile(
+                icon: Icons.webhook,
+                title: context.l10n.settingsWebhooks,
+                subtitle: context.l10n.settingsWebhooksDescription,
+                onTap: () => context.push('/settings/webhook-notifications'),
+              ),
+            ],
 
             if (user?.isAdmin == true) ...[
               const SizedBox(height: 16),
