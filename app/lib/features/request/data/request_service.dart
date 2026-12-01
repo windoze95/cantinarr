@@ -192,6 +192,7 @@ Map<BookRequestFormat, BookFormatWait> _parseFormatWaits(Object? raw) {
 /// A null result means the status could not be checked; it must never be treated
 /// as "not requested" because doing so could create a duplicate request.
 class BookRequestStatusDetail {
+  final int? narrationBookId;
   final RequestStatus status;
   final Map<BookRequestFormat, RequestStatus> formats;
 
@@ -211,6 +212,7 @@ class BookRequestStatusDetail {
   final String? canonicalForeignId;
 
   const BookRequestStatusDetail({
+    this.narrationBookId,
     this.status = RequestStatus.unavailable,
     this.formats = const {},
     this.formatWaits = const {},
@@ -326,6 +328,21 @@ class BookRequestStatusDetail {
     if (format == BookRequestFormat.both) return 'Already covered';
     return statusFor(format)?.label;
   }
+}
+
+class BookNarration {
+  final String? key;
+  final String label;
+  final String status;
+  final Map<String, dynamic>? receipt;
+
+  const BookNarration(this.key, this.label, this.status, this.receipt);
+
+  factory BookNarration.fromJson(Map<String, dynamic> json) => BookNarration(
+      json['key'] as String?,
+      json['label'] as String,
+      json['status'] as String,
+      json['receipt'] as Map<String, dynamic>?);
 }
 
 class RequestSubmissionException implements Exception {
@@ -1027,6 +1044,7 @@ class RequestService {
           ? rawCanonical.trim()
           : null;
       return BookRequestStatusDetail(
+        narrationBookId: data['narration_book_id'] as int?,
         status: status ?? RequestStatus.unavailable,
         formats: formats,
         formatWaits: _parseFormatWaits(data['book_format_waits']),
@@ -1054,6 +1072,47 @@ class RequestService {
       return data['success'] == true ? data : null;
     } catch (_) {
       return null;
+    }
+  }
+
+  Future<List<BookNarration>> bookNarrations(
+      String instance, String work, int book) async {
+    try {
+      final response = await _backendDio.get('/api/requests/book-narrations',
+          queryParameters: {
+            'instance_id': instance,
+            'foreign_id': work,
+            'book_id': book
+          });
+      return (response.data['choices'] as List)
+          .map((choice) =>
+              BookNarration.fromJson(choice as Map<String, dynamic>))
+          .toList();
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 409 || e.response?.statusCode == 404)
+        return [];
+      throw RequestSubmissionException(_requestErrorMessage(e));
+    }
+  }
+
+  Future<void> requestNarration(
+      String instance, String work, int book, String key) async {
+    try {
+      await _backendDio.post('/api/requests/book-narrations', data: {
+        'instance_id': instance,
+        'foreign_id': work,
+        'book_id': book,
+        'key': key
+      });
+    } on DioException catch (e) {
+      final quota = requestQuotaError(e);
+      final message = switch (e.response?.statusCode) {
+        403 => 'Access to this library changed. Choose an assigned library.',
+        409 => 'This recording changed. Check the choices and select it again.',
+        _ =>
+          'Could not confirm this recording request. Check its saved status before trying again.',
+      };
+      throw RequestSubmissionException(quota ?? message);
     }
   }
 

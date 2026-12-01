@@ -18,10 +18,6 @@ object PushBridge {
     /// channel id.
     const val CHANNEL_ID = "alerts"
 
-    /// Marker extra distinguishing our notification tap intents from
-    /// cantinarr:// deep links and plain launches.
-    const val EXTRA_FROM_PUSH = "from_cantinarr_push"
-
     /// Data keys carrying the display strings (the gateway sends data-only
     /// messages); stripped before the remaining keys become the tap payload.
     const val KEY_TITLE = "notification_title"
@@ -30,13 +26,4 @@ object PushBridge {
     @Volatile
     var channel: MethodChannel? = null
 
-    /// Tap payload from a notification that arrived before Dart was ready
-    /// (cold start). Held until Dart pulls it via getInitialNotification.
-    @Volatile
-    var pendingTapPayload: Map<String, Any?>? = null
-
-    /// True once Dart has called getInitialNotification, meaning its tap
-    /// handler is wired and subsequent (warm) taps can be delivered live.
-    @Volatile
-    var dartTapReady = false
 }

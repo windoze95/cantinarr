@@ -201,5 +201,7 @@ jobs:
           gem install minitest --version 6.0.6 --no-document
           ruby scripts/tests/test_appstore_release.rb
           ruby scripts/tests/test_playstore_release.rb
+          ruby scripts/tests/test_play_signed_apk.rb
+          python3 -m unittest discover -s scripts/tests -p test_publish_android_apk.py
       - name: Validate workflow wiring
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck=''

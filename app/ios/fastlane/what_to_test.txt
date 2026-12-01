@@ -1,4 +1,6 @@
-After upgrade, check sign-in, browsing, requests, downloads, passkeys, connect links, and push on 1.0.1 and 1.1.0 servers. Admins: check Request Defaults profiles, OpenAI OAuth models, Telegram, and Webhooks.
+After upgrade, check sign-in, browsing, requests, downloads, passkeys, connect links, and push on 1.0.1 and 1.1.0 servers. Admins: check Request Defaults profiles and OpenAI OAuth models.
+
+Test Telegram/webhook alerts.
 
 Sign in with a bare hostname and broken HTTPS. Stay on the address screen; never fall back to HTTP. For a LAN server without TLS, enter its `http://` address. Switch accounts or book/music assignments and check that protected artwork from the previous session stays hidden.
 
@@ -34,6 +36,6 @@ In Radarr and Sonarr Interactive search, grab one release and check the queue. W
 
 Sonarr: compare pending, importing, and blocked episodes. In Review import, select files from a test pack and a second download. Check copy/move modes, competing episodes, and partial results. Check results again should verify the same submission. Force import should confirm one file.
 
-Books: request both formats by a new author, or add a missing format from an author page. Only the selected title should start tracking after the scan.
+Books: request both formats or add a missing format. Only that title should be tracked. Choose a narration and verify the approved recording.
 
 Edit Discover or Single sign-on. Check Save above the keyboard, scroll to its usual place, then undo the edit.

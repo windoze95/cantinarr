@@ -771,7 +771,7 @@ const List<SettingsSearchEntry> _rootEntries = [
     route: '/settings/push-notifications',
     screenTitle: 'Settings',
     section: 'Notifications',
-    keywords: ['push', 'alerts', 'toggles'],
+    keywords: ['push', 'alerts', 'toggles', 'UnifiedPush', 'ntfy', 'Firebase', 'FCM'],
     gate: gateEveryone,
   ),
   SettingsSearchEntry(
@@ -1304,7 +1304,7 @@ const List<SettingsSearchEntry> _notificationEntries = [
     icon: Icons.dns_outlined,
     route: '/settings/push-notifications/server',
     screenTitle: 'Push Notifications',
-    keywords: ['push', 'server', 'everyone', 'allowed'],
+    keywords: ['push', 'server', 'everyone', 'allowed', 'UnifiedPush', 'ntfy'],
     gate: gateAdmin,
   ),
   SettingsSearchEntry(

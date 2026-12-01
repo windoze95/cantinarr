@@ -35,7 +35,7 @@ func (r *recordingContent) NotifyNewEpisode(seriesTitle string, tmdbID int, inst
 	defer r.mu.Unlock()
 	r.episodes = append(r.episodes, fmt.Sprintf("%s|%d", seriesTitle, tmdbID))
 }
-func (r *recordingContent) NotifyNewBook(title, foreignID, instanceID, format string) {
+func (r *recordingContent) NotifyNewBook(title, foreignID, instanceID, format string, bookID int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.books = append(r.books, fmt.Sprintf("%s|%s|%s|%s", title, foreignID, instanceID, format))

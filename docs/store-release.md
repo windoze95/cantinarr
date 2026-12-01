@@ -86,6 +86,12 @@ go through PRs targeting the release branch; merge those fixes back to main thro
 Every source change invalidates the previous candidate combination and requires new builds and
 verification. Keep unrelated features on main.
 
+For an iOS production update, write the customer-facing What’s New text in the frozen
+candidate’s `app/ios/fastlane/metadata/en-US/release_notes.txt`. Start with
+`Cantinarr X.Y.Z` on its own line and describe the actual changes below it. TestFlight
+`what_to_test.txt` is separate. The production workflow rejects stale notes before upload and
+checks the exact editable version and its uploaded en-US text before submitting for review.
+
 Merge the version/release-notes PR into the release branch. `app/pubspec.yaml` supplies the iOS
 and Android marketing version; build numbers are allocated by each store workflow. The release
 branch name supplies the server version. For the first coordinated 1.0 release, use
@@ -162,6 +168,23 @@ production without uploading another AAB. Repeating an already completed promoti
 a newer production version prevents an older promotion. Verify Play review/publishing state and
 that users can actually install the release.
 
+For a coordinated release, **Publish stable Android APK** (`android-apk.yml`) checks
+the 12 most recent stable GitHub releases daily, so a server-only patch does not hide an
+Android build still in review. It uses the Android build recorded in each release's candidate manifest and waits until the exact version code is live on Play production. Then
+it downloads the Play distribution-signed universal APK, verifies the certificate, package and
+version, and attaches the APK and its SHA-256 checksum. PR and beta builds cannot publish an
+APK. The optional `PLAY_APP_SIGNING_CERT_SHA256` repository variable pins the Play app signing
+certificate, not the upload certificate. Set it if Play offers universal APKs signed with
+different keys.
+
+To attach immediately once both releases are live, or retry an older coordinated release,
+dispatch the workflow from main with its existing `vX.Y.Z` tag. Reruns accept identical assets
+and refuse to overwrite different ones. The workflow does not create releases or change the
+latest server tag, so mobile-only promotions without a matching stable GitHub release do not
+get an APK here. For the first UnifiedPush APK, test the actual release asset on Android
+without Google Play Services: fresh install, working ntfy delivery and notification taps,
+and in-place upgrade from an earlier Play-signed build.
+
 For a server release, tag the tested candidate SHA:
 
 ```bash
@@ -192,7 +215,8 @@ requiring a mobile update users cannot obtain.
 ### 4. Close the release
 
 Verify the GHCR digests, GitHub Release assets, store availability, and the recorded versions on
-real installations. Update the Umbrel catalog's version and `tag@<multi-arch digest>` in a small
+real installations. On the public App Store, verify both the version and its What’s New text.
+Update the Umbrel catalog's version and `tag@<multi-arch digest>` in a small
 PR; the other catalogs either follow stable `latest` or have tag-update bots (details in
 `AGENTS.md`). If the release branch gained fixes, merge it back to main through a PR using
 **Create a merge commit**. This retains the released commit and its tag in main's history,

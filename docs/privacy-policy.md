@@ -2,7 +2,7 @@
 
 Effective: September 25, 2026
 
-Cantinarr is an open-source client app for self-hosted Cantinarr servers. Your app sends API requests to the server you chose and loads artwork from external image hosts. Your server's administrator controls your household's accounts, library connections, and saved requests. Optional push notifications send device delivery information and notification content through the configured push gateway, which may be Cantinarr's community relay.
+Cantinarr is an open-source client app for self-hosted Cantinarr servers. Your app sends API requests to the server you chose and loads artwork from external image hosts. Your server's administrator controls your household's accounts, library connections, and saved requests. Optional push notifications use the configured APNs/FCM gateway or, on Android devices that select UnifiedPush, the approved ntfy service.
 
 ## What the app connects to
 
@@ -10,6 +10,7 @@ Cantinarr is an open-source client app for self-hosted Cantinarr servers. Your a
 - **Artwork hosts.** Poster and backdrop art can load directly from TMDB's content delivery network (`image.tmdb.org`), subject to [TMDB's privacy policy](https://www.themoviedb.org/privacy-policy). Book and music artwork can use other image hosts supplied by their catalogs. A direct image request gives that host your network address and the requested image URL.
 - **Sign-in and account-link providers.** When you start a supported sign-in or account-link flow, the app can open your configured identity provider, Plex, Hardcover, OpenAI, or xAI in a browser. For example, **Settings > AI Access** can show a one-time code for a personal OpenAI or xAI provider. The person linking that account signs in and approves it on the provider's page; the provider account password is entered there.
 - **Platform push services.** The native app uses Apple's Push Notification service (APNs) on iOS and Firebase Cloud Messaging (FCM) on Android for device registration and notification delivery. The push flow is described below.
+- **Optional Android distributor.** An Android device can use UnifiedPush through a server-approved ntfy service instead of FCM. This route does not contact the Cantinarr gateway for registration or delivery.
 
 Cantinarr includes no ads, advertising tracking, analytics SDK, or crash-reporting SDK.
 
@@ -31,9 +32,11 @@ A ChatGPT or xAI account link is outbound authorization from your server to that
 
 ## Push notifications (iOS and Android)
 
-Your server has no default push gateway. Its administrator enables push by setting `CANTINARR_PUSH_GATEWAY_URL`, and notification delivery also follows server policy, your account preferences, and your phone's permissions. The documented setup uses the community relay at `https://push.cantinarr.com`; administrators can choose another compatible gateway or leave push disabled.
+For an Android device that chooses UnifiedPush, your Cantinarr server stores the subscription encrypted and sends RFC 8291 encrypted notifications directly to the configured ntfy origin, authenticated with VAPID. The service sees the generated topic, timing, size and network addresses. The notification title, body and routing data are decrypted on the phone. The app keeps device-specific registration credentials and pending tap information in Android Keystore-protected storage outside backups. The server does not collect your distributor login. Server policy, personal preferences and phone permissions apply to either transport.
 
-For push registration, your app sends an APNs token on iOS or an FCM token on Android to your server. The server sends the configured gateway that token, the platform, a device identifier, and your server-local user identifier. Automatic gateway enrollment also sends the server's configured name. To deliver a notification, the server sends recipient identifiers, the notification title and body, and data used to open the relevant app screen. Depending on the enabled notification category, this can include media titles, request or issue details, and related record identifiers.
+Your server has no default push gateway. Its administrator enables APNs/FCM by setting `CANTINARR_PUSH_GATEWAY_URL`, and notification delivery also follows server policy, your account preferences, and your phone's permissions. The documented setup uses the community relay at `https://push.cantinarr.com`; administrators can choose another compatible gateway or leave it disabled.
+
+For gateway registration, your app sends an APNs token on iOS or an FCM token on Android to your server. The server sends the configured gateway that token, the platform, a device identifier, and your server-local user identifier. Automatic gateway enrollment also sends the server's configured name. To deliver a notification, the server sends recipient identifiers, the notification title and body, and data used to open the relevant app screen. Depending on the enabled notification category, this can include media titles, request or issue details, and related record identifiers.
 
 The gateway passes notifications to Apple's APNs or Google's FCM. The community relay operator processes the delivery data and notification content. Its enrollment record includes the server name and network address, its device registry stores tokens and identifiers, and its delivery log records notification titles, timestamps, delivery counts, and errors. Notification content is readable by the relay; HTTPS protects transport to the community relay but does not make notifications end-to-end encrypted. A self-hosted gateway is controlled by its own operator.
 

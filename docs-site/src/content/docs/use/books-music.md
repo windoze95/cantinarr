@@ -15,6 +15,14 @@ The book's native catalog identity and chosen library remain attached to the req
 
 An ebook and audiobook may be distinct records in the library. Similar titles and author names do not prove they are interchangeable. Report the specific record and format when something is wrong.
 
+### Choose a narration
+
+On **Book Details > Formats**, expand **Choose a narration** to compare recordings by narrator, publisher, and ISBN. Tap **Request this recording** beside the release you want. The Audiobook row still requests any audiobook. If the chooser is missing, use that row or ask the administrator whether the recording is in the selected library's catalog.
+
+Each reader gets a separate approval decision for their recording. A saved request, a recording the library is tracking, and an accepted search are distinct from **Available**. The recording only reads **Available** when the library identifies a file for that edition. The format row can show **Available** for a different narration.
+
+Exact requests require a native audiobook record with verifiable editions in an assigned stock Chaptarr 0.9.1000 library. A search-only book or an ebook does not offer an exact-edition request. If the selection changes or a search cannot be confirmed, open the chooser again and check the saved message. Cantinarr does not replace a copy or substitute a different release.
+
 ### Read or listen
 
 If the administrator enabled file downloads, an available file can be saved to your device. If Audiobookshelf is connected and your account has access, an audiobook may offer **Listen**. These features require separate setup from requesting the book.

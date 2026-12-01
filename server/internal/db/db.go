@@ -224,6 +224,22 @@ CREATE TABLE IF NOT EXISTS request_dispatch (
 );
 CREATE INDEX IF NOT EXISTS request_dispatch_due ON request_dispatch(state, next_attempt_at);
 
+-- An exact performance is a separate single-reader intent. Older requests have
+-- no row here and retain their ordinary, format-wide meaning.
+CREATE TABLE IF NOT EXISTS request_narrations (
+    request_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
+    choice_key TEXT NOT NULL,
+    source_book INTEGER NOT NULL,
+    source_edition INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    foreign_edition TEXT NOT NULL,
+    label TEXT NOT NULL,
+    library_revision BLOB NOT NULL,
+    search_book INTEGER NOT NULL DEFAULT 0,
+    search_floor INTEGER NOT NULL DEFAULT 0,
+    search_command INTEGER NOT NULL DEFAULT 0
+);
+
 -- Captured only when a new request is admitted with requester tagging enabled.
 -- A tagging receipt is independent of approval, delivery and live library state.
 ` + requesterTagJobsSQL + `
@@ -409,6 +425,44 @@ CREATE TABLE IF NOT EXISTS push_tokens (
     UNIQUE(device_id)
 );
 
+-- A selected transport replaces its predecessor only after registration.
+CREATE TABLE IF NOT EXISTS push_device_state (
+    device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL DEFAULT 0,
+    managed INTEGER NOT NULL DEFAULT 0,
+    last_probe INTEGER NOT NULL DEFAULT 0,
+    probe_period INTEGER NOT NULL DEFAULT 0,
+    probes INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS push_bindings (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    slot TEXT NOT NULL CHECK(slot IN ('active','candidate')),
+    transport TEXT NOT NULL CHECK(transport IN ('android','ios','unifiedpush')),
+    credential TEXT NOT NULL DEFAULT '',
+    maintenance TEXT NOT NULL DEFAULT '',
+    retirement TEXT NOT NULL DEFAULT '',
+    config_revision TEXT NOT NULL DEFAULT '',
+    proof_hash TEXT NOT NULL DEFAULT '',
+    proof_until INTEGER NOT NULL DEFAULT 0,
+    subscription_seq INTEGER NOT NULL DEFAULT 0,
+    expires INTEGER NOT NULL DEFAULT 0,
+    gateway_row TEXT NOT NULL DEFAULT '',
+    relay_alias TEXT NOT NULL DEFAULT '',
+    UNIQUE(device_id,slot)
+);
+CREATE TABLE IF NOT EXISTS push_relay_cleanup (target TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS push_retire_relay AFTER DELETE ON push_bindings
+WHEN OLD.transport IN ('ios','android') BEGIN
+    INSERT OR IGNORE INTO push_relay_cleanup(target) VALUES(COALESCE(NULLIF(OLD.relay_alias,''),OLD.id));
+END;
+CREATE TRIGGER IF NOT EXISTS push_revoke_device AFTER UPDATE OF revoked_at ON devices
+WHEN NEW.revoked_at IS NOT NULL BEGIN
+    DELETE FROM push_bindings WHERE device_id=NEW.id;
+    INSERT OR IGNORE INTO push_relay_cleanup(target)
+        SELECT device_id FROM push_tokens WHERE device_id=NEW.id;
+    DELETE FROM push_tokens WHERE device_id=NEW.id;
+END;
 -- Personal video-app choices inherit each video instance's default by service.
 CREATE TABLE IF NOT EXISTS video_app_preferences (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

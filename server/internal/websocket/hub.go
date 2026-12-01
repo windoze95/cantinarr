@@ -91,7 +91,7 @@ type ContentNotifier interface {
 	// (the same title landing on HD and 4K must alert both audiences).
 	NotifyNewMovie(title string, tmdbID int, instanceID string)
 	NotifyNewEpisode(seriesTitle string, tmdbID int, instanceID string)
-	NotifyNewBook(title, foreignID, instanceID, format string)
+	NotifyNewBook(title, foreignID, instanceID, format string, bookID int)
 	NotifyNewMusic(title, artist, foreignID, instanceID string)
 	// The Upgraded variants page only admins opted into content_upgraded and
 	// silently claim the matching broadcast key, which is what keeps the queue
@@ -1792,7 +1792,7 @@ func (h *Hub) pollChaptarrInstance(instanceID string, client *chaptarr.Client) {
 			if upgrade {
 				h.content.NotifyUpgradedBook(book.Title, book.ForeignBookID, instanceID, book.MediaType)
 			} else {
-				h.content.NotifyNewBook(book.Title, book.ForeignBookID, instanceID, book.MediaType)
+				h.content.NotifyNewBook(book.Title, book.ForeignBookID, instanceID, book.MediaType, bookID)
 			}
 		}
 		for _, bookID := range announce {

@@ -62,13 +62,15 @@ jobs:
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_API_KEY_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_B64 }}
           APP_VERSION: ${{ steps.build.outputs.version }}
+          APP_STORE_PRODUCTION_SUBMISSION: 'true'
           APP_BUILD_NUMBER: ${{ steps.build.outputs.build_number }}
           APP_STORE_METADATA_PATH: ${{ github.workspace }}/.release-source/app/ios/fastlane/metadata
           APP_STORE_SCREENSHOTS_PATH: ${{ github.workspace }}/.release-source/app/ios/fastlane/screenshots
           GH_TOKEN: ${{ github.token }}
         run: |
           gem install fastlane --version 2.241.2 --no-document
-          export SOURCE_JSON="$(cat ../../release.json)"
+          SOURCE_JSON="$(cat ../../release.json)"
+          export SOURCE_JSON
           python3 ../../scripts/release_control.py current
           fastlane metadata
           python3 ../../scripts/release_control.py current

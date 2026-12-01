@@ -111,14 +111,33 @@ func (n *Notifier) client() *Client {
 // resumes after a restart, so completions that survived the restart are not
 // dropped into a gateway that has not enrolled yet. Steady-state alerts are not
 // gated on it.
-func (n *Notifier) ContentReady() bool { return n.client() != nil }
+func (n *Notifier) ContentReady() bool {
+	if n == nil || n.mgr == nil {
+		return false
+	}
+	// With no gateway there is no enrollment to wait for, even when
+	// direct delivery is also off. Never hold the poller's restored diff.
+	if n.client() != nil || n.mgr.gatewayURL == "" {
+		return true
+	}
+	if !n.mgr.DirectEnabled() {
+		return false
+	}
+	var waiting bool
+	err := n.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM push_bindings WHERE transport IN ('ios','android'))`).Scan(&waiting)
+	return err == nil && !waiting
+}
+
+func (n *Notifier) canSend(client *Client) bool {
+	return client != nil || (n != nil && n.mgr.DirectEnabled())
+}
 
 // NotifyUser pushes a per-user event to its recipient, gated on their opt-in
 // for the matching category. Decisions, media-server access, and report updates
 // have push templates; other targeted events remain WS-only.
 func (n *Notifier) NotifyUser(userID int64, eventType string, data map[string]interface{}) {
 	client := n.client()
-	if client == nil {
+	if !n.canSend(client) {
 		return
 	}
 	switch eventType {
@@ -212,7 +231,7 @@ func (n *Notifier) reportResolvedFor(userID int64, data map[string]interface{}) 
 // arr/user-sourced and unchanged from existing behavior).
 func (n *Notifier) NotifyAdmins(eventType string, data map[string]interface{}) {
 	client := n.client()
-	if client == nil {
+	if !n.canSend(client) {
 		return
 	}
 	switch eventType {
@@ -584,9 +603,9 @@ func (n *Notifier) NotifyNewEpisode(seriesTitle string, tmdbID int, instanceID s
 // Chaptarr book record's media type ("ebook"/"audiobook"): a title's two
 // formats are separate records sharing a foreignBookId, and each import
 // alerts on its own.
-func (n *Notifier) NotifyNewBook(title, foreignID, instanceID, format string) {
+func (n *Notifier) NotifyNewBook(title, foreignID, instanceID, format string, bookID int) {
 	client := n.client()
-	if client == nil || title == "" {
+	if !n.canSend(client) || title == "" {
 		return
 	}
 	// Books have no TMDB id: the payload carries the same deep-link identity a
@@ -602,7 +621,7 @@ func (n *Notifier) NotifyNewBook(title, foreignID, instanceID, format string) {
 	if format != "" {
 		data["book_format"] = format
 	}
-	n.deliverContent(client, contentnotify.Import{MediaType: "book", InstanceID: instanceID, ForeignID: foreignID, Format: format}, CategoryNewBook, "chaptarr", foreignID+"|"+format, title, "New book available", bookReadyBody(title, format), data, SendOptions{
+	n.deliverContent(client, contentnotify.Import{MediaType: "book", InstanceID: instanceID, ForeignID: foreignID, Format: format, BookID: bookID}, CategoryNewBook, "chaptarr", foreignID+"|"+format, title, "New book available", bookReadyBody(title, format), data, SendOptions{
 		CollapseID: fmt.Sprintf("%s:%s:%s", CategoryNewBook, foreignID, format),
 	})
 }
@@ -630,7 +649,7 @@ func bookReadyBody(title, format string) string {
 // the release-group id, which already names exactly one album.
 func (n *Notifier) NotifyNewMusic(title, artist, foreignID, instanceID string) {
 	client := n.client()
-	if client == nil || title == "" {
+	if !n.canSend(client) || title == "" {
 		return
 	}
 	// Music has no TMDB id: the payload carries the same deep-link identity a
@@ -686,7 +705,7 @@ func (n *Notifier) NotifyUpgradedBook(title, foreignID, instanceID, format strin
 	// Byte-identical to NotifyNewBook's claim id for the same import.
 	n.claimContentAlertSilently(CategoryNewBook, "book", contentClaimID(instanceID, foreignID+"|"+format), title)
 	client := n.client()
-	if client == nil {
+	if !n.canSend(client) {
 		return
 	}
 	if !n.claimContentAlertScoped(CategoryContentUpgraded, "book", contentClaimID(instanceID, foreignID+"|"+format), title, stormScopeUpgrade) {
@@ -744,7 +763,7 @@ func (n *Notifier) NotifyUpgradedMusic(title, artist, foreignID, instanceID stri
 	// Byte-identical to NotifyNewMusic's claim id for the same import.
 	n.claimContentAlertSilently(CategoryNewMusic, "music", contentClaimID(instanceID, foreignID), title)
 	client := n.client()
-	if client == nil {
+	if !n.canSend(client) {
 		return
 	}
 	if !n.claimContentAlertScoped(CategoryContentUpgraded, "music", contentClaimID(instanceID, foreignID), title, stormScopeUpgrade) {
@@ -794,7 +813,7 @@ func (n *Notifier) notifyUpgradedContent(broadcastCategory, mediaType, title, bo
 	// quiet.
 	n.claimContentAlertSilently(broadcastCategory, mediaType, contentClaimID(instanceID, strconv.Itoa(tmdbID)), mediaTitle, exactEpisodes...)
 	client := n.client()
-	if client == nil {
+	if !n.canSend(client) {
 		return
 	}
 	if !n.claimContentAlertScoped(CategoryContentUpgraded, mediaType, contentClaimID(instanceID, strconv.Itoa(tmdbID)), mediaTitle, stormScopeUpgrade) {
@@ -830,7 +849,7 @@ func (n *Notifier) notifyUpgradedContent(broadcastCategory, mediaType, title, bo
 // library's alert on the floor.
 func (n *Notifier) notifyNewContent(category, mediaType, serviceType, title, body, mediaTitle string, tmdbID int, instanceID string, episodes ...int) {
 	client := n.client()
-	if client == nil || mediaTitle == "" {
+	if !n.canSend(client) || mediaTitle == "" {
 		return
 	}
 	data := map[string]any{
@@ -1008,16 +1027,14 @@ func (n *Notifier) sendWithOptions(client *Client, userIDs []int64, title, body 
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		for _, guard := range guards {
-			userIDs = guard(ctx, userIDs)
-		}
-		userIDs = n.allowedDelivery(userIDs, category)
-		if len(userIDs) == 0 {
-			return
-		}
-		resp, err := client.SendWithOptions(ctx, userIDs, title, body, data, opts)
+		response, err := n.mgr.dispatch(ctx, client, userIDs, title, body, data, opts, func(pending []int64) []int64 {
+			for _, guard := range guards {
+				pending = guard(ctx, pending)
+			}
+			return n.allowedDelivery(pending, category)
+		})
 		if err != nil {
-			n.logger.Error("push: send notification", "err", err, "title", title)
+			n.logger.Error("push: send notification failed")
 			if IsUnauthorized(err) {
 				// The gateway does not know this key. The manager replaces an
 				// auto-enrolled key (re-enrolling and re-registering every
@@ -1028,8 +1045,9 @@ func (n *Notifier) sendWithOptions(client *Client, userIDs []int64, title, body 
 			n.recordDeliveryFailure(err)
 			return
 		}
-		n.recordDeliverySuccess()
-		pruneDeadTokens(n.db, n.logger, resp)
+		if response.Sent != 0 || response.Failed != 0 {
+			n.recordDeliverySuccess()
+		}
 	}()
 }
 
@@ -1075,31 +1093,6 @@ func (n *Notifier) recordDeliverySuccess() {
 	}
 }
 
-// pruneDeadTokens deletes the local push_tokens row for every result the
-// gateway flagged as pruned (token rejected by APNs as unregistered). Matching
-// on token keeps it precise even if a device re-registered with a new token in
-// the meantime. Best-effort: delete failures are logged, not surfaced. Shared
-// by the Notifier (after each send) and the test-push handler.
-func pruneDeadTokens(db *sql.DB, logger *slog.Logger, resp *SendResponse) {
-	if resp == nil {
-		return
-	}
-	pruned := 0
-	for _, r := range resp.Results {
-		if !r.Pruned || r.Token == "" {
-			continue
-		}
-		if _, err := db.Exec("DELETE FROM push_tokens WHERE token = ?", r.Token); err != nil {
-			logger.Error("push: prune dead token", "err", err, "device_id", r.DeviceID)
-			continue
-		}
-		pruned++
-	}
-	if pruned > 0 {
-		logger.Info("push: pruned dead device tokens", "count", pruned)
-	}
-}
-
 // decisionMessage derives the alert title/body from a request_decision payload.
 // An unrecognized decision yields an empty title so no notification is sent.
 func decisionMessage(data map[string]interface{}) (title, body string) {
@@ -1110,6 +1103,9 @@ func decisionMessage(data map[string]interface{}) (title, body string) {
 	subject, plural := decisionSubject(data, mediaTitle)
 	switch str(data["decision"]) {
 	case "approved":
+		if exact, _ := data["exact_narration"].(bool); exact {
+			return "Request approved", mediaTitle + " was approved for delivery to the library"
+		}
 		verb := " is"
 		if plural {
 			verb = " are"

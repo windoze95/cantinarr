@@ -292,8 +292,7 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         if (e.response?.statusCode == 401) {
           // The server rejected the refresh token: the session is truly dead.
           _stopReconnect();
-          await _clearStorage();
-          state = const AsyncData(AuthState());
+          await onAuthExpired();
         } else {
           // Server unreachable or faulting: keep the user in and keep trying.
           debugPrint('Session validation deferred (server unreachable): $e');
@@ -395,6 +394,11 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
       // returns — the snapshot written on the first success fixes that.)
       if (e.response?.statusCode == 401) {
         debugPrint('Session restore rejected by server (401); clearing.');
+        try {
+          await ref.read(pushServiceProvider).invalidateAndroid();
+        } catch (_) {
+          // A native storage failure must not keep a rejected login.
+        }
         await _clearStorage();
       } else {
         debugPrint('Session restore deferred (server unreachable): $e');
@@ -1327,6 +1331,11 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
   /// next time APNs reports it unregistered. Push deregistration belongs to an
   /// explicit, deliberate logout (token still valid) — not to session expiry.
   Future<void> onAuthExpired() async {
+    try {
+      await ref.read(pushServiceProvider).invalidateAndroid();
+    } catch (_) {
+      // Expiry must clear the login even if native storage is unavailable.
+    }
     await _clearStorage();
     state = const AsyncData(AuthState());
   }

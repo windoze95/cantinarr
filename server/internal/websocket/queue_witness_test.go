@@ -595,7 +595,7 @@ type probeContent struct {
 
 func (p *probeContent) NotifyNewMovie(title string, tmdbID int, instanceID string)         {}
 func (p *probeContent) NotifyNewEpisode(seriesTitle string, tmdbID int, instanceID string) {}
-func (p *probeContent) NotifyNewBook(title, foreignID, instanceID, format string) {
+func (p *probeContent) NotifyNewBook(title, foreignID, instanceID, format string, bookID int) {
 	if p.onBook != nil {
 		p.onBook()
 	}

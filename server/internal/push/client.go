@@ -1,8 +1,5 @@
-// Package push integrates Cantinarr with the self-hosted push gateway. The
-// Client speaks the gateway's /v1 HTTP API (Bearer per-app key) to register
-// device tokens and fan notifications out to APNs. Cantinarr user IDs are
-// int64; the gateway treats user ids as opaque strings, so they are converted
-// to decimal strings on the wire.
+// Package push delivers account notifications through the APNs/FCM gateway
+// or directly to an administrator-approved UnifiedPush service.
 package push
 
 import (
@@ -93,13 +90,25 @@ func Enroll(baseURL, name, enrollToken string) (EnrollResponse, error) {
 // RegisterDevice upserts a device token with the gateway. The gateway defaults
 // the APNs topic from the tenant, so no topic is sent.
 func (c *Client) RegisterDevice(ctx context.Context, userID int64, deviceID, platform, token string) error {
+	_, err := c.register(ctx, userID, deviceID, platform, token)
+	return err
+}
+
+func (c *Client) register(ctx context.Context, userID int64, deviceID, platform, token string) (string, error) {
 	body := map[string]any{
 		"user_id":   strconv.FormatInt(userID, 10),
 		"device_id": deviceID,
 		"platform":  platform,
 		"token":     token,
 	}
-	return c.do(ctx, http.MethodPost, "/v1/devices", body, nil)
+	var out struct {
+		ID string `json:"id"`
+	}
+	err := c.do(ctx, http.MethodPost, "/v1/devices", body, &out)
+	if err == nil && out.ID == "" {
+		err = errors.New("gateway registration was not confirmed")
+	}
+	return out.ID, err
 }
 
 // DeleteDevice removes a device's token from the gateway by caller device id.
@@ -143,19 +152,14 @@ type SendResult struct {
 	Error    string `json:"error"`
 }
 
-// Send fans a high-priority notification out to the given users' devices. data
-// is delivered as the APNs payload's custom data. The parsed gateway response
-// is returned so callers can react to per-device results (e.g. pruned tokens).
-func (c *Client) Send(ctx context.Context, userIDs []int64, title, body string, data map[string]any) (*SendResponse, error) {
-	return c.SendWithOptions(ctx, userIDs, title, body, data, SendOptions{})
+// Send targets caller device IDs within this tenant. The gateway returns its
+// own device row IDs in the per-target results.
+func (c *Client) Send(ctx context.Context, deviceIDs []string, title, body string, data map[string]any) (*SendResponse, error) {
+	return c.SendWithOptions(ctx, deviceIDs, title, body, data, SendOptions{})
 }
 
 // SendWithOptions is Send with explicit per-send options (e.g. a collapse id).
-func (c *Client) SendWithOptions(ctx context.Context, userIDs []int64, title, body string, data map[string]any, opts SendOptions) (*SendResponse, error) {
-	ids := make([]string, len(userIDs))
-	for i, id := range userIDs {
-		ids[i] = strconv.FormatInt(id, 10)
-	}
+func (c *Client) SendWithOptions(ctx context.Context, deviceIDs []string, title, body string, data map[string]any, opts SendOptions) (*SendResponse, error) {
 	options := map[string]any{"priority": "high"}
 	if opts.CollapseID != "" {
 		options["collapse_id"] = opts.CollapseID
@@ -168,7 +172,7 @@ func (c *Client) SendWithOptions(ctx context.Context, userIDs []int64, title, bo
 		notification["badge"] = *opts.Badge
 	}
 	payload := map[string]any{
-		"to":           map[string]any{"user_ids": ids},
+		"to":           map[string]any{"device_ids": deviceIDs},
 		"notification": notification,
 		"data":         data,
 		"options":      options,
@@ -180,19 +184,16 @@ func (c *Client) SendWithOptions(ctx context.Context, userIDs []int64, title, bo
 	return &out, nil
 }
 
-// StatusError is the error do returns for a non-2xx gateway reply. Its message
-// is the same text the untyped error carried; the type exists so the manager
-// can tell a refused key (401) from an outage without parsing strings.
+// StatusError distinguishes a refused key from an outage without including
+// a gateway response body that might contain delivery credentials.
 type StatusError struct {
 	Method string
 	Path   string
 	Status int
-	// Body is the first 512 bytes of the reply, trimmed.
-	Body string
 }
 
 func (e *StatusError) Error() string {
-	return fmt.Sprintf("push gateway %s %s returned status %d: %s", e.Method, e.Path, e.Status, e.Body)
+	return fmt.Sprintf("push gateway %s %s returned status %d", e.Method, e.Path, e.Status)
 }
 
 // IsUnauthorized reports whether err is a gateway reply of 401: the bearer key
@@ -206,7 +207,7 @@ func IsUnauthorized(err error) bool {
 }
 
 // do executes a request with an optional JSON body, fails on non-2xx status
-// with a *StatusError (carrying a snippet of the response body), and decodes
+// with a *StatusError, and decodes
 // JSON into out when out is non-nil.
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
 	var reader io.Reader
@@ -231,8 +232,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return &StatusError{Method: method, Path: path, Status: resp.StatusCode, Body: strings.TrimSpace(string(snippet))}
+		return &StatusError{Method: method, Path: path, Status: resp.StatusCode}
 	}
 	if out != nil {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {

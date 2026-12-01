@@ -30,7 +30,11 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req CreateRequest
+	var req struct {
+		CreateRequest
+		BookEdition json.RawMessage `json:"book_edition"`
+		ChoiceKey   json.RawMessage `json:"key"`
+	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -52,6 +56,12 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	// Books are keyed by the Readarr foreignBookId and music by the MusicBrainz
 	// release-group id (no tmdb_id); everything else is keyed by tmdb_id.
 	if req.MediaType == "book" {
+		// This route only saves format-wide intent. An explicit selection
+		// sent here must not turn into an ordinary audiobook or ebook.
+		if req.BookEdition != nil || req.ChoiceKey != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Choose a recording through /api/requests/book-narrations."})
+			return
+		}
 		req.ForeignID = strings.TrimSpace(req.ForeignID)
 		req.Title = strings.TrimSpace(req.Title)
 		req.SearchTerm = strings.TrimSpace(req.SearchTerm)
@@ -88,7 +98,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.service.CreateMediaRequest(claims.UserID, &req)
+	resp, err := h.service.CreateMediaRequest(claims.UserID, &req.CreateRequest)
 	if err != nil {
 		if writeQuotaError(w, err) {
 			return
