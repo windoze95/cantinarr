@@ -448,6 +448,8 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/requests/{id}/repair-tv-match", requestHandler.RepairTVMatch)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings", requestHandler.GetUserSettings)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings", requestHandler.UpdateUserSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings/radarr/{instanceID}/profiles", requestHandler.GetMovieProfileSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings/radarr/{instanceID}/profiles", requestHandler.UpdateMovieProfileSettings)
 
 			// AI remediation: issue queue + dismissal + global settings (Wave 1).
 			r.With(auth.RequirePermission(auth.PermissionRemediationManage)).Get("/issues", remediationHandler.ListAdmin)

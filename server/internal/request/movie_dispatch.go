@@ -9,7 +9,7 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/requestquota"
 )
 
-func (s *Service) createMovieRequest(r *resolvedRequest, approval bool) (*CreateResponse, error) {
+func (s *Service) createMovieRequest(r *resolvedRequest, approval bool, explicitProfile int, canChoose bool) (*CreateResponse, error) {
 	if r.tmdbID <= 0 {
 		return nil, errors.New("tmdb_id is required for movie requests")
 	}
@@ -60,11 +60,37 @@ func (s *Service) createMovieRequest(r *resolvedRequest, approval bool) (*Create
 			r.title = existing.Title
 		}
 	}
+	var policy movieProfilePolicy
+	if !free && client != nil {
+		policy, err = readMovieProfilePolicy(s.db, r.userID, initialInstance)
+		if err != nil {
+			return nil, err
+		}
+		if len(policy) != 0 {
+			if explicitProfile != 0 && !canChoose {
+				return nil, errMovieProfileNotAllowed
+			}
+			profiles, err := readLiveMovieProfiles(client)
+			if err != nil {
+				return nil, err
+			}
+			r.qualityProfileID, err = policy.choose(profiles, r.qualityProfileID, explicitProfile)
+			if err != nil {
+				return nil, err
+			}
+			r.movieProfilePinned = true
+		}
+	}
 	tx, err := s.beginRequest(r.userID, r.authority)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if !free && client != nil {
+		if err = policy.checkSnapshot(tx, r); err != nil {
+			return nil, err
+		}
+	}
 	var id int64
 	dupGuard := "instance_id=?"
 	if r.instanceIsUserDefault || r.instanceID == "" {
@@ -104,7 +130,7 @@ func (s *Service) createMovieRequest(r *resolvedRequest, approval bool) (*Create
 		if free {
 			status, park, state = liveStatus, "", "complete"
 		}
-		res, e := tx.Exec(`INSERT INTO request_log(user_id,tmdb_id,instance_id,media_type,title,status,quality_profile_id,park_reason) VALUES (?,?,?,'movie',?,?,?,?)`, r.userID, r.tmdbID, sqlNullStr(r.instanceID), r.title, status, sqlNullInt(r.qualityProfileID), sqlNullStr(park))
+		res, e := tx.Exec(`INSERT INTO request_log(user_id,tmdb_id,instance_id,media_type,title,status,quality_profile_id,movie_profile_pinned,park_reason) VALUES (?,?,?,'movie',?,?,?,?,?)`, r.userID, r.tmdbID, sqlNullStr(r.instanceID), r.title, status, sqlNullInt(r.qualityProfileID), r.movieProfilePinned, sqlNullStr(park))
 		if e != nil {
 			return nil, e
 		}
@@ -176,7 +202,7 @@ func (s *Service) dispatchMovie(ctx context.Context, id int64, token string, r *
 		}
 		return nil
 	}
-	r.beforeMutation = func() error {
+	r.beforeMovieMutation = func(profileID int, policy movieProfilePolicy) error {
 		if _, _, err := s.resolveRadarr(r.userID, r.instanceID); err != nil {
 			return err
 		}
@@ -186,7 +212,20 @@ func (s *Service) dispatchMovie(ctx context.Context, id int64, token string, r *
 		if err := checkMedia(); err != nil {
 			return err
 		}
-		return s.startDelivery(ctx, id, "", token)
+		return s.startDeliveryChecked(ctx, id, "", token, func(tx *sql.Tx) error {
+			current, err := readMovieProfilePolicy(tx, r.userID, r.instanceID)
+			if err != nil {
+				return err
+			}
+			if !current.allows(profileID) || !current.allows(r.qualityProfileID) {
+				return errMovieProfileNotAllowed
+			}
+			if len(current) != 0 && len(policy) == 0 {
+				// This attempt didn't validate the saved ID against live Radarr.
+				return errMovieProfilePolicyChanged
+			}
+			return nil
+		})
 	}
 	if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "movie", r.tmdbID); err != nil {
 		s.finishDelivery(id, "", token, "attention", "access_unavailable", nil)
@@ -202,11 +241,14 @@ func (s *Service) dispatchMovie(ctx context.Context, id int64, token string, r *
 	}
 	status, title, err := s.addMovie(r)
 	if err != nil {
-		if errors.Is(err, errMovieCovered) {
+		switch {
+		case errors.Is(err, errMovieCovered):
 			s.finishDelivery(id, "", token, "complete", StatusAvailable, nil)
-			return
+		case errors.Is(err, errMovieProfileNotAllowed):
+			s.finishDelivery(id, "", token, "attention", movieProfileAttention, nil)
+		default:
+			s.finishDelivery(id, "", token, "retry", "library_unavailable", err)
 		}
-		s.finishDelivery(id, "", token, "retry", "library_unavailable", err)
 		return
 	}
 	if _, err = s.db.Exec(`UPDATE request_log SET title=? WHERE id=? AND status='pending'`, title, id); err != nil {

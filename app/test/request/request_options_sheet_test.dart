@@ -14,6 +14,7 @@ void main() {
     canChooseQuality: true,
     defaultSeasonScope: SeasonScope.all,
     qualityProfiles: [
+      QualityProfileOption(id: 6, name: 'HD-720p'),
       QualityProfileOption(id: 7, name: 'HD-1080p'),
     ],
   );
@@ -90,11 +91,18 @@ void main() {
           canChooseQuality: true,
           defaultSeasonScope: SeasonScope.all,
           qualityProfiles: [
-            QualityProfileOption(id: 42, name: '4K Remux'),
+            QualityProfileOption(id: 7, name: '4K Remux'),
           ],
         );
       },
     );
+
+    await tester.tap(find.byType(DropdownButtonFormField<int?>));
+    await tester.pumpAndSettle();
+    expect(find.text('HD-720p'), findsOneWidget);
+    expect(find.text('4K Remux'), findsNothing);
+    await tester.tap(find.text('HD-1080p'));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('4K Movies'));
     await tester.pumpAndSettle();
@@ -105,6 +113,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('4K Remux'), findsOneWidget);
     expect(find.text('HD-1080p'), findsNothing);
+    expect(find.text('HD-720p'), findsNothing);
     await tester.tap(find.text('Default').last);
     await tester.pumpAndSettle();
 

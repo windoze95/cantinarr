@@ -824,14 +824,15 @@ type PendingRequest struct {
 	Title     string `json:"title"`
 	// PosterPath is a TMDB artwork path (never a full URL), best-effort: empty
 	// means this load resolved none, not that the title has none. See poster.go.
-	PosterPath       string    `json:"poster_path,omitempty"`
-	BookFormat       string    `json:"book_format"`
-	InstanceID       string    `json:"instance_id,omitempty"`
-	InstanceName     string    `json:"instance_name,omitempty"`
-	RequesterCount   int       `json:"requester_count"`
-	SeasonScope      string    `json:"season_scope"`
-	QualityProfileID int       `json:"quality_profile_id"`
-	RequestedAt      time.Time `json:"requested_at"`
+	PosterPath             string    `json:"poster_path,omitempty"`
+	BookFormat             string    `json:"book_format"`
+	InstanceID             string    `json:"instance_id,omitempty"`
+	InstanceName           string    `json:"instance_name,omitempty"`
+	RequesterCount         int       `json:"requester_count"`
+	SeasonScope            string    `json:"season_scope"`
+	QualityProfileID       int       `json:"quality_profile_id"`
+	MovieProfileRestricted bool      `json:"movie_profile_restricted,omitempty"`
+	RequestedAt            time.Time `json:"requested_at"`
 	// WaitReason and LastAttemptAt are populated only for rows served by
 	// ListWaiting — the requests the server owns and retries itself. They are
 	// absent from the approval queue, whose rows are by definition waiting on a
@@ -930,6 +931,7 @@ type resolvedRequest struct {
 	previewOnly           bool
 	authority             string
 	beforeMutation        func() error
+	beforeMovieMutation   func(int, movieProfilePolicy) error
 	newSubmission         bool // public intake only; approval replays never emit creation
 	newWork               bool // a new arr record or genuinely revived monitoring
 	userID                int64
@@ -960,6 +962,7 @@ type resolvedRequest struct {
 	title              string
 	seasonScope        string
 	qualityProfileID   int
+	movieProfilePinned bool
 	// seasonNumbers, when non-empty, is an explicit set of seasons to monitor
 	// (overrides seasonScope). It round-trips through the approval flow by
 	// being JSON-encoded into the season_scope column.
@@ -1295,7 +1298,7 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 		return s.createTVRequest(resolved, eff.RequiresApproval)
 	}
 
-	return s.createMovieRequest(resolved, eff.RequiresApproval)
+	return s.createMovieRequest(resolved, eff.RequiresApproval, req.QualityProfileID, eff.AllowQualityChoice)
 }
 
 // createPending records a request awaiting admin approval without touching the
@@ -2243,29 +2246,89 @@ func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
 	}
 	r.instanceID = instanceID
 
-	if r.beforeMutation != nil {
-		radarrClient = radarrClient.WithMutationGuard(r.beforeMutation)
-	}
 	existing, err := radarrClient.GetMovieByTMDB(r.tmdbID)
 	if err != nil {
 		return "", "", fmt.Errorf("check existing movie state: %w", err)
 	}
-	if err == nil && existing != nil {
-		if existing.HasFile {
-			return StatusAvailable, existing.Title, nil
+	if existing != nil && existing.HasFile {
+		return StatusAvailable, existing.Title, nil
+	}
+	if existing != nil && existing.Monitored {
+		return StatusRequested, existing.Title, nil
+	}
+
+	policy, err := readMovieProfilePolicy(s.db, r.userID, r.instanceID)
+	if err != nil {
+		return "", "", err
+	}
+	strict := r.movieProfilePinned || len(policy) != 0
+	if !policy.allows(r.qualityProfileID) {
+		return "", "", errMovieProfileNotAllowed
+	}
+	var profiles []radarr.QualityProfile
+	if strict || existing == nil {
+		profiles, err = readLiveMovieProfiles(radarrClient)
+		if err != nil {
+			return "", "", err
 		}
+	}
+	profileID := r.qualityProfileID
+	if strict {
+		if err = policy.validate(profiles, profileID); err != nil {
+			return "", "", err
+		}
+	}
+	if existing != nil {
+		profileID = existing.QualityProfileID
+		if len(policy) != 0 {
+			if err = policy.validate(profiles, profileID); err != nil {
+				return "", "", err
+			}
+		}
+	} else if !strict && !radarrProfileExists(profiles, profileID) {
+		if len(profiles) == 0 {
+			return "", "", errMovieProfilesUnreadable
+		}
+		profileID = profiles[0].ID
+	}
+	var guardErr error
+	if r.beforeMovieMutation != nil {
+		liveClient := radarrClient
+		radarrClient = radarrClient.WithMutationGuard(func() error {
+			if strict {
+				profiles, err := readLiveMovieProfiles(liveClient)
+				switch {
+				case err != nil:
+					guardErr = err
+				case policy.validate(profiles, r.qualityProfileID) != nil,
+					policy.validate(profiles, profileID) != nil:
+					guardErr = errMovieProfileNotAllowed
+				}
+				if guardErr != nil {
+					return guardErr
+				}
+			}
+			guardErr = r.beforeMovieMutation(profileID, policy)
+			return guardErr
+		})
+	}
+	if existing != nil {
 		// The movie is in Radarr without a file. If it isn't monitored Radarr
 		// will never grab it, so a fresh request revives it (monitor + search)
 		// instead of reporting "requested" while nothing would ever happen.
-		if !existing.Monitored {
-			if err := radarrClient.SetMoviesMonitored([]int{existing.ID}, true); err != nil {
-				return "", "", fmt.Errorf("monitor movie failed: %w", err)
+		if err := radarrClient.SetMoviesMonitored([]int{existing.ID}, true); err != nil {
+			if guardErr != nil {
+				return "", "", guardErr
 			}
-			// Best-effort: with the movie monitored again, RSS will still pick
-			// it up even if this immediate search fails.
-			_ = radarrClient.TriggerMoviesSearch([]int{existing.ID})
-			r.newWork = true
+			return "", "", fmt.Errorf("monitor movie failed: %w", err)
 		}
+		// Best-effort: with the movie monitored again, RSS will still pick
+		// it up even if this immediate search fails.
+		_ = radarrClient.TriggerMoviesSearch([]int{existing.ID})
+		if guardErr != nil {
+			return "", "", guardErr
+		}
+		r.newWork = true
 		return StatusRequested, existing.Title, nil
 	}
 
@@ -2274,21 +2337,12 @@ func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
 		return "", "", fmt.Errorf("movie lookup failed: %w", err)
 	}
 
-	profiles, err := radarrClient.GetQualityProfiles()
-	if err != nil || len(profiles) == 0 {
-		return "", "", fmt.Errorf("no quality profiles available")
-	}
 	folders, err := radarrClient.GetRootFolders()
 	if err != nil {
 		return "", "", fmt.Errorf("load root folders: %w", err)
 	}
 	if len(folders) == 0 {
 		return "", "", fmt.Errorf("no root folders available")
-	}
-
-	profileID := r.qualityProfileID
-	if profileID == 0 || !radarrProfileExists(profiles, profileID) {
-		profileID = profiles[0].ID
 	}
 
 	addReq := &radarr.AddMovieRequest{
@@ -2302,6 +2356,9 @@ func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
 	addReq.AddOptions.SearchForMovie = true
 
 	if err := radarrClient.AddMovie(addReq); err != nil {
+		if guardErr != nil {
+			return "", "", guardErr
+		}
 		return "", "", fmt.Errorf("add movie failed: %w", err)
 	}
 	r.newWork = true
@@ -3951,7 +4008,9 @@ func (s *Service) scanPending(parked bool) ([]PendingRequest, error) {
 		`SELECT r.id, r.user_id, COALESCE(u.username, ''), r.tmdb_id, COALESCE(r.tvdb_id, 0), COALESCE(r.foreign_id, ''), r.media_type, r.title, COALESCE(r.book_format, ''), COALESCE(r.instance_id, ''),
 		        COALESCE(si.name, ''),
 		        CASE WHEN r.media_type = 'book' THEN 1 + (SELECT COUNT(*) FROM book_request_waiters bw WHERE bw.request_id = r.id AND bw.user_id <> r.user_id) ELSE 1 END,
-		        COALESCE(r.season_scope, ''), COALESCE(r.quality_profile_id, 0), r.requested_at, COALESCE(r.park_reason, ''), COALESCE(r.add_failure_reason, '')
+		        COALESCE(r.season_scope, ''), COALESCE(r.quality_profile_id, 0), r.requested_at, COALESCE(r.park_reason, ''), COALESCE(r.add_failure_reason, ''),
+		        r.media_type='movie' AND (r.movie_profile_pinned OR EXISTS (
+		            SELECT 1 FROM user_radarr_request_profiles p WHERE p.user_id=r.user_id AND p.instance_id=r.instance_id))
 		 FROM request_log r
 		 LEFT JOIN users u ON u.id = r.user_id
 		 LEFT JOIN service_instances si ON si.id = r.instance_id
@@ -3967,7 +4026,7 @@ func (s *Service) scanPending(parked bool) ([]PendingRequest, error) {
 	for rows.Next() {
 		var p PendingRequest
 		var parkReason string
-		if err := rows.Scan(&p.ID, &p.UserID, &p.Username, &p.TmdbID, &p.TvdbID, &p.ForeignID, &p.MediaType, &p.Title, &p.BookFormat, &p.InstanceID, &p.InstanceName, &p.RequesterCount, &p.SeasonScope, &p.QualityProfileID, &p.RequestedAt, &parkReason, &p.AddFailureReason); err != nil {
+		if err := rows.Scan(&p.ID, &p.UserID, &p.Username, &p.TmdbID, &p.TvdbID, &p.ForeignID, &p.MediaType, &p.Title, &p.BookFormat, &p.InstanceID, &p.InstanceName, &p.RequesterCount, &p.SeasonScope, &p.QualityProfileID, &p.RequestedAt, &parkReason, &p.AddFailureReason, &p.MovieProfileRestricted); err != nil {
 			return nil, fmt.Errorf("scan pending request: %w", err)
 		}
 		if p.MediaType == "book" {
@@ -3988,6 +4047,9 @@ func (s *Service) scanPending(parked bool) ([]PendingRequest, error) {
 	for i := range out {
 		out[i].RequestMode, out[i].SourceSeasons = savedMediaIntent(s.db, out[i].ID)
 		out[i].RequestScope = savedTVScope(s.db, out[i].ID)
+		if !parked && out[i].MediaType == "movie" {
+			s.attachPendingDelivery(&out[i])
+		}
 	}
 	return out, nil
 }
@@ -3997,9 +4059,9 @@ func (s *Service) loadRequest(requestID int64) (*resolvedRequest, string, error)
 	var r resolvedRequest
 	var status string
 	err := s.db.QueryRow(
-		"SELECT user_id, tmdb_id, COALESCE(tvdb_id, 0), COALESCE(foreign_id, ''), COALESCE(book_format, ''), COALESCE(instance_id, ''), media_type, title, status, COALESCE(season_scope, ''), COALESCE(quality_profile_id, 0), COALESCE(search_term, ''), COALESCE(park_reason,'') FROM request_log WHERE id = ?",
+		"SELECT user_id, tmdb_id, COALESCE(tvdb_id, 0), COALESCE(foreign_id, ''), COALESCE(book_format, ''), COALESCE(instance_id, ''), media_type, title, status, COALESCE(season_scope, ''), COALESCE(quality_profile_id, 0), COALESCE(search_term, ''), COALESCE(park_reason,''), movie_profile_pinned FROM request_log WHERE id = ?",
 		requestID,
-	).Scan(&r.userID, &r.tmdbID, &r.tvdbID, &r.foreignID, &r.bookFormat, &r.instanceID, &r.mediaType, &r.title, &status, &r.seasonScope, &r.qualityProfileID, &r.searchTerm, &r.parkReason)
+	).Scan(&r.userID, &r.tmdbID, &r.tvdbID, &r.foreignID, &r.bookFormat, &r.instanceID, &r.mediaType, &r.title, &status, &r.seasonScope, &r.qualityProfileID, &r.searchTerm, &r.parkReason, &r.movieProfilePinned)
 	if err == sql.ErrNoRows {
 		return nil, "", fmt.Errorf("request not found")
 	}
@@ -5132,16 +5194,23 @@ func (s *Service) qualityProfilesForInstance(userID int64, mediaType, instanceID
 		}
 		return out, nil
 	}
-	c, _, err := s.resolveRadarr(userID, instanceID)
+	c, id, err := s.resolveRadarr(userID, instanceID)
 	if err != nil {
 		return nil, err
 	}
 	if c != nil {
-		if ps, err := c.GetQualityProfiles(); err == nil {
-			for _, p := range ps {
-				out = append(out, QualityProfile{ID: p.ID, Name: p.Name})
-			}
+		profiles, readErr := readLiveMovieProfiles(c)
+		if _, _, err = s.resolveRadarr(userID, id); err != nil {
+			return nil, err
 		}
+		policy, err := readMovieProfilePolicy(s.db, userID, id)
+		if err != nil {
+			return nil, err
+		}
+		if readErr != nil && len(policy) != 0 {
+			return nil, readErr
+		}
+		return policy.filter(profiles), nil
 	}
 	return out, nil
 }

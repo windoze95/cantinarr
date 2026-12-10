@@ -101,9 +101,10 @@ type Movie struct {
 		// DateAdded is when Radarr imported the file; absent without one.
 		DateAdded *time.Time `json:"dateAdded,omitempty"`
 	} `json:"movieFile"`
-	Monitored      bool   `json:"monitored"`
-	IsAvailable    bool   `json:"isAvailable"`
-	RootFolderPath string `json:"rootFolderPath,omitempty"`
+	Monitored        bool   `json:"monitored"`
+	QualityProfileID int    `json:"qualityProfileId"`
+	IsAvailable      bool   `json:"isAvailable"`
+	RootFolderPath   string `json:"rootFolderPath,omitempty"`
 	// InCinemas and DigitalRelease are the movie's theatrical and digital
 	// release dates. Radarr serves them as RFC3339 timestamps, but they are
 	// calendar dates with no meaningful time-of-day: read the Y/M/D components

@@ -39,3 +39,5 @@ Sonarr: compare pending, importing, and blocked episodes. In Review import, sele
 Books: request both formats or add a missing format. Only that title should be tracked. Choose a narration and verify the approved recording.
 
 Edit Discover or Single sign-on. Check Save above the keyboard, scroll to its usual place, then undo the edit.
+
+Limit movie profiles per Radarr library. Revoke a pending choice; it should need attention.

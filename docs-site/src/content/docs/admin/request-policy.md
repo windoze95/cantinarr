@@ -35,6 +35,14 @@ In **Request Defaults > Quality**, **Default Radarr quality** and **Default Sona
 
 TV specials are a separate scope. For a series whose TMDB and TVDB season organization differs, correct the identity mapping before approving the wrong season. See [TV matches](/admin/tv-matches/).
 
+### Limit movie quality for one requester
+
+Assign the requester to a Radarr library first and save the assignment. In **Settings > Users**, open their request settings and select **Allowed movie quality profiles** for that library. Turn on **Limit movie quality profiles**, select at least one profile, and save. Edit each library separately. Turn the switch off to allow all profiles again.
+
+When quality choice is on, the movie picker shows the live profiles on that list. When the requester uses **Default**, or quality choice is off, Cantinarr uses the configured default if allowed and still present. Otherwise it uses the first allowed profile returned by that Radarr library. If no allowed profile is available, the request cannot start. The list does not grant access to the library or change quality for existing available movies.
+
+If a saved request's profile is removed or disallowed, it shows **Needs attention**. Cantinarr keeps the original choice. Restore that profile and choose **Try again**, or close the request and submit a new one. A request that still needs approval returns to the approval queue after retry.
+
 ## Rolling allowances
 
 Allowances can cover these categories independently:

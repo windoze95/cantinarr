@@ -77,7 +77,11 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
     _options = widget.options;
     _seasonScope = widget.initialSelection?.seasonScope ??
         widget.options.defaultSeasonScope;
-    _qualityProfileId = widget.initialSelection?.qualityProfileId;
+    final savedProfile = widget.initialSelection?.qualityProfileId;
+    if (_options.canChooseQuality &&
+        _options.qualityProfiles.any((profile) => profile.id == savedProfile)) {
+      _qualityProfileId = savedProfile;
+    }
     _libraryId = widget.libraries
             .any((library) => library.id == widget.selectedLibraryId)
         ? widget.selectedLibraryId

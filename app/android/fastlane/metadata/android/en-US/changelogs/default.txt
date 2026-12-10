@@ -14,3 +14,4 @@ Verify Sonarr imports.
 Book formats and narrations.
 Stuck alerts, no AI.
 Save without scrolling.
+Limit movie quality profiles per requester and Radarr library.

@@ -14,6 +14,7 @@ import '../../../core/widgets/unsaved_changes_guard.dart';
 import '../../../core/widgets/settings_save_action.dart';
 import '../data/content_policy_service.dart';
 import '../data/request_settings_service.dart';
+import 'movie_profile_dialog.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../../discover/data/discover_api_service.dart';
 import '../../discover/data/tmdb_models.dart';
@@ -114,6 +115,8 @@ class _UserRequestSettingsScreenState
   // Additional instance access grants, keyed by service type. Grants widen
   // what the user may pick per request; they never move the default above.
   Map<String, Set<String>> _instanceGrants = {};
+  Set<String> _savedRadarrAssignments = {};
+  bool _radarrProfileRestrictions = false;
 
   @override
   void initState() {
@@ -169,6 +172,8 @@ class _UserRequestSettingsScreenState
         _instanceGrants = {
           for (final entry in grants.entries) entry.key: Set.of(entry.value),
         };
+        _savedRadarrAssignments = Set.of(grants['radarr'] ?? const []);
+        _radarrProfileRestrictions = user.radarrProfileRestrictions;
         _draft.markSaved(_draftValues);
         _isLoading = false;
       });
@@ -353,6 +358,11 @@ class _UserRequestSettingsScreenState
           type: (_instanceGrants[type] ?? const <String>{}).toList()..sort(),
       };
       await _service.updateUserInstanceGrants(widget.userId, grants);
+      if (mounted) {
+        setState(() {
+          _savedRadarrAssignments = Set.of(grants['radarr'] ?? const []);
+        });
+      }
       if (_assignmentModel) {
         await _service.updateUserDefaultInstances(widget.userId, defaults);
         await ref.read(authProvider.notifier).refreshConfig();
@@ -484,6 +494,24 @@ class _UserRequestSettingsScreenState
           onChanged: (v) => setState(() => _qualitySonarr = v),
         ),
         ..._buildDefaultInstancesSection(),
+        if (_radarrProfileRestrictions)
+          for (final instance in _instancesByType()['radarr'] ?? const <ServiceInstance>[])
+            if (_savedRadarrAssignments.contains(instance.id))
+              ListTile(
+                title: Text(context.l10n.settingsMovieAllowedProfiles),
+                subtitle: Text(instance.name),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: _saving ? null : () => showDialog<void>(
+                  context: context,
+                  barrierDismissible: false,
+                  builder: (_) => MovieProfileDialog(
+                    name: instance.name,
+                    load: () => _service.getMovieProfileSettings(widget.userId, instance.id),
+                    save: (ids) => _service.updateMovieProfileSettings(widget.userId, instance.id, ids),
+                    errorMessage: _friendlyError,
+                  ),
+                ),
+              ),
         const SizedBox(height: 24),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),

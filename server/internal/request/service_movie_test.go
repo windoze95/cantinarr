@@ -12,9 +12,10 @@ import (
 // fakeRadarr simulates the Radarr endpoints the movie request flow touches and
 // records what was written, mirroring fakeSonarr in service_monitor_test.go.
 type fakeRadarr struct {
-	libraryJSON string // GET /api/v3/movie?tmdbId= body; "" means empty library
-	lookupJSON  string // GET /api/v3/movie/lookup body
-	queueJSON   string // records array for GET /api/v3/queue; "" means empty
+	libraryJSON  string // GET /api/v3/movie?tmdbId= body; "" means empty library
+	lookupJSON   string // GET /api/v3/movie/lookup body
+	profilesJSON string // empty uses the original fixture catalog
+	queueJSON    string // records array for GET /api/v3/queue; "" means empty
 
 	addBody    map[string]any
 	editorBody map[string]any
@@ -34,7 +35,11 @@ func (f *fakeRadarr) handler(t *testing.T) http.Handler {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie/lookup":
 			_, _ = w.Write([]byte(f.lookupJSON))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/qualityprofile":
-			_, _ = w.Write([]byte(`[{"id":1,"name":"Any"},{"id":7,"name":"HD-1080p"}]`))
+			profiles := f.profilesJSON
+			if profiles == "" {
+				profiles = `[{"id":1,"name":"Any"},{"id":7,"name":"HD-1080p"}]`
+			}
+			_, _ = w.Write([]byte(profiles))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/rootfolder":
 			_, _ = w.Write([]byte(`[{"id":1,"path":"/movies"}]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/movie":

@@ -373,6 +373,14 @@ CREATE TABLE IF NOT EXISTS user_instance_grants (
     PRIMARY KEY (user_id, instance_id)
 );
 
+-- Movie request policy. Profile IDs are local to the named Radarr instance.
+CREATE TABLE IF NOT EXISTS user_radarr_request_profiles (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
+    profile_ids TEXT NOT NULL,
+    PRIMARY KEY (user_id, instance_id)
+);
+
 -- Media-server accounts Cantinarr created or an admin linked (Jellyfin/Emby).
 -- Rows are an action log: what Cantinarr did and when access was switched
 -- off. The media server itself is the live truth and is re-read on view.
@@ -1223,6 +1231,7 @@ func Open(dbPath string) (*sql.DB, error) {
 		{alter: "ALTER TABLE request_log ADD COLUMN tvdb_id INTEGER"},
 		{alter: "ALTER TABLE request_log ADD COLUMN season_scope TEXT"},
 		{alter: "ALTER TABLE request_log ADD COLUMN quality_profile_id INTEGER"},
+		{alter: "ALTER TABLE request_log ADD COLUMN movie_profile_pinned INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE request_log ADD COLUMN book_format TEXT"},
 		{alter: "ALTER TABLE request_log ADD COLUMN approved_by INTEGER REFERENCES users(id)"},
 		{alter: "ALTER TABLE request_log ADD COLUMN decided_at DATETIME"},
