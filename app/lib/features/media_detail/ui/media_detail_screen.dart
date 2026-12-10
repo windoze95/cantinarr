@@ -1084,7 +1084,7 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
                                           .state.availability?.isKnown !=
                                       false,
                               onRequested: _onRequestSucceeded,
-                              confirmDestination: _confirmSeasonDestination,
+                              confirmDestination: _confirmSeasonRequest,
                               downloadInstanceId: _downloadInstanceId,
                               downloadChoicesBySeason:
                                   _episodeDownloadChoicesBySeason,
@@ -1270,12 +1270,6 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
             ?.connection
             ?.mediaLibraryAvailability ==
         true;
-    if (!libraryCopy &&
-        usesMediaAvailability &&
-        _requestOptions?.tvProfileRestricted == true) {
-      _showMissingTvRestriction();
-      return;
-    }
     final accepted = await _requestNotifier.request(
       title: title,
       tvdbId: tvdbId,
@@ -1297,20 +1291,20 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
   }
 
   Future<void> _followSeasons() async {
-    if (!await _confirmSeasonDestination() || !mounted) return;
-    if (_requestOptions?.tvProfileRestricted == true) {
-      _showMissingTvRestriction();
-      return;
-    }
+    final options = await _confirmSeasonDestination();
+    if (options == null || !mounted) return;
     final seasons = await showDialog<List<int>>(
         context: context,
         builder: (_) =>
             FollowSeasonsDialog(seasons: _detailNotifier.state.seasons));
     if (seasons == null || seasons.isEmpty || !mounted) return;
+    final selection = await _pickSeasonRequestQuality(options);
+    if (selection == null || !mounted) return;
     final accepted = await _requestNotifier.request(
         title: _detailNotifier.state.sourceTitle,
         tvdbId: _detailNotifier.state.tvDetail?.externalIds?.tvdbId,
         seasons: seasons,
+        qualityProfileId: selection.qualityProfileId,
         requestMode: 'missing');
     if (!mounted) return;
     if (accepted) _onRequestSucceeded();
@@ -1320,12 +1314,13 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
           .showSnackBar(SnackBar(content: Text(browseLabel(context, message))));
   }
 
-  void _showMissingTvRestriction() {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(context.l10n.settingsMissingTvProfileRestricted)));
+  Future<RequestOptionsResult?> _confirmSeasonRequest() async {
+    final options = await _confirmSeasonDestination();
+    if (options == null || !mounted) return null;
+    return _pickSeasonRequestQuality(options);
   }
 
-  Future<bool> _confirmSeasonDestination() async {
+  Future<RequestOptions?> _confirmSeasonDestination() async {
     final connection = ref.read(authProvider).valueOrNull?.connection;
     final target = await confirmRequestLibrary(context,
         libraries: _requestLibraryChoices,
@@ -1335,25 +1330,44 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
         // confirm their bound destination when the user has multiple libraries.
         confirmSingle: _confirmBoundLibrary,
         libraryNote: _boundLibraryNote);
-    if (!mounted || target == null) return false;
+    if (!mounted || target == null) return null;
     final options = await _requestNotifier.fetchOptions(libraryId: target);
-    if (!mounted) return false;
+    if (!mounted) return null;
     setState(() => _requestOptions = options);
     if (_requestNotifier.instanceId != target) {
       setState(() => _selectedLibraryId = target);
       _requestNotifier.instanceId = target;
       await _requestNotifier.checkStatus();
-      if (!mounted || !_requestNotifier.state.hasStatus) return false;
+      if (!mounted || !_requestNotifier.state.hasStatus) return null;
       _resolveArrLink();
       _loadMyOpenReport();
     }
-    if (options?.canChooseSeason != true) {
+    if (options == null || !options.canChooseSeason) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(context.l10n
               .browseSeasonSelectionIsUnavailableForThisLibraryUseTheMainRequestButton)));
-      return false;
+      return null;
     }
-    return true;
+    return options;
+  }
+
+  Future<RequestOptionsResult?> _pickSeasonRequestQuality(
+      RequestOptions options) async {
+    final connection = ref.read(authProvider).valueOrNull?.connection;
+    if (_librarySeries == null &&
+        connection?.mediaLibraryAvailability == true &&
+        options.tvProfileRestricted &&
+        options.canChooseQuality &&
+        options.qualityProfiles.isNotEmpty) {
+      return showAppSheet<RequestOptionsResult>(
+        context,
+        builder: (_) => RequestOptionsSheet(
+          options: options,
+          showSeasonScope: false,
+        ),
+      );
+    }
+    return const RequestOptionsResult();
   }
 
   Future<void> _correctTVMatch() async {

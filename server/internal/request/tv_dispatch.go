@@ -207,35 +207,27 @@ func (s *Service) createTVRequest(r *resolvedRequest, approval bool, explicitPro
 	if err != nil {
 		return nil, err
 	}
-	if r.explicitMissingTV && len(policy) != 0 {
-		return nil, errMissingTVRestricted
-	}
 	target, err := s.prepareTVTarget(r)
 	if err != nil {
 		return nil, err
 	}
-	if len(policy) != 0 {
-		if r.isMissingTV() {
-			return nil, errMissingTVRestricted
+	if (len(policy) != 0 && !target.allFree()) || (r.isMissingTV() && explicitProfile != 0) {
+		if explicitProfile != 0 && !canChoose {
+			return nil, errProfileNotAllowed
 		}
-		if !target.allFree() {
-			if explicitProfile != 0 && !canChoose {
-				return nil, errProfileNotAllowed
-			}
-			client, _, err := s.resolveSonarr(r.userID, r.instanceID)
-			if err != nil {
-				return nil, err
-			}
-			profiles, err := readLiveTVProfiles(client)
-			if err != nil {
-				return nil, err
-			}
-			r.qualityProfileID, err = policy.choose(profiles, r.qualityProfileID, explicitProfile)
-			if err != nil {
-				return nil, err
-			}
-			r.tvProfilePinned = true
+		client, _, err := s.resolveSonarr(r.userID, r.instanceID)
+		if err != nil {
+			return nil, err
 		}
+		profiles, err := readLiveTVProfiles(client)
+		if err != nil {
+			return nil, err
+		}
+		r.qualityProfileID, err = policy.choose(profiles, r.qualityProfileID, explicitProfile)
+		if err != nil {
+			return nil, err
+		}
+		r.tvProfilePinned = true
 	}
 	lock := s.bookLock(fmt.Sprintf("tv-intake:%d:%s:%d", r.userID, r.instanceID, r.tmdbID))
 	lock.Lock()
@@ -435,8 +427,6 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 		var matchErr *tvMatchError
 		if errors.Is(err, errProfileNotAllowed) {
 			state, code = "attention", tvProfileAttention
-		} else if errors.Is(err, errMissingTVRestricted) {
-			state, code = "attention", missingTVAttention
 		} else if errors.Is(err, ErrTVMatchStale) {
 			state, code = "attention", "tv_match_changed"
 		} else if errors.As(err, &matchErr) {
@@ -463,9 +453,9 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 		s.finishDelivery(id, "", token, "attention", blocked, nil)
 		return
 	}
-	var addProfile, seriesID int
+	missing := target.RequestMode == RequestModeMissing && target.MediaCoverageRequired
 	liveClient := client
-	client = client.WithMutationGuard(func() error {
+	guardMutation := func(addProfile, seriesID int) error {
 		if err := guard(); err != nil {
 			return err
 		}
@@ -480,17 +470,31 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 			if err := checkTVProfileSnapshot(tx, id, r); err != nil {
 				return err
 			}
-			return current.checkSnapshot(tx, r)
+			if err := current.checkSnapshot(tx, r); err != nil {
+				return err
+			}
+			if missing && seriesID == 0 {
+				// The add marker belongs to the same transaction as the final
+				// guard so a rejected write can retry without an uncertain add.
+				if _, err := tx.Exec(`UPDATE request_tv_targets SET phase='adding' WHERE request_id=?`, id); err != nil {
+					return err
+				}
+				_, err := tx.Exec(`UPDATE request_tv_follows SET series_owned=1 WHERE request_id=?`, id)
+				return err
+			}
+			return nil
 		})
-	})
+	}
 	if err = guard(); err != nil {
 		fail(err)
 		return
 	}
-	if target.RequestMode == RequestModeMissing && target.MediaCoverageRequired {
-		s.dispatchMissingTV(ctx, id, token, r, target, client, guard, fail)
+	if missing {
+		s.dispatchMissingTV(ctx, id, token, r, target, client, policy, guard, guardMutation, fail)
 		return
 	}
+	var addProfile, seriesID int
+	client = client.WithMutationGuard(func() error { return guardMutation(addProfile, seriesID) })
 	series, err := client.GetSeriesByTVDB(target.Match.TVDBID)
 	if err != nil {
 		fail(err)
@@ -510,20 +514,14 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 			fail(e)
 			return
 		}
-		profile := r.qualityProfileID
-		if len(policy) == 0 && !r.tvProfilePinned {
-			profiles, e := client.GetQualityProfiles()
-			if e != nil {
-				fail(e)
-				return
-			}
-			if len(profiles) == 0 {
-				s.finishDelivery(id, "", token, "attention", "service_unavailable", nil)
-				return
-			}
-			if profile == 0 || !sonarrProfileExists(profiles, profile) {
-				profile = profiles[0].ID
-			}
+		profile, e := tvAddProfile(client, r, policy)
+		if errors.Is(e, errNoTVProfiles) {
+			s.finishDelivery(id, "", token, "attention", "service_unavailable", nil)
+			return
+		}
+		if e != nil {
+			fail(e)
+			return
 		}
 		folders, e := client.GetRootFolders()
 		if e != nil {

@@ -292,7 +292,7 @@ void main() {
     expect(adapter.approvalBodies.single, isEmpty);
   });
 
-  testWidgets('approval of a removed TV profile shows attention and retries',
+  testWidgets('approval of a removed Missing TV profile shows attention and retries',
       (tester) async {
     final row = <String, dynamic>{
       'id': 7,
@@ -300,6 +300,8 @@ void main() {
       'title': 'Saved series',
       'instance_name': 'TV HD',
       'season_scope': '[1]',
+      'request_mode': 'missing',
+      'source_seasons': [1],
       'tv_profile_restricted': true,
       'quality_profile_id': 8,
       'delivery': [{'state': 'approval'}],

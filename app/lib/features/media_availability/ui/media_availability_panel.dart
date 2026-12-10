@@ -80,9 +80,6 @@ class _MediaAvailabilityPanelState extends State<MediaAvailabilityPanel> {
                 l.availabilityLibraryRequest(
                     browseLabel(context, state.status.label)),
                 textAlign: TextAlign.center),
-          if (widget.tvProfileRestricted)
-            Text(l.settingsMissingTvProfileRestricted,
-                textAlign: TextAlign.center),
           if ((widget.tvProfileRestricted ||
                   availability?.hasFiles == true ||
                   availability?.isKnown == false) &&
@@ -91,7 +88,7 @@ class _MediaAvailabilityPanelState extends State<MediaAvailabilityPanel> {
                 onPressed: state.isRequesting ? null : widget.onLibraryCopy,
                 icon: const Icon(Icons.library_add_outlined),
                 label: Text(l.availabilityRequestLibraryCopy)),
-          if (!widget.tvProfileRestricted && widget.onFollow != null)
+          if (widget.onFollow != null)
             TextButton.icon(
                 onPressed: state.isRequesting ? null : widget.onFollow,
                 icon: const Icon(Icons.playlist_add),

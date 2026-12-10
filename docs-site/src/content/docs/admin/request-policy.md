@@ -47,9 +47,9 @@ If a saved request's profile is removed or disallowed, it shows **Needs attentio
 
 Assign the requester to a Sonarr library and save the assignment. In **Settings > Users**, open their request settings and select **Allowed TV quality profiles** for that library. Turn on **Limit TV quality profiles**, select at least one live profile, and save. Edit each library separately, even when they use the same profile IDs. Turn off the limit to allow all profiles again. This setting does not change library access.
 
-For regular series requests, the picker shows only allowed profiles. **Default** uses the configured profile if it is available and allowed, otherwise it uses the first allowed profile from that library. A saved request keeps its profile through approval and delivery. If the profile is removed or disallowed, the request shows **Needs attention** without selecting a replacement. Restore the profile and choose **Try again**, or close the request. A request that still needs approval returns to the approval queue. For an existing series, monitoring or searching also requires its current Sonarr profile to be allowed. Cantinarr does not change the series profile or the quality of available media.
+For regular and Missing TV requests, the picker shows only allowed profiles. **Default** uses the configured profile if it is available and allowed, otherwise it uses the first allowed profile from that library. For Missing TV, approval and delivery keep the saved profile. If the profile is removed or disallowed, the request shows **Needs attention** without selecting a replacement. Restore the profile and choose **Try again**, or close the request. A request that still needs approval returns to the approval queue.
 
-Missing TV requests are unavailable for a requester while the limit applies to the selected library. Existing follows pause before they make further changes in Sonarr. To make a regular series request instead, choose **Request in library** on the series page.
+For an existing series, monitoring or searching also requires its current Sonarr profile to be allowed. **Follow selected seasons** pauses if either the saved or current profile becomes unavailable or disallowed. Cantinarr does not change the series profile, search outside the requested episode scope, or change the quality of available media.
 
 ## Rolling allowances
 

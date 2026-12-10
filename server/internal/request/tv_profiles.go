@@ -2,6 +2,7 @@ package request
 
 import (
 	"database/sql"
+	"errors"
 
 	"github.com/windoze95/cantinarr-server/internal/requestquota"
 	"github.com/windoze95/cantinarr-server/internal/sonarr"
@@ -37,23 +38,17 @@ func (r *resolvedRequest) isMissingTV() bool {
 }
 
 func blockPendingTVProfiles(tx *sql.Tx, userID int64, instanceID, ids string) error {
-	// Explicit Missing TV and accepted followers cannot use the regular-series
-	// policy. Older targets with no coverage requirement use regular delivery.
-	const missing = `(COALESCE(json_extract(t.snapshot,'$.explicit_missing'),0)
-		OR COALESCE(json_extract(t.snapshot,'$.requires_media_coverage'),0))`
 	if _, err := tx.Exec(`UPDATE request_log SET tv_profile_pinned=1 WHERE user_id=? AND instance_id=? AND media_type='tv' AND status='pending'
-		AND quality_profile_id>0 AND NOT EXISTS(SELECT 1 FROM request_tv_targets t WHERE t.request_id=request_log.id AND `+missing+`)`,
+		AND quality_profile_id>0`,
 		userID, instanceID); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`UPDATE request_dispatch SET state='attention',
-		code=CASE WHEN request_id IN (SELECT t.request_id FROM request_tv_targets t WHERE `+missing+`) THEN ? ELSE ? END,
-		message='',next_attempt_at=0
+	_, err := tx.Exec(`UPDATE request_dispatch SET state='attention',code=?,message='',next_attempt_at=0
 		WHERE format='' AND state IN ('approval','queued','retry') AND request_id IN (
-			SELECT r.id FROM request_log r LEFT JOIN request_tv_targets t ON t.request_id=r.id
+			SELECT r.id FROM request_log r
 			WHERE r.user_id=? AND r.instance_id=? AND r.media_type='tv' AND r.status='pending'
-			  AND (`+missing+` OR COALESCE(r.quality_profile_id,0) NOT IN (SELECT value FROM json_each(?))))`,
-		missingTVAttention, tvProfileAttention, userID, instanceID, ids)
+			  AND COALESCE(r.quality_profile_id,0) NOT IN (SELECT value FROM json_each(?)))`,
+		tvProfileAttention, userID, instanceID, ids)
 	return err
 }
 
@@ -67,27 +62,53 @@ func (s *Service) readTVProfileDecision(r *resolvedRequest, override int) (quali
 }
 
 func (s *Service) reviewTVProfile(r *resolvedRequest, policy qualityProfilePolicy, override int) (string, error) {
-	if r.isMissingTV() {
-		if len(policy) != 0 {
-			return missingTVAttention, nil
-		}
-		return "", nil
-	}
-	if len(policy) == 0 && !r.tvProfilePinned {
+	if !r.checksTVProfile(policy) {
 		return "", nil
 	}
 	client, _, err := s.resolveSonarr(r.userID, r.instanceID)
 	if err != nil {
 		return "", err
 	}
+	checkOverride := override
+	if r.isMissingTV() {
+		checkOverride = 0
+	}
 	_, blocked, err := checkSavedProfile(func() ([]QualityProfile, error) {
 		return readLiveTVProfiles(client)
-	}, r.qualityProfileID, r.tvProfilePinned, policy, override)
+	}, r.qualityProfileID, r.tvProfilePinned, policy, checkOverride)
 	if blocked {
 		return tvProfileAttention, nil
 	}
+	if err == nil && r.isMissingTV() && override != 0 && override != r.qualityProfileID {
+		return "", errProfileNotAllowed
+	}
 	return "", err
 }
+
+func (r *resolvedRequest) checksTVProfile(policy qualityProfilePolicy) bool {
+	return len(policy) != 0 || r.tvProfilePinned
+}
+
+// Legacy unrestricted defaults still follow Sonarr's ordering. A checked
+// request always uses its saved profile; the mutation guard validates it live.
+func tvAddProfile(client *sonarr.Client, r *resolvedRequest, policy qualityProfilePolicy) (int, error) {
+	if r.checksTVProfile(policy) {
+		return r.qualityProfileID, nil
+	}
+	profiles, err := client.GetQualityProfiles()
+	if err != nil {
+		return 0, err
+	}
+	if len(profiles) == 0 {
+		return 0, errNoTVProfiles
+	}
+	if sonarrProfileExists(profiles, r.qualityProfileID) {
+		return r.qualityProfileID, nil
+	}
+	return profiles[0].ID, nil
+}
+
+var errNoTVProfiles = errors.New("Sonarr has no request profile")
 
 // Policy edits can pin older pending requests. Recheck the saved choice under
 // the write lock even if a policy was added and then cleared during review.
@@ -107,13 +128,7 @@ func checkTVProfileSnapshot(q requestquota.Queryer, id int64, r *resolvedRequest
 // Check the exact add profile or the effective profile of the existing series
 // at the mutation boundary. Monitoring never changes an existing profile.
 func checkTVMutationProfile(client *sonarr.Client, r *resolvedRequest, policy qualityProfilePolicy, addProfile, seriesID int) error {
-	if r.isMissingTV() {
-		if len(policy) != 0 {
-			return errMissingTVRestricted
-		}
-		return nil
-	}
-	if len(policy) == 0 && !r.tvProfilePinned {
+	if !r.checksTVProfile(policy) {
 		return nil
 	}
 	profiles, err := readLiveTVProfiles(client)

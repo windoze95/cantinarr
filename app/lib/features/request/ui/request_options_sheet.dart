@@ -41,6 +41,7 @@ class RequestOptionsSheet extends StatefulWidget {
   /// The library preselected when the sheet opens (defaults to the first).
   final String? selectedLibraryId;
   final bool showLibrary;
+  final bool showSeasonScope;
   final String? libraryNote;
 
   /// Refetches the option set for a newly selected library, since quality
@@ -55,6 +56,7 @@ class RequestOptionsSheet extends StatefulWidget {
     this.libraries = const [],
     this.selectedLibraryId,
     this.showLibrary = false,
+    this.showSeasonScope = true,
     this.libraryNote,
     this.onLibraryOptions,
   });
@@ -174,7 +176,7 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
             const LinearProgressIndicator(),
             const SizedBox(height: 16),
           ],
-          if (!_loadingOptions && o.canChooseSeason) ...[
+          if (!_loadingOptions && widget.showSeasonScope && o.canChooseSeason) ...[
             _SectionLabel(context.l10n.browseSeasons),
             const SizedBox(height: 8),
             Wrap(
@@ -260,8 +262,10 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
                       ? null
                       : () => Navigator.of(context).pop(
                             RequestOptionsResult(
-                              seasonScope:
-                                  o.canChooseSeason ? _seasonScope : null,
+                              seasonScope: widget.showSeasonScope &&
+                                      o.canChooseSeason
+                                  ? _seasonScope
+                                  : null,
                               qualityProfileId: _qualityProfileId,
                               instanceId: widget.libraries.length > 1 ||
                                       widget.showLibrary

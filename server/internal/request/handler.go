@@ -455,7 +455,7 @@ func requestErrorStatus(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, ErrTVMatchStale):
 		return http.StatusConflict
-	case errors.Is(err, errProfileNotAllowed), errors.Is(err, errProfilePolicyChanged), errors.Is(err, errMissingTVRestricted):
+	case errors.Is(err, errProfileNotAllowed), errors.Is(err, errProfilePolicyChanged):
 		return http.StatusConflict
 	case errors.Is(err, errProfilesUnreadable):
 		return http.StatusServiceUnavailable

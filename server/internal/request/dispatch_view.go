@@ -34,10 +34,8 @@ func deliveryMessage(state, code string) string {
 	switch code {
 	case movieProfileAttention:
 		return "The saved movie quality profile is unavailable or no longer allowed. Restore it in this library and try again, or close the request. No replacement was selected."
-	case tvProfileAttention:
+	case tvProfileAttention, missingTVAttention:
 		return "The saved quality profile or the series profile is unavailable or no longer allowed in this library. Review the profiles and try again, or close the request. No replacement was selected."
-	case missingTVAttention:
-		return errMissingTVRestricted.Error()
 	case "narration_search_accepted":
 		return "The library selected this recording and accepted its search."
 	case "narration_file_verified":

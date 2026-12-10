@@ -287,10 +287,16 @@ func (s *Service) RepairTVMatch(adminID, id int64, revision string) (*CreateResp
 	if err != nil {
 		return nil, err
 	}
-	if r.isMissingTV() && len(policy) != 0 {
-		return nil, errMissingTVRestricted
+	if r.isMissingTV() {
+		blocked, err := s.reviewTVProfile(r, policy, 0)
+		if err != nil {
+			return nil, err
+		}
+		if blocked != "" {
+			return nil, errProfileNotAllowed
+		}
 	}
-	r.tvProfilePinned = r.tvProfilePinned || len(policy) != 0
+	r.tvProfilePinned = r.checksTVProfile(policy)
 	// History keeps the original title, including any legacy display text.
 	repair, inserted, err := s.saveTVDelivery(r, p.IntendedTarget, p.RequiresApproval, id, adminID, policy)
 	if err != nil {

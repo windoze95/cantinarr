@@ -12,4 +12,4 @@ Retry grabs; verify imports.
 Book formats and narrations.
 Stuck alerts without AI.
 Save stays visible.
-Per-user movie and TV quality limits by library.
+Movie and TV quality limits by library, including Missing TV.

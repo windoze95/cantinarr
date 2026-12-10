@@ -14,14 +14,13 @@ import (
 const (
 	movieProfileAttention = "movie_profile_unavailable"
 	tvProfileAttention    = "tv_profile_unavailable"
-	missingTVAttention    = "missing_tv_profile_restricted"
+	missingTVAttention    = "missing_tv_profile_restricted" // legacy dispatch rows
 )
 
 var (
 	errProfileNotAllowed    = errors.New("the selected quality profile is not allowed or no longer exists in this library")
 	errProfilesUnreadable   = errors.New("could not read quality profiles for this library")
 	errProfilePolicyChanged = errors.New("request quality settings changed; refresh and try again")
-	errMissingTVRestricted  = errors.New("Missing TV is unavailable with quality profile restrictions in this library. You can request a library copy instead.")
 )
 
 type qualityProfilePolicy []int

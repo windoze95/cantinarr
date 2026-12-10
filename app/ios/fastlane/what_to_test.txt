@@ -40,4 +40,4 @@ Books: request both formats or add a missing format. Only that title should be t
 
 Edit Discover or Single sign-on. Check Save above the keyboard, scroll to its usual place, then undo the edit.
 
-Limit movie and TV profiles per requester and library. Switch Sonarr libraries in the picker, then remove a pending profile. Approval and retry should show Needs attention without a substitute. Missing TV is unavailable in restricted libraries.
+Limit quality by requester and library. Check the allowed picker and exact episodes in Missing TV and Follow selected seasons. Revoke a pending profile: approval and retry must not substitute. Restore it and retry; approval is still required.

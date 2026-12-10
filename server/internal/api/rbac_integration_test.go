@@ -429,6 +429,7 @@ type rbacRouterHarness struct {
 	requesterDeviceID string
 	adminToken        string
 	requesterToken    string
+	requestService    *requestsvc.Service
 }
 
 func newRBACRouterHarness(t *testing.T, withCodex bool) *rbacRouterHarness {
@@ -586,6 +587,7 @@ func newRBACRouterHarnessWithMetadata(t *testing.T, withCodex bool, metadata tmd
 		requesterDeviceID: requester.DeviceID,
 		adminToken:        admin.AccessToken,
 		requesterToken:    requester.AccessToken,
+		requestService:    requestService,
 	}
 }
 

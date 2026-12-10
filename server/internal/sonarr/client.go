@@ -83,6 +83,14 @@ type mutationGuard struct {
 type mutationGuardError struct{ cause error }
 
 func (e *mutationGuardError) Error() string { return e.cause.Error() }
+func (e *mutationGuardError) Unwrap() error { return e.cause }
+
+// IsMutationBlocked reports that a local guard rejected a write before it
+// reached Sonarr. A failed upstream response cannot prove this.
+func IsMutationBlocked(err error) bool {
+	var guard *mutationGuardError
+	return errors.As(err, &guard)
+}
 
 func (g mutationGuard) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -240,7 +248,7 @@ func (c *Client) doWith(client *http.Client, method, path string, body, out any)
 	if err != nil {
 		var guard *mutationGuardError
 		if errors.As(err, &guard) {
-			return guard.cause
+			return guard
 		}
 		// Transport errors embed the full request URL (and DNS failures repeat
 		// the hostname). These errors surface beyond admins — e.g. in request
@@ -498,7 +506,7 @@ func (c *Client) AddSeries(addReq *AddSeriesRequest) error {
 		// Host-free: this error reaches requesters through request failures.
 		var guard *mutationGuardError
 		if errors.As(err, &guard) {
-			return guard.cause
+			return guard
 		}
 		return fmt.Errorf("sonarr add series: %s", transporterr.Summarize(err))
 	}

@@ -115,7 +115,7 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 		if profileID != 0 {
 			r.qualityProfileID = profileID
 		}
-		r.tvProfilePinned = r.tvProfilePinned || (len(policy) != 0 && !r.isMissingTV())
+		r.tvProfilePinned = r.checksTVProfile(policy)
 		if err = s.applyTVApproval(tx, id, r, review); err != nil {
 			return nil, err
 		}

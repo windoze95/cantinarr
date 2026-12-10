@@ -12,6 +12,7 @@ import 'package:cantinarr/features/media_detail/ui/season_table.dart';
 import 'package:cantinarr/features/request/data/request_service.dart'
     hide RequestOptions;
 import 'package:cantinarr/features/request/logic/request_provider.dart';
+import 'package:cantinarr/features/request/ui/request_options_sheet.dart';
 
 /// The season picker must be request-capable only for users the server allows
 /// to choose seasons (can_choose_season). For everyone else the server ignores
@@ -84,7 +85,7 @@ void main() {
     testWidgets('season submit waits for destination confirmation: $confirm', (tester) async {
       final adapter = _Adapter();
       final n = notifier(adapter: adapter);
-      final confirmation = Completer<bool>();
+      final confirmation = Completer<RequestOptionsResult?>();
       await tester.pumpWidget(host(SeasonTable(seasons: seasons, notifier: n,
           confirmDestination: () => confirmation.future)));
       await tester.tap(find.text('All'));
@@ -96,11 +97,14 @@ void main() {
         n.instanceId = 'confirmed-library';
         n.state = const RequestState(hasStatus: true);
       }
-      confirmation.complete(confirm);
+      confirmation.complete(
+        confirm ? const RequestOptionsResult(qualityProfileId: 7) : null,
+      );
       await tester.pumpAndSettle();
       if (confirm) {
         expect(adapter.posts.single['instance_id'], 'confirmed-library');
         expect(adapter.posts.single['seasons'], [1, 2]);
+        expect(adapter.posts.single['quality_profile_id'], 7);
       } else {
         expect(adapter.posts, isEmpty);
       }
@@ -114,7 +118,7 @@ void main() {
         confirmDestination: () async {
           n.instanceId = 'covered-library';
           n.state = const RequestState(hasStatus: true, status: RequestStatus.available);
-          return true;
+           return const RequestOptionsResult();
         })));
     await tester.tap(find.text('All'));
     await tester.pump();
