@@ -450,6 +450,8 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings", requestHandler.UpdateUserSettings)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings/radarr/{instanceID}/profiles", requestHandler.GetMovieProfileSettings)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings/radarr/{instanceID}/profiles", requestHandler.UpdateMovieProfileSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings/sonarr/{instanceID}/profiles", requestHandler.GetTVProfileSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings/sonarr/{instanceID}/profiles", requestHandler.UpdateTVProfileSettings)
 
 			// AI remediation: issue queue + dismissal + global settings (Wave 1).
 			r.With(auth.RequirePermission(auth.PermissionRemediationManage)).Get("/issues", remediationHandler.ListAdmin)

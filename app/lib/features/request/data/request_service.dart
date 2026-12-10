@@ -800,12 +800,14 @@ class RequestOptions {
   final bool canChooseQuality;
   final String defaultSeasonScope;
   final List<QualityProfileOption> qualityProfiles;
+  final bool tvProfileRestricted;
 
   const RequestOptions({
     required this.canChooseSeason,
     required this.canChooseQuality,
     required this.defaultSeasonScope,
     required this.qualityProfiles,
+    this.tvProfileRestricted = false,
   });
 
   bool get hasChoices =>
@@ -814,6 +816,7 @@ class RequestOptions {
   factory RequestOptions.fromJson(Map<String, dynamic> json) => RequestOptions(
         canChooseSeason: json['can_choose_season'] as bool? ?? false,
         canChooseQuality: json['can_choose_quality'] as bool? ?? false,
+        tvProfileRestricted: json['tv_profile_restricted'] == true,
         defaultSeasonScope:
             json['default_season_scope'] as String? ?? SeasonScope.all,
         qualityProfiles: ((json['quality_profiles'] as List?) ?? const [])

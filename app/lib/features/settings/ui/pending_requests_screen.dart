@@ -103,8 +103,8 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     PendingRequestItem item,
     BookApprovalResult result,
   ) {
-    if (result.movieProfileBlocked) {
-      return context.l10n.settingsMovieProfileNeedsAttention;
+    if (result.profileBlockCode case final code?) {
+      return _profileAttentionMessage(context, code);
     }
     if (!item.isBook)
       return context.l10n
@@ -203,7 +203,7 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     }
     // Books and music resolve deterministic profile/root settings at add
     // time, so their approvals carry no quality choice.
-    final profiles = item.isBook || item.isMusic || item.movieProfileRestricted
+    final profiles = item.isBook || item.isMusic || item.profileRestricted
         ? const <QualityProfile>[]
         : (item.isTv ? admin.sonarrProfiles : admin.radarrProfiles);
 
@@ -312,8 +312,10 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
                         ),
                       ),
                     ],
-                  ] else if (item.movieProfileRestricted)
-                    Text(context.l10n.settingsMovieKeepSavedProfile)
+                  ] else if (item.profileRestricted)
+                    Text(item.isTv
+                        ? context.l10n.settingsTvKeepSavedProfile
+                        : context.l10n.settingsMovieKeepSavedProfile)
                   else ...[
                     Text(
                       context.l10n.settingsQualityProfile,
@@ -377,7 +379,7 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
         seasonScope: item.isTv && item.requestScope == null
             ? (chosenScope == _keepRequestedScope ? null : chosenScope)
             : null,
-        qualityProfileId: item.isBook || item.isMusic || item.movieProfileRestricted
+        qualityProfileId: item.isBook || item.isMusic || item.profileRestricted
             ? null
             : chosenProfile,
       );
@@ -396,9 +398,9 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     }
   }
 
-  Future<void> _retryMovieProfile(int id) async {
+  Future<void> _retryRequestProfile(int id) async {
     try {
-      await _service.retryMovieProfile(id);
+      await _service.retryRequestProfile(id);
       if (mounted) await _load();
     } catch (e) {
       if (!mounted) return;
@@ -533,8 +535,8 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
           item: item,
           onApprove: () => _approve(item),
           onDeny: () => _deny(item),
-          onWait: item.isMovieProfileBlocked
-              ? () => _retryMovieProfile(item.id)
+          onWait: item.profileBlockCode != null
+              ? () => _retryRequestProfile(item.id)
               : () => _wait(item),
         ));
       }
@@ -789,6 +791,14 @@ class _WaitingTile extends StatelessWidget {
   }
 }
 
+String _profileAttentionMessage(BuildContext context, String code) =>
+    switch (code) {
+      'missing_tv_profile_restricted' =>
+        context.l10n.settingsMissingTvProfileRestricted,
+      'tv_profile_unavailable' => context.l10n.settingsTvProfileNeedsAttention,
+      _ => context.l10n.settingsMovieProfileNeedsAttention,
+    };
+
 Widget _waitingChip(String label) {
   return Container(
     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -896,11 +906,11 @@ class _PendingTile extends StatelessWidget {
                 requestId: item.id,
                 progressOnly: true),
           ],
-          if (item.isMovieProfileBlocked) ...[
+          if (item.profileBlockCode case final code?) ...[
             const SizedBox(height: 4),
             Text(context.l10n.settingsNeedsAttention,
                 style: const TextStyle(color: AppTheme.requested)),
-            Text(context.l10n.settingsMovieProfileNeedsAttention),
+            Text(_profileAttentionMessage(context, code)),
           ],
           if (item.addFailure case final failure?) ...[
             const SizedBox(height: 4),
@@ -967,7 +977,7 @@ class _PendingTile extends StatelessWidget {
           // spot if the author has landed since.
           if (item.isCatalogRetired)
             const SizedBox.shrink()
-           else if (item.isImportWait || item.isMovieProfileBlocked)
+          else if (item.isImportWait || item.profileBlockCode != null)
             IconButton(
               icon: const Icon(Icons.replay),
               color: AppTheme.requested,

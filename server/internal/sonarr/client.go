@@ -79,27 +79,33 @@ type mutationGuard struct {
 	check func() error
 }
 
+// Keep local guard decisions distinguishable from upstream transport errors.
+type mutationGuardError struct{ cause error }
+
+func (e *mutationGuardError) Error() string { return e.cause.Error() }
+
 func (g mutationGuard) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if err := g.check(); err != nil {
-			return nil, err
+			return nil, &mutationGuardError{cause: err}
 		}
 	}
 	return g.base.RoundTrip(r)
 }
 
 type Series struct {
-	ID            int           `json:"id"`
-	Title         string        `json:"title"`
-	TvdbID        int           `json:"tvdbId"`
-	TmdbID        int           `json:"tmdbId"`
-	Certification string        `json:"certification"`
-	Genres        []string      `json:"genres"`
-	Year          int           `json:"year"`
-	Overview      string        `json:"overview,omitempty"`
-	FirstAired    string        `json:"firstAired,omitempty"`
-	ImdbID        string        `json:"imdbId,omitempty"`
-	Images        []SeriesImage `json:"images,omitempty"`
+	ID               int           `json:"id"`
+	Title            string        `json:"title"`
+	TvdbID           int           `json:"tvdbId"`
+	QualityProfileID int           `json:"qualityProfileId"`
+	TmdbID           int           `json:"tmdbId"`
+	Certification    string        `json:"certification"`
+	Genres           []string      `json:"genres"`
+	Year             int           `json:"year"`
+	Overview         string        `json:"overview,omitempty"`
+	FirstAired       string        `json:"firstAired,omitempty"`
+	ImdbID           string        `json:"imdbId,omitempty"`
+	Images           []SeriesImage `json:"images,omitempty"`
 	// Sonarr clears addOptions only after its initial refresh and post-add
 	// monitoring have finished. Episode-only corrections wait for that fence.
 	AddOptions json.RawMessage `json:"addOptions"`
@@ -232,6 +238,10 @@ func (c *Client) doWith(client *http.Client, method, path string, body, out any)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		var guard *mutationGuardError
+		if errors.As(err, &guard) {
+			return guard.cause
+		}
 		// Transport errors embed the full request URL (and DNS failures repeat
 		// the hostname). These errors surface beyond admins — e.g. in request
 		// failures — so summarize them host-free like the status branch below.
@@ -486,6 +496,10 @@ func (c *Client) AddSeries(addReq *AddSeriesRequest) error {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		// Host-free: this error reaches requesters through request failures.
+		var guard *mutationGuardError
+		if errors.As(err, &guard) {
+			return guard.cause
+		}
 		return fmt.Errorf("sonarr add series: %s", transporterr.Summarize(err))
 	}
 	defer resp.Body.Close()

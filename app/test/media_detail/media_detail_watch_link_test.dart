@@ -60,6 +60,7 @@ void main() {
     int watchStatus = 200,
     MediaAppLauncher? launcher,
     Map<String, dynamic>? availability,
+    Map<String, dynamic> requestOptions = const {},
   }) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -87,6 +88,7 @@ void main() {
       availability: availability,
       links: links,
       watchStatus: watchStatus,
+      requestOptions: requestOptions,
     );
     final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
       ..httpClientAdapter = adapter;
@@ -129,6 +131,39 @@ void main() {
     expect(find.text('Available'), findsOneWidget);
     expect(adapter.watchRequests, isEmpty);
     expect(find.textContaining('Watch on'), findsNothing);
+  });
+
+  testWidgets('restricted TV can explicitly request a copy when nothing is available',
+      (tester) async {
+    final adapter = await pumpDetail(
+      tester,
+      status: 'unavailable',
+      links: [],
+      mediaType: MediaType.tv,
+      availability: {'status': 'unavailable', 'status_known': true},
+      requestOptions: {
+        'tv_profile_restricted': true,
+        'can_choose_quality': true,
+        'quality_profiles': [
+          {'id': 7, 'name': '720p'},
+        ],
+      },
+    );
+    expect(find.textContaining('Missing TV is unavailable'), findsOneWidget);
+    expect(find.text('Follow seasons'), findsNothing);
+    final copy = find.text('Request in library');
+    await tester.ensureVisible(copy);
+    await tester.tap(copy);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DropdownButtonFormField<int?>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('720p'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Request').last);
+    await tester.pumpAndSettle();
+    expect(adapter.submissions.single, containsPair('request_mode', 'library_copy'));
+    expect(adapter.submissions.single, containsPair('instance_id', 'sonarr-main'));
+    expect(adapter.submissions.single, containsPair('quality_profile_id', 7));
   });
 
   for (final server in [_plex, _jellyfin, _emby]) {
@@ -558,12 +593,15 @@ class _JsonAdapter implements HttpClientAdapter {
   final List<Map<String, dynamic>> links;
   final int watchStatus;
   final List<Uri> watchRequests = [];
+  final Map<String, dynamic> requestOptions;
+  final List<Map<String, dynamic>> submissions = [];
 
   _JsonAdapter({
     required this.status,
     this.availability,
     required this.links,
     required this.watchStatus,
+    required this.requestOptions,
   });
 
   @override
@@ -582,6 +620,12 @@ class _JsonAdapter implements HttpClientAdapter {
       if (code != 200) body = {'error': 'temporarily unavailable'};
     } else if (path.endsWith('/status')) {
       body = {'status': status, 'seasons': <dynamic>[], if (availability != null) 'availability': availability};
+    } else if (path == '/api/requests/options') {
+      body = requestOptions;
+    } else if (path == '/api/requests' && options.method == 'POST') {
+      final bytes = await requestStream!.expand((chunk) => chunk).toList();
+      submissions.add(jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>);
+      body = {'status': 'requested'};
     } else if (path.endsWith('/recommendations') || path.endsWith('/similar')) {
       body = {'results': <dynamic>[]};
     } else if (path.contains('/api/media/tv/')) {

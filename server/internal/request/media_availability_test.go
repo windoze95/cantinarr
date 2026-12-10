@@ -376,6 +376,62 @@ func followMissingTV(t *testing.T, s *Service) {
 	}
 	s.SweepTVFollows(context.Background())
 }
+
+func TestTVProfilePolicyBlocksSavedMissingTV(t *testing.T) {
+	t.Run("pending approval and retry", func(t *testing.T) {
+		s, uid, f, _ := newMissingTVFixture(t)
+		requireApproval(t, s)
+		pending := createMissingTV(t, s, uid)
+		admin := movieProfileUser(t, s, "missing-tv-admin", "admin")
+		if err := s.setProfileSettings(admin, uid, pending.InstanceID, "sonarr", sonarrProfilePolicies, []int{7}); err != nil {
+			t.Fatal(err)
+		}
+		for _, action := range []func() (*CreateResponse, error){
+			func() (*CreateResponse, error) { return s.ApproveRequest(admin, pending.RequestID, nil) },
+			func() (*CreateResponse, error) {
+				return s.DeliveryAction(context.Background(), uid, pending.RequestID, "retry", "")
+			},
+		} {
+			out, err := action()
+			if err != nil || len(out.Delivery) != 1 || out.Delivery[0].Code != missingTVAttention {
+				t.Fatalf("saved Missing TV was not blocked: %+v, %v", out, err)
+			}
+		}
+		if len(f.adds)+len(f.monitorWrites)+len(f.commands) != 0 {
+			t.Fatal("a blocked approval or retry wrote to Sonarr")
+		}
+		if err := s.setProfileSettings(admin, uid, pending.InstanceID, "sonarr", sonarrProfilePolicies, nil); err != nil {
+			t.Fatal(err)
+		}
+		out, err := s.DeliveryAction(context.Background(), uid, pending.RequestID, "retry", "")
+		if err != nil || len(out.Delivery) != 1 || out.Delivery[0].State != "approval" {
+			t.Fatalf("retry lost the approval gate: %+v, %v", out, err)
+		}
+	})
+
+	t.Run("active follower", func(t *testing.T) {
+		s, uid, f, _ := newMissingTVFixture(t)
+		active := createMissingTV(t, s, uid)
+		retryMissingTV(t, s)
+		admin := movieProfileUser(t, s, "missing-tv-admin", "admin")
+		if err := s.setProfileSettings(admin, uid, active.InstanceID, "sonarr", sonarrProfilePolicies, []int{7}); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.count++
+		writes := len(f.adds) + len(f.monitorWrites) + len(f.commands)
+		f.mu.Unlock()
+		followMissingTV(t, s)
+		if len(f.adds)+len(f.monitorWrites)+len(f.commands) != writes {
+			t.Fatal("a restricted follower added, monitored, or searched Sonarr")
+		}
+		var state, code string
+		if err := s.db.QueryRow(`SELECT state,pause_code FROM request_tv_follows WHERE request_id=?`, active.RequestID).Scan(&state, &code); err != nil || state != "paused" || code != missingTVAttention {
+			t.Fatalf("follower = %q %q, %v", state, code, err)
+		}
+	})
+}
+
 func TestMissingTVExactEpisodesAndDurableFollow(t *testing.T) {
 	s, uid, f, source := newMissingTVFixture(t)
 	out := createMissingTV(t, s, uid)

@@ -60,15 +60,15 @@ func (s *Service) createMovieRequest(r *resolvedRequest, approval bool, explicit
 			r.title = existing.Title
 		}
 	}
-	var policy movieProfilePolicy
+	var policy qualityProfilePolicy
 	if !free && client != nil {
-		policy, err = readMovieProfilePolicy(s.db, r.userID, initialInstance)
+		policy, err = radarrProfilePolicies.read(s.db, r.userID, initialInstance)
 		if err != nil {
 			return nil, err
 		}
 		if len(policy) != 0 {
 			if explicitProfile != 0 && !canChoose {
-				return nil, errMovieProfileNotAllowed
+				return nil, errProfileNotAllowed
 			}
 			profiles, err := readLiveMovieProfiles(client)
 			if err != nil {
@@ -202,7 +202,7 @@ func (s *Service) dispatchMovie(ctx context.Context, id int64, token string, r *
 		}
 		return nil
 	}
-	r.beforeMovieMutation = func(profileID int, policy movieProfilePolicy) error {
+	r.beforeMovieMutation = func(profileID int, policy qualityProfilePolicy) error {
 		if _, _, err := s.resolveRadarr(r.userID, r.instanceID); err != nil {
 			return err
 		}
@@ -213,16 +213,16 @@ func (s *Service) dispatchMovie(ctx context.Context, id int64, token string, r *
 			return err
 		}
 		return s.startDeliveryChecked(ctx, id, "", token, func(tx *sql.Tx) error {
-			current, err := readMovieProfilePolicy(tx, r.userID, r.instanceID)
+			current, err := radarrProfilePolicies.read(tx, r.userID, r.instanceID)
 			if err != nil {
 				return err
 			}
 			if !current.allows(profileID) || !current.allows(r.qualityProfileID) {
-				return errMovieProfileNotAllowed
+				return errProfileNotAllowed
 			}
 			if len(current) != 0 && len(policy) == 0 {
 				// This attempt didn't validate the saved ID against live Radarr.
-				return errMovieProfilePolicyChanged
+				return errProfilePolicyChanged
 			}
 			return nil
 		})
@@ -244,7 +244,7 @@ func (s *Service) dispatchMovie(ctx context.Context, id int64, token string, r *
 		switch {
 		case errors.Is(err, errMovieCovered):
 			s.finishDelivery(id, "", token, "complete", StatusAvailable, nil)
-		case errors.Is(err, errMovieProfileNotAllowed):
+		case errors.Is(err, errProfileNotAllowed):
 			s.finishDelivery(id, "", token, "attention", movieProfileAttention, nil)
 		default:
 			s.finishDelivery(id, "", token, "retry", "library_unavailable", err)

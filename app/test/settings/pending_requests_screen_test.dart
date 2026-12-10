@@ -292,6 +292,56 @@ void main() {
     expect(adapter.approvalBodies.single, isEmpty);
   });
 
+  testWidgets('approval of a removed TV profile shows attention and retries',
+      (tester) async {
+    final row = <String, dynamic>{
+      'id': 7,
+      'media_type': 'tv',
+      'title': 'Saved series',
+      'instance_name': 'TV HD',
+      'season_scope': '[1]',
+      'tv_profile_restricted': true,
+      'quality_profile_id': 8,
+      'delivery': [{'state': 'approval'}],
+    };
+    const blocked = [
+      {'state': 'attention', 'code': 'tv_profile_unavailable'}
+    ];
+    final adapter = _ApprovalsAdapter(pending: [row],
+        approvalResponse: const {'status': 'pending', 'delivery': blocked});
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(_FakeAuthNotifier.new),
+      backendClientProvider.overrideWithValue(
+          Dio(BaseOptions(baseUrl: 'http://localhost'))
+            ..httpClientAdapter = adapter),
+      realtimeEventsProvider.overrideWithValue(const Stream<WsEvent>.empty()),
+    ], child: const MaterialApp(home: PendingRequestsScreen())));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Approve'));
+    await tester.pumpAndSettle();
+    expect(find.text('This request will use the saved TV quality profile.'),
+        findsOneWidget);
+    expect(find.byType(DropdownButtonFormField<int?>), findsNothing);
+    row['delivery'] = blocked;
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Approve'));
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.single, isEmpty);
+    expect(find.text('Needs attention'), findsOneWidget);
+    expect(find.byTooltip('Approve'), findsNothing);
+
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(adapter.deliveryActions.single, {'action': 'retry'});
+    expect(find.text('Needs attention'), findsOneWidget);
+
+    row['delivery'] = [{'state': 'approval'}];
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(find.text('Needs attention'), findsNothing);
+    expect(find.byTooltip('Approve'), findsOneWidget);
+    expect(adapter.approvalBodies, hasLength(1));
+  });
+
   testWidgets('saved delivery shows its actual blocker without a waiting claim',
       (tester) async {
     const message =

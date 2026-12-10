@@ -455,9 +455,9 @@ func requestErrorStatus(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, ErrTVMatchStale):
 		return http.StatusConflict
-	case errors.Is(err, errMovieProfileNotAllowed), errors.Is(err, errMovieProfilePolicyChanged):
+	case errors.Is(err, errProfileNotAllowed), errors.Is(err, errProfilePolicyChanged), errors.Is(err, errMissingTVRestricted):
 		return http.StatusConflict
-	case errors.Is(err, errMovieProfilesUnreadable):
+	case errors.Is(err, errProfilesUnreadable):
 		return http.StatusServiceUnavailable
 	case errors.Is(err, ErrChaptarrInstanceForbidden), errors.Is(err, ErrLidarrInstanceForbidden), errors.Is(err, ErrArrInstanceForbidden):
 		return http.StatusForbidden
@@ -667,18 +667,27 @@ func (h *Handler) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct {
 		UserSettingsDTO
 		RadarrProfileRestrictions bool `json:"radarr_profile_restrictions"`
-	}{dto, true})
+		SonarrProfileRestrictions bool `json:"sonarr_profile_restrictions"`
+	}{dto, true, true})
 }
 
 func (h *Handler) GetMovieProfileSettings(w http.ResponseWriter, r *http.Request) {
-	h.movieProfileSettings(w, r, false)
+	h.profileSettings(w, r, "radarr", radarrProfilePolicies, false)
 }
 
 func (h *Handler) UpdateMovieProfileSettings(w http.ResponseWriter, r *http.Request) {
-	h.movieProfileSettings(w, r, true)
+	h.profileSettings(w, r, "radarr", radarrProfilePolicies, true)
 }
 
-func (h *Handler) movieProfileSettings(w http.ResponseWriter, r *http.Request, update bool) {
+func (h *Handler) GetTVProfileSettings(w http.ResponseWriter, r *http.Request) {
+	h.profileSettings(w, r, "sonarr", sonarrProfilePolicies, false)
+}
+
+func (h *Handler) UpdateTVProfileSettings(w http.ResponseWriter, r *http.Request) {
+	h.profileSettings(w, r, "sonarr", sonarrProfilePolicies, true)
+}
+
+func (h *Handler) profileSettings(w http.ResponseWriter, r *http.Request, serviceType string, table profilePolicyTable, update bool) {
 	claims := auth.GetClaims(r.Context())
 	if claims == nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
@@ -690,7 +699,7 @@ func (h *Handler) movieProfileSettings(w http.ResponseWriter, r *http.Request, u
 		return
 	}
 	instanceID := chi.URLParam(r, "instanceID")
-	var view *movieProfileSettings
+	var view *qualityProfileSettings
 	if update {
 		var body struct {
 			AllowedProfileIDs *[]int `json:"allowed_profile_ids"`
@@ -699,15 +708,15 @@ func (h *Handler) movieProfileSettings(w http.ResponseWriter, r *http.Request, u
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "allowed_profile_ids must be an array"})
 			return
 		}
-		err = h.service.setMovieProfileSettings(claims.UserID, userID, instanceID, *body.AllowedProfileIDs)
+		err = h.service.setProfileSettings(claims.UserID, userID, instanceID, serviceType, table, *body.AllowedProfileIDs)
 	} else {
-		view, err = h.service.getMovieProfileSettings(claims.UserID, userID, instanceID)
+		view, err = h.service.getProfileSettings(claims.UserID, userID, instanceID, serviceType, table)
 	}
 	if err != nil {
 		status := requestErrorStatus(err)
 		message := err.Error()
 		if status == http.StatusInternalServerError {
-			message = "could not load or save movie quality settings"
+			message = "could not load or save request quality settings"
 		}
 		writeJSON(w, status, map[string]string{"error": message})
 		return

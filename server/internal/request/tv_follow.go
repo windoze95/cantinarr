@@ -32,6 +32,15 @@ func (s *Service) prepareMissingTV(r *resolvedRequest, target *TVRequestTarget, 
 	if !result.Enabled {
 		return nil
 	}
+	if r.newSubmission {
+		policy, err := sonarrProfilePolicies.read(s.db, r.userID, r.instanceID)
+		if err != nil {
+			return err
+		}
+		if len(policy) != 0 {
+			return errMissingTVRestricted
+		}
+	}
 	all, err := s.canonicalFollowEpisodes(r.tmdbID, target.SourceSeasons)
 	if err != nil {
 		return err
@@ -229,6 +238,18 @@ func (s *Service) followGuard(ctx context.Context, id int64, r *resolvedRequest,
 	if current.Revision != target.Match.Revision {
 		s.pauseTVFollow(id, "The TV match changed. Review the match before following again.")
 		return ErrTVMatchStale
+	}
+	policy, err := sonarrProfilePolicies.read(s.db, r.userID, r.instanceID)
+	if err != nil {
+		return err
+	}
+	if len(policy) != 0 {
+		// Initial delivery can retry if the policy is cleared. An established
+		// follower is paused for review before any more Sonarr writes.
+		if len(initial) == 0 {
+			s.pauseTVFollowCode(id, missingTVAttention, "Following is paused because quality profile restrictions now apply in this library.")
+		}
+		return errMissingTVRestricted
 	}
 	return nil
 }

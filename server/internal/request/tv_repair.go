@@ -80,9 +80,6 @@ func (s *Service) reviewTVApproval(id int64, r *resolvedRequest, override *Decis
 		r.seasonNumbers = normalizeSeasonNumbers(override.Seasons)
 		r.seasonScope = encodeSeasonNumbers(r.seasonNumbers)
 	}
-	if override.QualityProfileID != 0 {
-		r.qualityProfileID = override.QualityProfileID
-	}
 	if override.SeasonScope == "" && len(override.Seasons) == 0 {
 		return &tvApproval{target, target}, nil
 	}
@@ -141,7 +138,7 @@ func (s *Service) applyTVApproval(tx *sql.Tx, id int64, r *resolvedRequest, revi
 	if _, err = s.Quotas.Accept(tx, r.userID, units); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`UPDATE request_log SET season_scope=?,quality_profile_id=? WHERE id=?`, r.seasonScope, sqlNullInt(r.qualityProfileID), id)
+	_, err = tx.Exec(`UPDATE request_log SET season_scope=?,quality_profile_id=?,tv_profile_pinned=? WHERE id=?`, r.seasonScope, sqlNullInt(r.qualityProfileID), r.tvProfilePinned, id)
 	return err
 }
 
@@ -286,8 +283,16 @@ func (s *Service) RepairTVMatch(adminID, id int64, revision string) (*CreateResp
 		return nil, err
 	}
 	r.tvdbID = p.IntendedTarget.Match.TVDBID
+	policy, err := sonarrProfilePolicies.read(s.db, r.userID, r.instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if r.isMissingTV() && len(policy) != 0 {
+		return nil, errMissingTVRestricted
+	}
+	r.tvProfilePinned = r.tvProfilePinned || len(policy) != 0
 	// History keeps the original title, including any legacy display text.
-	repair, inserted, err := s.saveTVDelivery(r, p.IntendedTarget, p.RequiresApproval, id, adminID)
+	repair, inserted, err := s.saveTVDelivery(r, p.IntendedTarget, p.RequiresApproval, id, adminID, policy)
 	if err != nil {
 		return nil, err
 	}

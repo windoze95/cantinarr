@@ -186,8 +186,11 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
     if (_needsSetup || _missingSelectedLibrary) return;
     _checkStatus();
     if (widget.mediaType == MediaType.tv) {
-      _requestNotifier.fetchOptions().then((opts) {
-        if (mounted && opts != null) setState(() => _requestOptions = opts);
+      final library = _effectiveLibraryId;
+      _requestNotifier.fetchOptions(libraryId: library).then((opts) {
+        if (mounted && library == _effectiveLibraryId) {
+          setState(() => _requestOptions = opts);
+        }
       });
     }
   }
@@ -352,9 +355,12 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
   /// refreshes what depends on it.
   void _selectLibrary(String? libraryId) {
     if (_selectedLibraryId == libraryId) return;
-    setState(() => _selectedLibraryId = libraryId);
+    setState(() {
+      _selectedLibraryId = libraryId;
+      _requestOptions = null;
+    });
     _requestNotifier.instanceId = libraryId;
-    _checkStatus();
+    _loadRequestState();
     _resolveArrLink();
     _loadMyOpenReport();
   }
@@ -618,6 +624,10 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
                                                     true)
                                               MediaAvailabilityPanel(
                                                 notifier: _requestNotifier,
+                                                tvProfileRestricted:
+                                                    _requestOptions
+                                                            ?.tvProfileRestricted ==
+                                                        true,
                                                 onFollow: widget.mediaType ==
                                                             MediaType.tv &&
                                                         _canChooseSeasons &&
@@ -1152,6 +1162,9 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
       return;
     }
     final preferredLibrary = _librarySeries?.libraryId ??
+        (libraryCopy && widget.mediaType == MediaType.tv
+            ? _selectedLibraryId
+            : null) ??
         defaultRequestLibrary(
             ref.read(authProvider).valueOrNull?.connection, _serviceType);
     final options =
@@ -1251,6 +1264,18 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
         if (!mounted || !_requestNotifier.state.hasStatus) return;
       }
     }
+    final usesMediaAvailability = ref
+            .read(authProvider)
+            .valueOrNull
+            ?.connection
+            ?.mediaLibraryAvailability ==
+        true;
+    if (!libraryCopy &&
+        usesMediaAvailability &&
+        _requestOptions?.tvProfileRestricted == true) {
+      _showMissingTvRestriction();
+      return;
+    }
     final accepted = await _requestNotifier.request(
       title: title,
       tvdbId: tvdbId,
@@ -1258,14 +1283,7 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
       qualityProfileId: qualityProfileId,
       requestMode: libraryCopy
           ? 'library_copy'
-          : ref
-                      .read(authProvider)
-                      .valueOrNull
-                      ?.connection
-                      ?.mediaLibraryAvailability ==
-                  true
-              ? 'missing'
-              : null,
+          : (usesMediaAvailability ? 'missing' : null),
     );
     if (!mounted) return;
     final quotaMessage = _requestNotifier.state.quotaMessage;
@@ -1280,6 +1298,10 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
 
   Future<void> _followSeasons() async {
     if (!await _confirmSeasonDestination() || !mounted) return;
+    if (_requestOptions?.tvProfileRestricted == true) {
+      _showMissingTvRestriction();
+      return;
+    }
     final seasons = await showDialog<List<int>>(
         context: context,
         builder: (_) =>
@@ -1296,6 +1318,11 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
     if (message != null)
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(browseLabel(context, message))));
+  }
+
+  void _showMissingTvRestriction() {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(context.l10n.settingsMissingTvProfileRestricted)));
   }
 
   Future<bool> _confirmSeasonDestination() async {

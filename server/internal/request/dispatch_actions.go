@@ -31,9 +31,12 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 		return nil, err
 	}
 	var review *tvApproval
-	var moviePolicy movieProfilePolicy
+	var policy qualityProfilePolicy
 	var profileID int
-	var profileBlocked bool
+	var blockedCode string
+	if override != nil {
+		profileID = override.QualityProfileID
+	}
 	if r.mediaType == "movie" {
 		client, instanceID, e := s.resolveRadarr(adminID, r.instanceID)
 		if e != nil {
@@ -43,21 +46,28 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 			return nil, fmt.Errorf("radarr is not configured")
 		}
 		r.instanceID = instanceID
-		moviePolicy, err = readMovieProfilePolicy(s.db, r.userID, instanceID)
+		policy, err = radarrProfilePolicies.read(s.db, r.userID, instanceID)
 		if err != nil {
 			return nil, err
 		}
-		if override != nil {
-			profileID = override.QualityProfileID
-		}
-		profileID, profileBlocked, err = checkSavedMovieProfile(client, r, moviePolicy, profileID)
+		var blocked bool
+		profileID, blocked, err = checkSavedMovieProfile(client, r, policy, profileID)
 		if err != nil {
 			return nil, err
+		}
+		if blocked {
+			blockedCode = movieProfileAttention
 		}
 	}
 	if r.mediaType == "tv" {
-		if review, err = s.reviewTVApproval(id, r, override); err != nil {
+		policy, blockedCode, err = s.readTVProfileDecision(r, profileID)
+		if err != nil {
 			return nil, err
+		}
+		if blockedCode == "" {
+			if review, err = s.reviewTVApproval(id, r, override); err != nil {
+				return nil, err
+			}
 		}
 	}
 	tx, err := s.beginRequest(r.userID, r.authority)
@@ -72,12 +82,18 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 	if role != "admin" {
 		return nil, ErrTVMatchAdmin
 	}
-	if r.mediaType == "movie" {
-		if err = moviePolicy.checkSnapshot(tx, r); err != nil {
+	if r.mediaType == "movie" || r.mediaType == "tv" {
+		if err = policy.checkSnapshot(tx, r); err != nil {
 			return nil, err
 		}
-		if profileBlocked {
-			if _, err = tx.Exec(`UPDATE request_dispatch SET state='attention',code=?,message='' WHERE request_id=? AND state='approval'`, movieProfileAttention, id); err != nil {
+		if r.mediaType == "tv" {
+			if err = checkTVProfileSnapshot(tx, id, r); err != nil {
+				return nil, err
+			}
+		}
+		if blockedCode != "" {
+			if _, err = tx.Exec(`UPDATE request_dispatch SET state='attention',code=?,message='' WHERE request_id=? AND state IN ('approval','attention')
+				AND EXISTS(SELECT 1 FROM request_log WHERE id=? AND status='pending' AND park_reason IS NULL)`, blockedCode, id, id); err != nil {
 				return nil, err
 			}
 			if err = tx.Commit(); err != nil {
@@ -96,12 +112,16 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 		return nil, fmt.Errorf("this request is not waiting for approval")
 	}
 	if review != nil {
+		if profileID != 0 {
+			r.qualityProfileID = profileID
+		}
+		r.tvProfilePinned = r.tvProfilePinned || (len(policy) != 0 && !r.isMissingTV())
 		if err = s.applyTVApproval(tx, id, r, review); err != nil {
 			return nil, err
 		}
 	}
 	if r.mediaType == "movie" && profileID != 0 {
-		if _, err = tx.Exec(`UPDATE request_log SET quality_profile_id=?,movie_profile_pinned=? WHERE id=?`, profileID, r.movieProfilePinned || len(moviePolicy) != 0, id); err != nil {
+		if _, err = tx.Exec(`UPDATE request_log SET quality_profile_id=?,movie_profile_pinned=? WHERE id=?`, profileID, r.movieProfilePinned || len(policy) != 0, id); err != nil {
 			return nil, err
 		}
 	}
@@ -111,7 +131,7 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 		}
 	}
 	if _, err = tx.Exec(`UPDATE request_dispatch SET state='queued',next_attempt_at=0,message='',code=CASE WHEN state='attention' THEN '' ELSE code END WHERE request_id=?
-		AND (state='approval' OR (? AND state='attention' AND code=?))`, id, r.mediaType == "movie", movieProfileAttention); err != nil {
+		AND (state='approval' OR (state='attention' AND code IN (?,?,?)))`, id, movieProfileAttention, tvProfileAttention, missingTVAttention); err != nil {
 		return nil, err
 	}
 	if r.mediaType == "music" {
@@ -209,22 +229,34 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 	if _, err = s.deliveryInstance(userID, r.mediaType, r.instanceID); err != nil {
 		return nil, err
 	}
-	var moviePolicy movieProfilePolicy
-	var profileBlocked bool
+	var policy qualityProfilePolicy
+	var blockedCode string
 	if r.mediaType == "movie" {
-		moviePolicy, err = readMovieProfilePolicy(s.db, r.userID, r.instanceID)
+		policy, err = radarrProfilePolicies.read(s.db, r.userID, r.instanceID)
 		if err != nil {
 			return nil, err
 		}
-		if len(moviePolicy) != 0 || r.movieProfilePinned {
+		if len(policy) != 0 || r.movieProfilePinned {
 			client, _, err := s.resolveRadarr(r.userID, r.instanceID)
 			if err != nil {
 				return nil, err
 			}
-			_, profileBlocked, err = checkSavedMovieProfile(client, r, moviePolicy, 0)
+			_, blocked, err := checkSavedMovieProfile(client, r, policy, 0)
 			if err != nil {
 				return nil, err
 			}
+			if blocked {
+				blockedCode = movieProfileAttention
+			}
+		}
+	}
+	if r.mediaType == "tv" {
+		if _, err = s.deliveryInstance(r.userID, r.mediaType, r.instanceID); err != nil {
+			return nil, err
+		}
+		policy, blockedCode, err = s.readTVProfileDecision(r, 0)
+		if err != nil {
+			return nil, err
 		}
 	}
 	tx, err := requestquota.Begin(s.db)
@@ -239,12 +271,18 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 	if processing > 0 {
 		return nil, fmt.Errorf("delivery is in progress; refresh before changing this request")
 	}
-	if r.mediaType == "movie" {
-		if err = moviePolicy.checkSnapshot(tx, r); err != nil {
+	if r.mediaType == "movie" || r.mediaType == "tv" {
+		if err = policy.checkSnapshot(tx, r); err != nil {
 			return nil, err
 		}
-		if profileBlocked {
-			if _, err = tx.Exec(`UPDATE request_dispatch SET state='attention',code=?,message='',next_attempt_at=0 WHERE request_id=? AND state IN ('approval','queued','retry','attention')`, movieProfileAttention, id); err != nil {
+		if r.mediaType == "tv" {
+			if err = checkTVProfileSnapshot(tx, id, r); err != nil {
+				return nil, err
+			}
+		}
+		if blockedCode != "" {
+			if _, err = tx.Exec(`UPDATE request_dispatch SET state='attention',code=?,message='',next_attempt_at=0 WHERE request_id=? AND state IN ('approval','queued','retry','attention')
+				AND EXISTS(SELECT 1 FROM request_log WHERE id=? AND status='pending')`, blockedCode, id, id); err != nil {
 				return nil, err
 			}
 			if err = tx.Commit(); err != nil {

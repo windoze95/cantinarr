@@ -63,47 +63,59 @@ void main() {
     return chip.selected;
   }
 
-  testWidgets('allowed profiles are edited only for an assigned Radarr library',
-      (tester) async {
-    adapter = _FakeAdapter(
-        grants: {'radarr': ['radarr-main'], 'sonarr': ['sonarr-main']},
-        radarrProfileRestrictions: true);
-    await pumpScreen(tester, assignments: true);
-    final tile = find.widgetWithText(ListTile, 'Allowed movie quality profiles');
-    await scrollTo(tester, tile);
-    expect(tile, findsOneWidget);
-    expect(find.descendant(of: tile, matching: find.text('Movies')),
-        findsOneWidget);
+  for (final (service, media, library) in [
+    ('radarr', 'movie', 'Movies'),
+    ('sonarr', 'TV', 'TV'),
+  ]) {
+    testWidgets('allowed profiles are edited for an assigned $service library',
+        (tester) async {
+      adapter = _FakeAdapter(
+        grants: {service: ['$service-main']},
+        profileRestrictionService: service,
+      );
+      await pumpScreen(tester, assignments: true);
+      final tile =
+          find.widgetWithText(ListTile, 'Allowed $media quality profiles');
+      await scrollTo(tester, tile);
+      expect(tile, findsOneWidget);
+      expect(find.descendant(of: tile, matching: find.text(library)),
+          findsOneWidget);
 
-    await tester.tap(tile);
-    await tester.pumpAndSettle();
-    expect(find.text('Movie profiles are temporarily unavailable'), findsOneWidget);
-    await tester.tap(find.widgetWithText(TextButton, 'Retry'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(SwitchListTile, 'Limit movie quality profiles'));
-    await tester.pumpAndSettle();
-    final saveProfile = find.widgetWithText(FilledButton, 'Save');
-    expect(tester.widget<FilledButton>(saveProfile).onPressed, isNull);
-    await tester.tap(find.widgetWithText(CheckboxListTile, '720p'));
-    await tester.tap(find.widgetWithText(CheckboxListTile, '1080p'));
-    await tester.pumpAndSettle();
-    expect(tester.widget<CheckboxListTile>(find.widgetWithText(CheckboxListTile, '4K')).value, isFalse);
-    await tester.tap(saveProfile);
-    await tester.pumpAndSettle();
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(find.text('Profiles are temporarily unavailable'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Retry'));
+      await tester.pumpAndSettle();
+      final limit =
+          find.widgetWithText(SwitchListTile, 'Limit $media quality profiles');
+      await tester.tap(limit);
+      await tester.pumpAndSettle();
+      final saveProfile = find.widgetWithText(FilledButton, 'Save');
+      expect(tester.widget<FilledButton>(saveProfile).onPressed, isNull);
+      await tester.tap(find.widgetWithText(CheckboxListTile, '720p'));
+      await tester.tap(find.widgetWithText(CheckboxListTile, '1080p'));
+      await tester.pumpAndSettle();
+      final ultraHd = find.widgetWithText(CheckboxListTile, '4K');
+      expect(tester.widget<CheckboxListTile>(ultraHd).value, isFalse);
+      await tester.tap(saveProfile);
+      await tester.pumpAndSettle();
 
-    const path = '/api/admin/users/7/request-settings/radarr/radarr-main/profiles';
-    final writes = adapter.requests.where((r) => r.method == 'PUT');
-    expect(writes.single.path, path);
-    expect(writes.single.body, {'allowed_profile_ids': [7, 8]});
-    await tester.tap(tile);
-    await tester.pumpAndSettle();
-    expect(tester.widget<CheckboxListTile>(find.widgetWithText(CheckboxListTile, '720p')).value, isTrue);
-    await tester.tap(find.widgetWithText(SwitchListTile, 'Limit movie quality profiles'));
-    await tester.pumpAndSettle();
-    await tester.tap(saveProfile);
-    await tester.pumpAndSettle();
-    expect(writes.last.body, {'allowed_profile_ids': []});
-  });
+      final path =
+          '/api/admin/users/7/request-settings/$service/$service-main/profiles';
+      final writes = adapter.requests.where((r) => r.method == 'PUT');
+      expect(writes.single.path, path);
+      expect(writes.single.body, {'allowed_profile_ids': [7, 8]});
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(tester.widget<CheckboxListTile>(
+          find.widgetWithText(CheckboxListTile, '720p')).value, isTrue);
+      await tester.tap(limit);
+      await tester.pumpAndSettle();
+      await tester.tap(saveProfile);
+      await tester.pumpAndSettle();
+      expect(writes.last.body, {'allowed_profile_ids': []});
+    });
+  }
 
   testWidgets('single library assignments and preference revocation save grants first', (tester) async {
     adapter = _FakeAdapter(grants: {'sonarr': ['sonarr-main']}, preferences: {'sonarr': 'sonarr-main'});
@@ -438,9 +450,9 @@ class _FakeAdapter implements HttpClientAdapter {
   /// overrides the status for a failure that is not absence.
   final Map<String, dynamic>? certifications;
   final int? certificationsStatus;
-  final bool radarrProfileRestrictions;
-  bool _movieProfilesOffline = true;
-  List<int> _allowedMovieProfiles = [];
+  final String? profileRestrictionService;
+  bool _profilesOffline = true;
+  List<int> _allowedProfiles = [];
 
   _FakeAdapter({
     this.grants = const {},
@@ -448,7 +460,7 @@ class _FakeAdapter implements HttpClientAdapter {
     this.policy,
     this.certifications = _usCatalog,
     this.certificationsStatus,
-    this.radarrProfileRestrictions = false,
+    this.profileRestrictionService,
   });
 
   @override
@@ -515,17 +527,18 @@ class _FakeAdapter implements HttpClientAdapter {
         path.endsWith('/request-settings') &&
         options.method == 'PUT') {
       status = 503;
-    } else if (path == '/api/admin/users/7/request-settings/radarr/radarr-main/profiles') {
+    } else if (path ==
+        '/api/admin/users/7/request-settings/$profileRestrictionService/$profileRestrictionService-main/profiles') {
       if (options.method == 'PUT') {
-        _allowedMovieProfiles = (body['allowed_profile_ids'] as List).cast<int>();
+        _allowedProfiles = (body['allowed_profile_ids'] as List).cast<int>();
         status = 204;
-      } else if (_movieProfilesOffline) {
-        _movieProfilesOffline = false;
+      } else if (_profilesOffline) {
+        _profilesOffline = false;
         status = 503;
-        response = {'error': 'Movie profiles are temporarily unavailable'};
+        response = {'error': 'Profiles are temporarily unavailable'};
       } else {
         response = {
-          'allowed_profile_ids': _allowedMovieProfiles,
+          'allowed_profile_ids': _allowedProfiles,
           'profiles': [
             {'id': 1, 'name': '4K'},
             {'id': 7, 'name': '720p'},
@@ -535,7 +548,10 @@ class _FakeAdapter implements HttpClientAdapter {
       }
     } else if (path.endsWith('/request-settings') && options.method == 'GET') {
       response = path.contains('/users/')
-          ? {if (radarrProfileRestrictions) 'radarr_profile_restrictions': true}
+          ? {
+              if (profileRestrictionService != null)
+                '${profileRestrictionService}_profile_restrictions': true,
+            }
           : {
               'settings': {
                 'require_approval': false,

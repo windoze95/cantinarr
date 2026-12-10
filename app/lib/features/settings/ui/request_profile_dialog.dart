@@ -3,26 +3,28 @@ import 'package:flutter/material.dart';
 import '../../../l10n/l10n.dart';
 import '../data/request_settings_service.dart';
 
-class MovieProfileDialog extends StatefulWidget {
-  const MovieProfileDialog({
+class RequestProfileDialog extends StatefulWidget {
+  const RequestProfileDialog({
     super.key,
     required this.name,
+    required this.isTv,
     required this.load,
     required this.save,
     required this.errorMessage,
   });
 
   final String name;
-  final Future<MovieProfileSettings> Function() load;
+  final bool isTv;
+  final Future<RequestProfileSettings> Function() load;
   final Future<void> Function(Set<int>) save;
   final String Function(Object) errorMessage;
 
   @override
-  State<MovieProfileDialog> createState() => _MovieProfileDialogState();
+  State<RequestProfileDialog> createState() => _RequestProfileDialogState();
 }
 
-class _MovieProfileDialogState extends State<MovieProfileDialog> {
-  MovieProfileSettings? _settings;
+class _RequestProfileDialogState extends State<RequestProfileDialog> {
+  RequestProfileSettings? _settings;
   final Set<int> _selected = {};
   bool _limited = false;
   bool _saving = false;
@@ -88,8 +90,12 @@ class _MovieProfileDialogState extends State<MovieProfileDialog> {
             if (settings != null) ...[
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: Text(l10n.settingsMovieLimitProfiles),
-                subtitle: Text(l10n.settingsMovieLimitProfilesHelp),
+                title: Text(widget.isTv
+                    ? l10n.settingsTvLimitProfiles
+                    : l10n.settingsMovieLimitProfiles),
+                subtitle: Text(widget.isTv
+                    ? l10n.settingsTvLimitProfilesHelp
+                    : l10n.settingsMovieLimitProfilesHelp),
                 value: _limited,
                 onChanged: _saving
                     ? null

@@ -33,6 +33,7 @@ The [complete searchable-settings catalog](/reference/generated/settings/) is bu
 | Restrict a child's content | The user's kids policy | [Kids accounts](/admin/kids/) |
 | Require request approval | Request Settings / Request Defaults | [Request policy](/admin/request-policy/) |
 | Allowed movie quality profiles | Users / per-user request settings | [Request policy](/admin/request-policy/#limit-movie-quality-for-one-requester) |
+| Allowed TV quality profiles | Users / per-user request settings | [Request policy](/admin/request-policy/#limit-tv-quality-for-one-requester) |
 | Set limits per person | User request settings and defaults | [Allowances](/admin/request-policy/#rolling-allowances) |
 | Repair a TV identity | TV matches | [TV corrections](/admin/tv-matches/) |
 | Fix invitation URLs | External Address | [Networking](/install/networking/) |

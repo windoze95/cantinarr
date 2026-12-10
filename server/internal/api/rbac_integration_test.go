@@ -432,6 +432,10 @@ type rbacRouterHarness struct {
 }
 
 func newRBACRouterHarness(t *testing.T, withCodex bool) *rbacRouterHarness {
+	return newRBACRouterHarnessWithMetadata(t, withCodex, nil)
+}
+
+func newRBACRouterHarnessWithMetadata(t *testing.T, withCodex bool, metadata tmdb.ServiceClients) *rbacRouterHarness {
 	t.Helper()
 	database, err := projectdb.Open(":memory:")
 	if err != nil {
@@ -464,7 +468,10 @@ func newRBACRouterHarness(t *testing.T, withCodex bool) *rbacRouterHarness {
 
 	store := instance.NewStore(database, cipher)
 	instanceRegistry := instance.NewRegistry(store)
-	bridge := tmdb.NewBridge(registry, database)
+	if metadata == nil {
+		metadata = registry
+	}
+	bridge := tmdb.NewBridge(metadata, database)
 	discordNotifications := discordnotify.NewService(database, cipher, nil)
 	requestService := requestsvc.NewService(database, instanceRegistry, bridge, discordNotifications)
 	requestService.SetCreationObserver(discordNotifications)

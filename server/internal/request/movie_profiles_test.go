@@ -46,7 +46,7 @@ func TestMovieProfileRestrictionsScopePickerAndSubmission(t *testing.T) {
 	if err := s.setMovieProfileSettings(admin, control, siblingID, []int{1}); !errors.Is(err, ErrArrInstanceForbidden) {
 		t.Fatalf("unassigned set = %v", err)
 	}
-	if err := s.setMovieProfileSettings(admin, requester, siblingID, []int{8}); !errors.Is(err, errMovieProfileNotAllowed) {
+	if err := s.setMovieProfileSettings(admin, requester, siblingID, []int{8}); !errors.Is(err, errProfileNotAllowed) {
 		t.Fatalf("profile from another instance accepted: %v", err)
 	}
 	if err := s.setMovieProfileSettings(admin, requester, primaryID, []int{8, 7, 8}); err != nil {
@@ -77,11 +77,11 @@ func TestMovieProfileRestrictionsScopePickerAndSubmission(t *testing.T) {
 		}
 	}
 	req := CreateRequest{MediaType: "movie", TmdbID: 550, QualityProfileID: 1}
-	if _, err := s.CreateMediaRequest(requester, &req); !errors.Is(err, errMovieProfileNotAllowed) {
+	if _, err := s.CreateMediaRequest(requester, &req); !errors.Is(err, errProfileNotAllowed) {
 		t.Fatalf("forged request = %v", err)
 	}
 	req.QualityProfileID, req.InstanceID = 7, siblingID
-	if _, err := s.CreateMediaRequest(requester, &req); !errors.Is(err, errMovieProfileNotAllowed) {
+	if _, err := s.CreateMediaRequest(requester, &req); !errors.Is(err, errProfileNotAllowed) {
 		t.Fatalf("borrowed ID = %v", err)
 	}
 	if primary.addBody != nil || sibling.addBody != nil {
@@ -123,7 +123,7 @@ func TestMovieProfileRevocationKeepsPendingChoiceAndApproval(t *testing.T) {
 		t.Fatalf("submit = %+v, %v", pending, err)
 	}
 	id := pending.RequestID
-	if _, err = s.ApproveRequest(admin, id, &DecisionOverride{QualityProfileID: 1}); !errors.Is(err, errMovieProfileNotAllowed) {
+	if _, err = s.ApproveRequest(admin, id, &DecisionOverride{QualityProfileID: 1}); !errors.Is(err, errProfileNotAllowed) {
 		t.Fatalf("admin disallowed override = %v", err)
 	}
 	set(7)
