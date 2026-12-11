@@ -1,15 +1,3 @@
-New app icons.
-French UI and metadata.
-Import and link accounts.
-AI model fallback.
-Household library access.
-Missing TV, follows, copies.
-Only my requests alerts.
-UnifiedPush (ntfy).
-Discover Back; clearer status.
-HTTPS sign-in; scoped artwork.
-Retry grabs; verify imports.
-Book formats and narrations.
-Stuck alerts without AI.
-Save stays visible.
-Movie and TV quality limits by library, including Missing TV.
+Send request and problem-report updates to Telegram or a webhook. Choose events and set an availability grouping time for each destination, including Discord.
+
+Limit movie and TV quality profiles per requester and Radarr or Sonarr library, including Missing TV. Requests flag a profile that is no longer allowed instead of switching to another.
