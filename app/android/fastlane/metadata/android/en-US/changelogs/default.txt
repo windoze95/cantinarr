@@ -1,16 +1,15 @@
-Play Sun and other icons.
-French UI, metadata.
-Account imports and links.
+New app icons.
+French UI and metadata.
+Import and link accounts.
 AI model fallback.
 Household library access.
-Missing episodes, follows, extra copies.
+Missing TV, follows, copies.
 Only my requests alerts.
 UnifiedPush (ntfy).
-Back to Discover; clearer status.
-HTTPS sign-in by default.
-Account-scoped artwork.
-Retry expired Grabs.
-Verify Sonarr imports.
+Discover Back; clearer status.
+HTTPS sign-in; scoped artwork.
+Retry grabs; verify imports.
 Book formats and narrations.
-Stuck alerts, no AI.
-Save without scrolling.
+Stuck alerts without AI.
+Save stays visible.
+Movie and TV quality limits by library, including Missing TV.

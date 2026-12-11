@@ -103,6 +103,9 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     PendingRequestItem item,
     BookApprovalResult result,
   ) {
+    if (result.profileBlockCode case final code?) {
+      return _profileAttentionMessage(context, code);
+    }
     if (!item.isBook)
       return context.l10n
           .settingsMessageApprovedValue1((item.title).toString());
@@ -200,7 +203,7 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     }
     // Books and music resolve deterministic profile/root settings at add
     // time, so their approvals carry no quality choice.
-    final profiles = item.isBook || item.isMusic
+    final profiles = item.isBook || item.isMusic || item.profileRestricted
         ? const <QualityProfile>[]
         : (item.isTv ? admin.sonarrProfiles : admin.radarrProfiles);
 
@@ -309,7 +312,11 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
                         ),
                       ),
                     ],
-                  ] else ...[
+                  ] else if (item.profileRestricted)
+                    Text(item.isTv
+                        ? context.l10n.settingsTvKeepSavedProfile
+                        : context.l10n.settingsMovieKeepSavedProfile)
+                  else ...[
                     Text(
                       context.l10n.settingsQualityProfile,
                       style: TextStyle(
@@ -372,7 +379,9 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
         seasonScope: item.isTv && item.requestScope == null
             ? (chosenScope == _keepRequestedScope ? null : chosenScope)
             : null,
-        qualityProfileId: item.isBook || item.isMusic ? null : chosenProfile,
+        qualityProfileId: item.isBook || item.isMusic || item.profileRestricted
+            ? null
+            : chosenProfile,
       );
       if (!mounted) return;
       _approvalSelections.remove(item.id);
@@ -385,6 +394,20 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(_friendlyError(e))),
+      );
+    }
+  }
+
+  Future<void> _retryRequestProfile(int id) async {
+    try {
+      await _service.retryRequestProfile(id);
+      if (mounted) await _load();
+    } catch (e) {
+      if (!mounted) return;
+      final data = e is DioException ? e.response?.data : null;
+      final message = data is Map ? data['error'] as String? : null;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message ?? _friendlyError(e))),
       );
     }
   }
@@ -512,7 +535,9 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
           item: item,
           onApprove: () => _approve(item),
           onDeny: () => _deny(item),
-          onWait: () => _wait(item),
+          onWait: item.profileBlockCode != null
+              ? () => _retryRequestProfile(item.id)
+              : () => _wait(item),
         ));
       }
     }
@@ -766,6 +791,14 @@ class _WaitingTile extends StatelessWidget {
   }
 }
 
+String _profileAttentionMessage(BuildContext context, String code) =>
+    switch (code) {
+      'missing_tv_profile_restricted' =>
+        context.l10n.settingsMissingTvProfileRestricted,
+      'tv_profile_unavailable' => context.l10n.settingsTvProfileNeedsAttention,
+      _ => context.l10n.settingsMovieProfileNeedsAttention,
+    };
+
 Widget _waitingChip(String label) {
   return Container(
     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -873,6 +906,12 @@ class _PendingTile extends StatelessWidget {
                 requestId: item.id,
                 progressOnly: true),
           ],
+          if (item.profileBlockCode case final code?) ...[
+            const SizedBox(height: 4),
+            Text(context.l10n.settingsNeedsAttention,
+                style: const TextStyle(color: AppTheme.requested)),
+            Text(_profileAttentionMessage(context, code)),
+          ],
           if (item.addFailure case final failure?) ...[
             const SizedBox(height: 4),
             Row(
@@ -938,7 +977,7 @@ class _PendingTile extends StatelessWidget {
           // spot if the author has landed since.
           if (item.isCatalogRetired)
             const SizedBox.shrink()
-          else if (item.isImportWait)
+          else if (item.isImportWait || item.profileBlockCode != null)
             IconButton(
               icon: const Icon(Icons.replay),
               color: AppTheme.requested,

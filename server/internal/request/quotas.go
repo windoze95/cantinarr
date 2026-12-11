@@ -93,6 +93,10 @@ func (s *Service) quotaRequestChanged(id int64) {
 // Called immediately before a library write, never before a read. Lease and
 // request checks plus the permanent marker share one durable transaction.
 func (s *Service) startDelivery(ctx context.Context, id int64, format, token string) error {
+	return s.startDeliveryChecked(ctx, id, format, token, nil)
+}
+
+func (s *Service) startDeliveryChecked(ctx context.Context, id int64, format, token string, check func(*sql.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -101,6 +105,11 @@ func (s *Service) startDelivery(ctx context.Context, id int64, format, token str
 		return err
 	}
 	defer tx.Rollback()
+	if check != nil {
+		if err = check(tx); err != nil {
+			return err
+		}
+	}
 	now := s.Quotas.Now().UTC()
 	leaseNow := time.Now().Unix()
 	res, err := tx.Exec(`UPDATE request_dispatch SET delivery_started_at=CASE WHEN delivery_started_at=0 THEN ? ELSE delivery_started_at END WHERE request_id=? AND format=? AND lease_token=? AND state='processing' AND lease_until>? AND EXISTS(SELECT 1 FROM request_log r JOIN request_dispatch_locks l ON l.instance_id=r.instance_id WHERE r.id=? AND r.status='pending' AND r.park_reason='delivery' AND l.lease_token=? AND l.lease_until>?)`, now.UnixNano(), id, format, token, leaseNow, id, token, leaseNow)

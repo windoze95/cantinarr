@@ -58,11 +58,24 @@ func TestOpenUpgradesOldestShippedSchema(t *testing.T) {
 	}
 
 	// First Open climbs the whole ladder; the second proves it is idempotent
-	// on an already-upgraded database. Assertions run after the second Open so
-	// a re-run that clobbered or re-backfilled data would fail them.
+	// on an already-upgraded database. Save profile settings between opens
+	// so a rerun that clobbers them fails the assertions below.
 	upgraded, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open legacy database: %v", err)
+	}
+	var moviePinned, tvPinned bool
+	if err := upgraded.QueryRow(`SELECT movie_profile_pinned, tv_profile_pinned FROM request_log WHERE id = 1`).Scan(&moviePinned, &tvPinned); err != nil || moviePinned || tvPinned {
+		upgraded.Close()
+		t.Fatalf("legacy request pins = (movie %t, TV %t), want both false; error=%v", moviePinned, tvPinned, err)
+	}
+	if _, err := upgraded.Exec(`
+		UPDATE request_log SET movie_profile_pinned = 1, tv_profile_pinned = 1 WHERE id = 1;
+		INSERT INTO user_radarr_request_profiles (user_id, instance_id, profile_ids) VALUES (2, 'radarr-main', '[3]');
+		INSERT INTO user_sonarr_request_profiles (user_id, instance_id, profile_ids) VALUES (2, 'sonarr-main', '[5]');`,
+	); err != nil {
+		upgraded.Close()
+		t.Fatalf("save upgraded request profile settings: %v", err)
 	}
 	if err := upgraded.Close(); err != nil {
 		t.Fatalf("close after first upgrade: %v", err)
@@ -169,6 +182,18 @@ func TestOpenUpgradesOldestShippedSchema(t *testing.T) {
 	}
 	if tvdbID.Valid || foreignID.Valid || approvedBy.Valid {
 		t.Fatalf("new request columns = (tvdb %v, foreign %v, approved_by %v), want all NULL", tvdbID, foreignID, approvedBy)
+	}
+	if err := database.QueryRow(`SELECT movie_profile_pinned, tv_profile_pinned FROM request_log WHERE id = 1`).Scan(&moviePinned, &tvPinned); err != nil || !moviePinned || !tvPinned {
+		t.Fatalf("reopened request pins = (movie %t, TV %t), want both true; error=%v", moviePinned, tvPinned, err)
+	}
+	for _, policy := range []struct{ table, instance, profiles string }{
+		{"user_radarr_request_profiles", "radarr-main", "[3]"},
+		{"user_sonarr_request_profiles", "sonarr-main", "[5]"},
+	} {
+		var profiles string
+		if err := database.QueryRow(`SELECT profile_ids FROM `+policy.table+` WHERE user_id = 2 AND instance_id = ?`, policy.instance).Scan(&profiles); err != nil || profiles != policy.profiles {
+			t.Fatalf("reopened %s profiles = %q, want %q; error=%v", policy.table, profiles, policy.profiles, err)
+		}
 	}
 
 	var settingValue string

@@ -108,6 +108,8 @@ class UserRequestSettings {
   final bool? allowQualityChoice;
   final int? qualityProfileRadarr;
   final int? qualityProfileSonarr;
+  final bool radarrProfileRestrictions;
+  final bool sonarrProfileRestrictions;
 
   const UserRequestSettings({
     this.requireApproval,
@@ -116,6 +118,8 @@ class UserRequestSettings {
     this.allowQualityChoice,
     this.qualityProfileRadarr,
     this.qualityProfileSonarr,
+    this.radarrProfileRestrictions = false,
+    this.sonarrProfileRestrictions = false,
   });
 
   factory UserRequestSettings.fromJson(Map<String, dynamic> json) =>
@@ -126,6 +130,8 @@ class UserRequestSettings {
         allowQualityChoice: json['allow_quality_choice'] as bool?,
         qualityProfileRadarr: json['quality_profile_radarr'] as int?,
         qualityProfileSonarr: json['quality_profile_sonarr'] as int?,
+        radarrProfileRestrictions: json['radarr_profile_restrictions'] == true,
+        sonarrProfileRestrictions: json['sonarr_profile_restrictions'] == true,
       );
 
   /// Serializes including nulls so the backend stores NULL (= inherit).
@@ -137,6 +143,15 @@ class UserRequestSettings {
         'quality_profile_radarr': qualityProfileRadarr,
         'quality_profile_sonarr': qualityProfileSonarr,
       };
+}
+
+class RequestProfileSettings {
+  final List<QualityProfile> profiles;
+  final Set<int> allowedProfileIds;
+
+  RequestProfileSettings.fromJson(Map<String, dynamic> json)
+      : profiles = AdminRequestSettings._profiles(json['profiles']),
+        allowedProfileIds = (json['allowed_profile_ids'] as List).cast<int>().toSet();
 }
 
 /// One row of the admin approval queue.
@@ -168,6 +183,7 @@ class PendingRequestItem {
   final List<int> sourceSeasons;
   final RequestEpisodeScope? requestScope;
   final int qualityProfileId;
+  final bool profileRestricted;
   final DateTime? requestedAt;
 
   /// Set only on rows from the waiting list: why the server is holding this
@@ -203,6 +219,7 @@ class PendingRequestItem {
     required this.requesterCount,
     required this.seasonScope,
     required this.qualityProfileId,
+    this.profileRestricted = false,
     required this.requestedAt,
     this.waitReason = '',
     this.lastAttemptAt,
@@ -269,6 +286,7 @@ class PendingRequestItem {
   bool get isMusic => mediaType == 'music';
   bool get isCatalogRetired =>
       isBook && delivery.any((d) => d['code'] == 'catalog_retired');
+  String? get profileBlockCode => _profileBlockCode(delivery);
 
   /// Route to the content this request is for, or null when the row can't
   /// address one (a legacy book row stored without its foreign id, a movie row
@@ -338,6 +356,8 @@ class PendingRequestItem {
         requesterCount: _positiveRequesterCount(json['requester_count']),
         seasonScope: json['season_scope'] as String? ?? '',
         qualityProfileId: json['quality_profile_id'] as int? ?? 0,
+        profileRestricted: json['movie_profile_restricted'] == true ||
+            json['tv_profile_restricted'] == true,
         requestedAt:
             DateTime.tryParse(json['requested_at'] as String? ?? '')?.toLocal(),
         waitReason: json['wait_reason'] as String? ?? '',
@@ -348,15 +368,30 @@ class PendingRequestItem {
       );
 }
 
+String? _profileBlockCode(List? delivery) {
+  for (final entry in delivery ?? const []) {
+    if (entry is! Map || entry['state'] != 'attention') continue;
+    switch (entry['code']) {
+      case 'movie_profile_unavailable':
+      case 'tv_profile_unavailable':
+      case 'missing_tv_profile_restricted':
+        return entry['code'] as String;
+    }
+  }
+  return null;
+}
+
 class BookApprovalResult {
   final RequestStatus? status;
   final Map<BookRequestFormat, RequestStatus> formats;
   final bool isKnown;
+  final String? profileBlockCode;
 
   const BookApprovalResult({
     required this.status,
     required this.formats,
     required this.isKnown,
+    this.profileBlockCode,
   });
 
   factory BookApprovalResult.fromJson(Object? value) {
@@ -396,6 +431,7 @@ class BookApprovalResult {
       status: status,
       formats: formats,
       isKnown: isKnown,
+      profileBlockCode: _profileBlockCode(value['delivery'] as List?),
     );
   }
 }
@@ -517,6 +553,10 @@ class RequestSettingsService {
         data: {if (reason != null && reason.isNotEmpty) 'reason': reason});
   }
 
+  Future<void> retryRequestProfile(int id) async {
+    await _dio.post('/api/requests/$id/delivery', data: {'action': 'retry'});
+  }
+
   /// "Try again" on a request whose author-import wait ended: the server
   /// replays the add once and either completes the request (the author landed
   /// since) or puts the row back under its automatic watch. Returns the
@@ -529,5 +569,22 @@ class RequestSettingsService {
       return data['message'] as String? ?? '';
     }
     return '';
+  }
+
+  String _profilesPath(int userId, String serviceType, String instanceId) =>
+      '/api/admin/users/$userId/request-settings/$serviceType/'
+      '${Uri.encodeComponent(instanceId)}/profiles';
+
+  Future<RequestProfileSettings> getProfileSettings(
+      int userId, String serviceType, String instanceId) async {
+    final response = await _dio.get<Map<String, dynamic>>(
+        _profilesPath(userId, serviceType, instanceId));
+    return RequestProfileSettings.fromJson(response.data!);
+  }
+
+  Future<void> updateProfileSettings(
+      int userId, String serviceType, String instanceId, Set<int> allowed) async {
+    await _dio.put<void>(_profilesPath(userId, serviceType, instanceId),
+        data: {'allowed_profile_ids': allowed.toList()..sort()});
   }
 }

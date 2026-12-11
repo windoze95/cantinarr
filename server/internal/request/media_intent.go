@@ -15,7 +15,13 @@ type intentReader interface{ QueryRow(string, ...any) *sql.Row }
 // Old accepted rows explicitly keep the original library-copy semantics.
 func savedMediaIntent(db intentReader, id int64) (string, []int) {
 	var mode, raw string
-	if db.QueryRow(`SELECT COALESCE(NULLIF(json_extract(t.snapshot,'$.request_mode'),''),m.mode,'library_copy'),COALESCE(json_extract(t.snapshot,'$.source_seasons'),'[]') FROM request_log r LEFT JOIN request_media_modes m ON m.request_id=r.id LEFT JOIN request_tv_targets t ON t.request_id=r.id WHERE r.id=? AND r.media_type IN ('movie','tv')`, id).Scan(&mode, &raw) != nil {
+	if db.QueryRow(`SELECT CASE
+		WHEN r.tv_profile_pinned AND NOT COALESCE(json_extract(t.snapshot,'$.requires_media_coverage'),0)
+			AND NOT COALESCE(json_extract(t.snapshot,'$.explicit_missing'),0) THEN 'library_copy'
+		ELSE COALESCE(NULLIF(json_extract(t.snapshot,'$.request_mode'),''),m.mode,'library_copy')
+		END, COALESCE(json_extract(t.snapshot,'$.source_seasons'),'[]')
+		FROM request_log r LEFT JOIN request_media_modes m ON m.request_id=r.id LEFT JOIN request_tv_targets t ON t.request_id=r.id
+		WHERE r.id=? AND r.media_type IN ('movie','tv')`, id).Scan(&mode, &raw) != nil {
 		return "", nil
 	}
 	var seasons []int

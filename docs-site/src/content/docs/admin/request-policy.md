@@ -35,6 +35,24 @@ In **Request Defaults > Quality**, **Default Radarr quality** and **Default Sona
 
 TV specials are a separate scope. For a series whose TMDB and TVDB season organization differs, correct the identity mapping before approving the wrong season. See [TV matches](/admin/tv-matches/).
 
+### Limit movie quality for one requester
+
+Assign the requester to a Radarr library first and save the assignment. In **Settings > Users**, open their request settings and select **Allowed movie quality profiles** for that library. Turn on **Limit movie quality profiles**, select at least one profile, and save. Edit each library separately. Turn the switch off to allow all profiles again.
+
+When quality choice is on, the movie picker shows the live profiles on that list. When the requester uses **Default**, or quality choice is off, Cantinarr uses the configured default if allowed and still present. Otherwise it uses the first allowed profile returned by that Radarr library. If no allowed profile is available, the request cannot start. The list does not grant access to the library or change quality for existing available movies.
+
+If a saved request's profile is removed or disallowed, it shows **Needs attention**. Cantinarr keeps the original choice. Restore that profile and choose **Try again**, or close the request and submit a new one. A request that still needs approval returns to the approval queue after retry.
+
+For a movie already in Radarr without a file, Cantinarr also checks that its current Radarr profile is available and allowed for the requester before enabling monitoring and again before starting a search. It keeps the movie's assigned profile. If a file appears, Cantinarr skips any remaining work.
+
+### Limit TV quality for one requester
+
+Assign the requester to a Sonarr library and save the assignment. In **Settings > Users**, open their request settings and select **Allowed TV quality profiles** for that library. Turn on **Limit TV quality profiles**, select at least one live profile, and save. Edit each library separately, even when they use the same profile IDs. Turn off the limit to allow all profiles again. This setting does not change library access.
+
+For regular and Missing TV requests, the picker shows only allowed profiles. **Default** uses the configured profile if it is available and allowed, otherwise it uses the first allowed profile from that library. For Missing TV, approval and delivery keep the saved profile. If the profile is removed or disallowed, the request shows **Needs attention** without selecting a replacement. Restore the profile and choose **Try again**, or close the request. A request that still needs approval returns to the approval queue.
+
+For an existing series, monitoring or searching also requires its current Sonarr profile to be allowed. **Follow selected seasons** pauses if either the saved or current profile becomes unavailable or disallowed. Restoring profile access does not resume the old follow. Make sure the current Sonarr profile is available and allowed for the requester in that library, then have them [replace the paused follow](/use/requests/#replace-a-follow-paused-by-a-quality-profile-change). Cantinarr does not change the series profile, search outside the requested episode scope, or change the quality of available media.
+
 ## Rolling allowances
 
 Allowances can cover these categories independently:

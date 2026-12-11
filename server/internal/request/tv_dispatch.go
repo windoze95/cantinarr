@@ -21,6 +21,7 @@ type TVRequestTarget struct {
 	MediaCoverageRequired bool               `json:"requires_media_coverage,omitempty"`
 	MediaScope            string             `json:"media_scope,omitempty"`
 	RequestMode           string             `json:"request_mode,omitempty"`
+	ExplicitMissing       bool               `json:"explicit_missing,omitempty"`
 	Episodes              []CanonicalEpisode `json:"episodes,omitempty"`
 	ExcludedEpisodes      []string           `json:"excluded_episodes,omitempty"`
 	freeSeasons           map[int]bool
@@ -29,6 +30,15 @@ type TVRequestTarget struct {
 	SourceSeasons         []int   `json:"source_seasons"`
 	TargetSeasons         []int   `json:"target_seasons"`
 	Pilot                 bool    `json:"pilot"`
+}
+
+func (t *TVRequestTarget) allFree() bool {
+	for _, n := range t.SourceSeasons {
+		if !t.freeSeasons[n] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) prepareTVTarget(r *resolvedRequest) (*TVRequestTarget, error) {
@@ -67,7 +77,7 @@ func (s *Service) prepareTVTarget(r *resolvedRequest) (*TVRequestTarget, error) 
 			selected = all[len(all)-1:]
 		}
 	}
-	out := &TVRequestTarget{RequestMode: r.requestMode, Match: *m, SourceSeasons: append([]int(nil), selected...), Pilot: pilot}
+	out := &TVRequestTarget{RequestMode: r.requestMode, ExplicitMissing: r.explicitMissingTV, Match: *m, SourceSeasons: append([]int(nil), selected...), Pilot: pilot}
 	if r.tvLibraryScope != nil {
 		out.Pilot = r.tvLibraryScope.pilot
 	}
@@ -126,7 +136,7 @@ func (s *Service) prepareTVTarget(r *resolvedRequest) (*TVRequestTarget, error) 
 			return nil, err
 		}
 	}
-	if r.requestMode == RequestModeMissing && s.mediaAvailability != nil {
+	if r.requestMode == RequestModeMissing && s.mediaAvailability != nil && (r.newSubmission || r.mediaCoverageRequired) {
 		if err := s.prepareMissingTV(r, out, existing); err != nil {
 			return nil, err
 		}
@@ -192,15 +202,37 @@ func (s *Service) loadTVTarget(id int64) (*TVRequestTarget, string, int, error) 
 	return &target, phase, seriesID, nil
 }
 
-func (s *Service) createTVRequest(r *resolvedRequest, approval bool) (*CreateResponse, error) {
+func (s *Service) createTVRequest(r *resolvedRequest, approval bool, explicitProfile int, canChoose bool) (*CreateResponse, error) {
+	policy, err := sonarrProfilePolicies.read(s.db, r.userID, r.instanceID)
+	if err != nil {
+		return nil, err
+	}
 	target, err := s.prepareTVTarget(r)
 	if err != nil {
 		return nil, err
 	}
+	if (len(policy) != 0 && !target.allFree()) || (r.isMissingTV() && explicitProfile != 0) {
+		if explicitProfile != 0 && !canChoose {
+			return nil, errProfileNotAllowed
+		}
+		client, _, err := s.resolveSonarr(r.userID, r.instanceID)
+		if err != nil {
+			return nil, err
+		}
+		profiles, err := readLiveTVProfiles(client)
+		if err != nil {
+			return nil, err
+		}
+		r.qualityProfileID, err = policy.choose(profiles, r.qualityProfileID, explicitProfile)
+		if err != nil {
+			return nil, err
+		}
+		r.tvProfilePinned = true
+	}
 	lock := s.bookLock(fmt.Sprintf("tv-intake:%d:%s:%d", r.userID, r.instanceID, r.tmdbID))
 	lock.Lock()
 	notifyNew := s.isNewSubmission(r)
-	id, inserted, err := s.saveTVDelivery(r, target, approval, 0, 0)
+	id, inserted, err := s.saveTVDelivery(r, target, approval, 0, 0, policy)
 	lock.Unlock()
 	if err != nil {
 		return nil, err
@@ -226,7 +258,7 @@ func (s *Service) createTVRequest(r *resolvedRequest, approval bool) (*CreateRes
 	return s.tvDeliveryResponse(r.userID, id)
 }
 
-func (s *Service) saveTVDelivery(r *resolvedRequest, target *TVRequestTarget, approval bool, repairOf, adminID int64) (int64, bool, error) {
+func (s *Service) saveTVDelivery(r *resolvedRequest, target *TVRequestTarget, approval bool, repairOf, adminID int64, policy qualityProfilePolicy) (int64, bool, error) {
 	raw, err := json.Marshal(target)
 	if err != nil {
 		return 0, false, err
@@ -236,6 +268,9 @@ func (s *Service) saveTVDelivery(r *resolvedRequest, target *TVRequestTarget, ap
 		return 0, false, err
 	}
 	defer tx.Rollback()
+	if err = policy.checkSnapshot(tx, r); err != nil {
+		return 0, false, err
+	}
 	var id int64
 	if repairOf > 0 {
 		err = tx.QueryRow(`SELECT request_id FROM request_tv_targets WHERE repair_of=?`, repairOf).Scan(&id)
@@ -275,14 +310,11 @@ func (s *Service) saveTVDelivery(r *resolvedRequest, target *TVRequestTarget, ap
 	if approval {
 		state, park = "approval", ""
 	}
-	allFree := true
-	for _, n := range target.SourceSeasons {
-		allFree = allFree && target.freeSeasons[n]
-	}
+	allFree := target.allFree()
 	if allFree {
 		state, park = "complete", ""
 	}
-	res, err := tx.Exec(`INSERT INTO request_log(user_id,tmdb_id,tvdb_id,instance_id,media_type,title,status,season_scope,quality_profile_id,park_reason) VALUES (?,?,?,?,'tv',?,'pending',?,?,?)`, r.userID, r.tmdbID, target.Match.TVDBID, r.instanceID, r.title, sqlNullStr(r.seasonScope), sqlNullInt(r.qualityProfileID), sqlNullStr(park))
+	res, err := tx.Exec(`INSERT INTO request_log(user_id,tmdb_id,tvdb_id,instance_id,media_type,title,status,season_scope,quality_profile_id,tv_profile_pinned,park_reason) VALUES (?,?,?,?,'tv',?,'pending',?,?,?,?)`, r.userID, r.tmdbID, target.Match.TVDBID, r.instanceID, r.title, sqlNullStr(r.seasonScope), sqlNullInt(r.qualityProfileID), r.tvProfilePinned, sqlNullStr(park))
 	if err != nil {
 		return 0, false, err
 	}
@@ -393,7 +425,9 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 	fail := func(err error) {
 		state, code := "retry", "library_unavailable"
 		var matchErr *tvMatchError
-		if errors.Is(err, ErrTVMatchStale) {
+		if errors.Is(err, errProfileNotAllowed) {
+			state, code = "attention", tvProfileAttention
+		} else if errors.Is(err, ErrTVMatchStale) {
 			state, code = "attention", "tv_match_changed"
 		} else if errors.As(err, &matchErr) {
 			code = matchErr.code
@@ -405,20 +439,62 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 		}
 		s.finishDelivery(id, "", token, state, code, err)
 	}
-	client = client.WithMutationGuard(func() error {
+	policy, err := sonarrProfilePolicies.read(s.db, r.userID, r.instanceID)
+	if err != nil {
+		fail(err)
+		return
+	}
+	blocked, err := s.reviewTVProfile(r, policy, 0)
+	if err != nil {
+		fail(err)
+		return
+	}
+	if blocked != "" {
+		s.finishDelivery(id, "", token, "attention", blocked, nil)
+		return
+	}
+	missing := target.RequestMode == RequestModeMissing && target.MediaCoverageRequired
+	liveClient := client
+	guardMutation := func(addProfile, seriesID int) error {
 		if err := guard(); err != nil {
 			return err
 		}
-		return s.startDelivery(ctx, id, "", token)
-	})
+		current, err := sonarrProfilePolicies.read(s.db, r.userID, r.instanceID)
+		if err != nil {
+			return err
+		}
+		if err = checkTVMutationProfile(liveClient, r, current, addProfile, seriesID); err != nil {
+			return err
+		}
+		return s.startDeliveryChecked(ctx, id, "", token, func(tx *sql.Tx) error {
+			if err := checkTVProfileSnapshot(tx, id, r); err != nil {
+				return err
+			}
+			if err := current.checkSnapshot(tx, r); err != nil {
+				return err
+			}
+			if missing && seriesID == 0 {
+				// The add marker belongs to the same transaction as the final
+				// guard so a rejected write can retry without an uncertain add.
+				if _, err := tx.Exec(`UPDATE request_tv_targets SET phase='adding' WHERE request_id=?`, id); err != nil {
+					return err
+				}
+				_, err := tx.Exec(`UPDATE request_tv_follows SET series_owned=1 WHERE request_id=?`, id)
+				return err
+			}
+			return nil
+		})
+	}
 	if err = guard(); err != nil {
 		fail(err)
 		return
 	}
-	if target.RequestMode == RequestModeMissing && target.MediaCoverageRequired {
-		s.dispatchMissingTV(ctx, id, token, r, target, client, guard, fail)
+	if missing {
+		s.dispatchMissingTV(ctx, id, token, r, target, client, policy, guard, guardMutation, fail)
 		return
 	}
+	var addProfile, seriesID int
+	client = client.WithMutationGuard(func() error { return guardMutation(addProfile, seriesID) })
 	series, err := client.GetSeriesByTVDB(target.Match.TVDBID)
 	if err != nil {
 		fail(err)
@@ -438,7 +514,11 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 			fail(e)
 			return
 		}
-		profiles, e := client.GetQualityProfiles()
+		profile, e := tvAddProfile(client, r, policy)
+		if errors.Is(e, errNoTVProfiles) {
+			s.finishDelivery(id, "", token, "attention", "service_unavailable", nil)
+			return
+		}
 		if e != nil {
 			fail(e)
 			return
@@ -448,14 +528,11 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 			fail(e)
 			return
 		}
-		if len(profiles) == 0 || len(folders) == 0 {
+		if len(folders) == 0 {
 			s.finishDelivery(id, "", token, "attention", "service_unavailable", nil)
 			return
 		}
-		profile := r.qualityProfileID
-		if profile == 0 || !sonarrProfileExists(profiles, profile) {
-			profile = profiles[0].ID
-		}
+		addProfile = profile
 		add := &sonarr.AddSeriesRequest{Title: lookup.Title, TvdbID: target.Match.TVDBID, Year: lookup.Year, QualityProfileID: profile, RootFolderPath: folders[0].Path, SeasonFolder: true, MonitorNewItems: "none", Monitored: !target.Pilot}
 		if target.Pilot {
 			add.Seasons = seasonSelection(lookup.Seasons, nil)
@@ -494,6 +571,7 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 		s.finishDelivery(id, "", token, "retry", "tv_metadata_refresh", nil)
 		return
 	}
+	seriesID = series.ID
 	if _, err = s.db.Exec(`UPDATE request_tv_targets SET series_id=? WHERE request_id=?`, series.ID, id); err != nil {
 		fail(err)
 		return

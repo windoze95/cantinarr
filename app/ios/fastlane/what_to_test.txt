@@ -1,8 +1,8 @@
-After upgrade, check sign-in, browsing, requests, downloads, passkeys, connect links, and push on 1.0.1 and 1.1.0 servers. Admins: check Request Defaults profiles and OpenAI OAuth models.
+After upgrade, check sign-in, browsing, requests, downloads, passkeys, connect links, and push on 1.0.1 and 1.1.0. Admins: check Request Defaults and OpenAI OAuth models.
 
 Test Telegram/webhook alerts.
 
-Sign in with a bare hostname and broken HTTPS. Stay on the address screen; never fall back to HTTP. For a LAN server without TLS, enter its `http://` address. Switch accounts or book/music assignments and check that protected artwork from the previous session stays hidden.
+Sign in with a bare hostname and broken HTTPS. Stay on the address screen with no HTTP fallback. Use `http://` for a LAN server without TLS. Check old artwork stays hidden after switching accounts or book/music assignments.
 
 Report issues with your device, iOS version, and server version.
 
@@ -14,9 +14,9 @@ Save an AI provider and model, check its API or OAuth endpoint, and try a chat w
 
 Optional fallback uses provider-managed defaults or rolling aliases for OpenAI OAuth, Gemini, xAI API, and Grok OAuth. Check that unsupported providers hide the switch, the saved choice stays unchanged, and chat and administrator notices identify the replacement.
 
-User onboarding now has labeled Import users and Invite user actions, explicit account linking for Plex/Jellyfin/Emby/Audiobookshelf, and separate sign-in, request, and media-access status. Test importing, existing-account mapping, interrupted retries, and recipient account setup.
+Test Import users, Invite user, and explicit Plex/Jellyfin/Emby/Audiobookshelf linking. Check existing-account mapping, interrupted retries, recipient setup, and separate sign-in, request, and media access status.
 
-French: check device language and Settings > Account > App language. Test Metadata language options independently. Compare titles, summaries, posters, Trakt, library, Releases, Downloads, and My reports with providers. Switch with a title open, then restart and sign out. Missing translations should retain source text; requests should target the same title. Older servers should explain the update requirement and keep the preference.
+French: test device language, App language, and Metadata language independently. Compare titles, summaries, posters, Trakt, library, Releases, Downloads, and My reports with providers. Switch with a title open, restart, and sign out. Missing translations keep source text and request identity. Older servers explain the update and keep the preference.
 
 Check English and French in app and iOS settings. Choices should survive upgrade, and regional variants should survive restart.
 
@@ -24,7 +24,7 @@ In Settings > Account > App icon, try Play Sign, Play Dome, Original, and Play S
 
 Cold launch: check Play Sun has no tile.
 
-In Settings > Notifications > Push Notifications, test Only my requests. Movie, episode, book-format, and music alerts should follow your requests and selected library. Check shared books, season following, other household requests, saved choices, and opt-outs. Discord remains separate; older servers hide the switch.
+Test Only my requests in Push Notifications. Movie, episode, book-format, and music alerts should follow your requests and library. Check shared books, season follows, other household requests, saved choices, and opt-outs. Discord stays separate; older servers hide the switch.
 
 iPhone: test completed/canceled left-edge Back swipes on direct and nested pages, list position, tabs, and resume. Drawer swipes still work. Protected editors use button Back; Keep editing retains the draft and position, and Discard exits.
 
@@ -39,3 +39,5 @@ Sonarr: compare pending, importing, and blocked episodes. In Review import, sele
 Books: request both formats or add a missing format. Only that title should be tracked. Choose a narration and verify the approved recording.
 
 Edit Discover or Single sign-on. Check Save above the keyboard, scroll to its usual place, then undo the edit.
+
+Limit quality by requester and library. Check the allowed picker and exact episodes in Missing TV and Follow selected seasons. Revoke a pending profile: approval and retry must not substitute. Restore it and retry; approval is still required.

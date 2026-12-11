@@ -6,15 +6,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
 // fakeRadarr simulates the Radarr endpoints the movie request flow touches and
 // records what was written, mirroring fakeSonarr in service_monitor_test.go.
 type fakeRadarr struct {
-	libraryJSON string // GET /api/v3/movie?tmdbId= body; "" means empty library
-	lookupJSON  string // GET /api/v3/movie/lookup body
-	queueJSON   string // records array for GET /api/v3/queue; "" means empty
+	libraryJSON  string // GET /api/v3/movie?tmdbId= body; "" means empty library
+	lookupJSON   string // GET /api/v3/movie/lookup body
+	profilesJSON string // empty uses the original fixture catalog
+	queueJSON    string // records array for GET /api/v3/queue; "" means empty
 
 	addBody    map[string]any
 	editorBody map[string]any
@@ -31,10 +33,27 @@ func (f *fakeRadarr) handler(t *testing.T) http.Handler {
 				body = "[]"
 			}
 			_, _ = w.Write([]byte(body))
+		case r.Method == http.MethodGet && r.URL.Path != "/api/v3/movie/lookup" && strings.HasPrefix(r.URL.Path, "/api/v3/movie/"):
+			var records []json.RawMessage
+			_ = json.Unmarshal([]byte(f.libraryJSON), &records)
+			for _, record := range records {
+				var movie struct {
+					ID int `json:"id"`
+				}
+				if json.Unmarshal(record, &movie) == nil && r.URL.Path == fmt.Sprintf("/api/v3/movie/%d", movie.ID) {
+					_, _ = w.Write(record)
+					return
+				}
+			}
+			http.NotFound(w, r)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie/lookup":
 			_, _ = w.Write([]byte(f.lookupJSON))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/qualityprofile":
-			_, _ = w.Write([]byte(`[{"id":1,"name":"Any"},{"id":7,"name":"HD-1080p"}]`))
+			profiles := f.profilesJSON
+			if profiles == "" {
+				profiles = `[{"id":1,"name":"Any"},{"id":7,"name":"HD-1080p"}]`
+			}
+			_, _ = w.Write([]byte(profiles))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/rootfolder":
 			_, _ = w.Write([]byte(`[{"id":1,"path":"/movies"}]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/movie":
@@ -216,7 +235,7 @@ func TestCreateMovieRequestExistingMovie(t *testing.T) {
 
 	t.Run("unmonitored is revived with monitor and search", func(t *testing.T) {
 		f := &fakeRadarr{
-			libraryJSON: `[{"id":12,"tmdbId":550,"title":"Fight Club","hasFile":false,"monitored":false}]`,
+			libraryJSON: `[{"id":12,"tmdbId":550,"title":"Fight Club","qualityProfileId":7,"hasFile":false,"monitored":false}]`,
 		}
 		srv := newFakeRadarrServer(t, f)
 		s, uid := newHistoryTestService(t, srv.URL, "", "")
