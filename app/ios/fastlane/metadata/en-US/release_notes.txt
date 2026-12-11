@@ -1,7 +1,4 @@
-Cantinarr 1.1.0
+Cantinarr 1.3.0
 
-- New Play Sun branding. Choose Play Sign, Play Dome, or the original app icon in Settings > Account > App icon.
-- French interface support. Follow your device language or save a choice of English or Français in Settings.
-- Clearer media-user imports and invitations, explicit account linking, and separate sign-in, request, and media-access status.
-- Updated AI provider and model choices, with optional fallback to a provider-managed recommended model when a saved model is unavailable.
-- Smoother web scrolling and more reliable media artwork loading.
+- Send request decisions, availability updates, and problem reports to Telegram or a webhook. Choose events and set a separate availability grouping time for each destination, including Discord.
+- Limit the movie and TV quality profiles each requester can use in each Radarr or Sonarr library, including Missing TV requests. If a saved profile is no longer allowed, Cantinarr flags the request for review instead of switching profiles.
