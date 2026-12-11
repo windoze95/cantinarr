@@ -14,6 +14,7 @@ import '../../../core/widgets/unsaved_changes_guard.dart';
 import '../../../core/widgets/settings_save_action.dart';
 import '../data/content_policy_service.dart';
 import '../data/request_settings_service.dart';
+import 'request_profile_dialog.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../../discover/data/discover_api_service.dart';
 import '../../discover/data/tmdb_models.dart';
@@ -114,6 +115,9 @@ class _UserRequestSettingsScreenState
   // Additional instance access grants, keyed by service type. Grants widen
   // what the user may pick per request; they never move the default above.
   Map<String, Set<String>> _instanceGrants = {};
+  Map<String, Set<String>> _savedProfileAssignments = {};
+  bool _radarrProfileRestrictions = false;
+  bool _sonarrProfileRestrictions = false;
 
   @override
   void initState() {
@@ -169,6 +173,11 @@ class _UserRequestSettingsScreenState
         _instanceGrants = {
           for (final entry in grants.entries) entry.key: Set.of(entry.value),
         };
+        _savedProfileAssignments = {
+          for (final entry in grants.entries) entry.key: Set.of(entry.value),
+        };
+        _radarrProfileRestrictions = user.radarrProfileRestrictions;
+        _sonarrProfileRestrictions = user.sonarrProfileRestrictions;
         _draft.markSaved(_draftValues);
         _isLoading = false;
       });
@@ -353,6 +362,13 @@ class _UserRequestSettingsScreenState
           type: (_instanceGrants[type] ?? const <String>{}).toList()..sort(),
       };
       await _service.updateUserInstanceGrants(widget.userId, grants);
+      if (mounted) {
+        setState(() {
+          _savedProfileAssignments = {
+            for (final entry in grants.entries) entry.key: Set.of(entry.value),
+          };
+        });
+      }
       if (_assignmentModel) {
         await _service.updateUserDefaultInstances(widget.userId, defaults);
         await ref.read(authProvider.notifier).refreshConfig();
@@ -484,6 +500,8 @@ class _UserRequestSettingsScreenState
           onChanged: (v) => setState(() => _qualitySonarr = v),
         ),
         ..._buildDefaultInstancesSection(),
+        if (_radarrProfileRestrictions) ..._profileEditors('radarr'),
+        if (_sonarrProfileRestrictions) ..._profileEditors('sonarr'),
         const SizedBox(height: 24),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -495,6 +513,36 @@ class _UserRequestSettingsScreenState
         const SizedBox(height: 32),
       ],
     );
+  }
+
+  Iterable<Widget> _profileEditors(String serviceType) sync* {
+    final isTv = serviceType == 'sonarr';
+    final assigned = _savedProfileAssignments[serviceType] ?? const <String>{};
+    final libraries = _instancesByType()[serviceType] ?? const <ServiceInstance>[];
+    for (final instance in libraries.where((item) => assigned.contains(item.id))) {
+      yield ListTile(
+        title: Text(isTv
+            ? context.l10n.settingsTvAllowedProfiles
+            : context.l10n.settingsMovieAllowedProfiles),
+        subtitle: Text(instance.name),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: _saving
+            ? null
+            : () => showDialog<void>(
+                  context: context,
+                  barrierDismissible: false,
+                  builder: (_) => RequestProfileDialog(
+                    name: instance.name,
+                    isTv: isTv,
+                    load: () => _service.getProfileSettings(
+                        widget.userId, serviceType, instance.id),
+                    save: (ids) => _service.updateProfileSettings(
+                        widget.userId, serviceType, instance.id, ids),
+                    errorMessage: _friendlyError,
+                  ),
+                ),
+      );
+    }
   }
 
   /// The Kids account section: the switch, then the limits while it is on.

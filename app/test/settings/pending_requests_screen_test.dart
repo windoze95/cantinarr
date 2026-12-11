@@ -247,6 +247,103 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('a revoked movie profile needs attention until retry restores approval',
+      (tester) async {
+    final row = <String, dynamic>{
+      'id': 7,
+      'media_type': 'movie',
+      'title': 'Selected movie',
+      'movie_profile_restricted': true,
+      'quality_profile_id': 8,
+      'delivery': [
+        {'state': 'attention', 'code': 'movie_profile_unavailable'}
+      ],
+    };
+    final adapter = _ApprovalsAdapter(pending: [row]);
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(_FakeAuthNotifier.new),
+      backendClientProvider.overrideWithValue(
+          Dio(BaseOptions(baseUrl: 'http://localhost'))
+            ..httpClientAdapter = adapter),
+      realtimeEventsProvider.overrideWithValue(const Stream<WsEvent>.empty()),
+    ], child: const MaterialApp(home: PendingRequestsScreen())));
+    await tester.pumpAndSettle();
+    expect(find.text('Needs attention'), findsOneWidget);
+    expect(find.textContaining('The saved movie quality profile'), findsOneWidget);
+    expect(find.byTooltip('Approve'), findsNothing);
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(adapter.deliveryActions.single, {'action': 'retry'});
+    expect(find.text('Needs attention'), findsOneWidget);
+    expect(adapter.approvalBodies, isEmpty);
+
+    // The server still requires a separate approval after the profile returns.
+    row['delivery'] = [{'state': 'approval'}];
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(find.text('Needs attention'), findsNothing);
+    await tester.tap(find.byTooltip('Approve'));
+    await tester.pumpAndSettle();
+    expect(find.text('This request will use the saved movie quality profile.'),
+        findsOneWidget);
+    expect(find.byType(DropdownButtonFormField<int?>), findsNothing);
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Approve'));
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.single, isEmpty);
+  });
+
+  testWidgets('approval of a removed Missing TV profile shows attention and retries',
+      (tester) async {
+    final row = <String, dynamic>{
+      'id': 7,
+      'media_type': 'tv',
+      'title': 'Saved series',
+      'instance_name': 'TV HD',
+      'season_scope': '[1]',
+      'request_mode': 'missing',
+      'source_seasons': [1],
+      'tv_profile_restricted': true,
+      'quality_profile_id': 8,
+      'delivery': [{'state': 'approval'}],
+    };
+    const blocked = [
+      {'state': 'attention', 'code': 'tv_profile_unavailable'}
+    ];
+    final adapter = _ApprovalsAdapter(pending: [row],
+        approvalResponse: const {'status': 'pending', 'delivery': blocked});
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(_FakeAuthNotifier.new),
+      backendClientProvider.overrideWithValue(
+          Dio(BaseOptions(baseUrl: 'http://localhost'))
+            ..httpClientAdapter = adapter),
+      realtimeEventsProvider.overrideWithValue(const Stream<WsEvent>.empty()),
+    ], child: const MaterialApp(home: PendingRequestsScreen())));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Approve'));
+    await tester.pumpAndSettle();
+    expect(find.text('This request will use the saved TV quality profile.'),
+        findsOneWidget);
+    expect(find.byType(DropdownButtonFormField<int?>), findsNothing);
+    row['delivery'] = blocked;
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Approve'));
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.single, isEmpty);
+    expect(find.text('Needs attention'), findsOneWidget);
+    expect(find.byTooltip('Approve'), findsNothing);
+
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(adapter.deliveryActions.single, {'action': 'retry'});
+    expect(find.text('Needs attention'), findsOneWidget);
+
+    row['delivery'] = [{'state': 'approval'}];
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(find.text('Needs attention'), findsNothing);
+    expect(find.byTooltip('Approve'), findsOneWidget);
+    expect(adapter.approvalBodies, hasLength(1));
+  });
+
   testWidgets('saved delivery shows its actual blocker without a waiting claim',
       (tester) async {
     const message =
@@ -990,6 +1087,7 @@ class _ApprovalsAdapter implements HttpClientAdapter {
   Map<String, dynamic> approvalResponse;
   final int approvalStatusCode;
   final List<Map<String, dynamic>> approvalBodies = [];
+  final List<Map<String, dynamic>> deliveryActions = [];
 
   /// Rows the server is retrying itself, and the status it answers the waiting
   /// endpoint with. 404 stands in for a server that predates the endpoint.
@@ -1016,6 +1114,10 @@ class _ApprovalsAdapter implements HttpClientAdapter {
     Stream<Uint8List>? requestStream,
     Future<void>? cancelFuture,
   ) async {
+    if (options.method == 'POST' && options.uri.path == '/api/requests/7/delivery') {
+      final bytes = await requestStream!.expand((chunk) => chunk).toList();
+      deliveryActions.add(jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>);
+    }
     if (options.method == 'POST' &&
         options.uri.path == '/api/admin/requests/7/approve') {
       final bytes = <int>[];

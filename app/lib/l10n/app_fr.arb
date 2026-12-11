@@ -3990,5 +3990,17 @@
   "narrationsLoadFailed": "Impossible de vérifier les enregistrements de cette bibliothèque.",
   "settingsMetadataFollowApp": "Suivre la langue de l’application",
   "settingsMetadataLanguageHelp": "Utiliser les titres, descriptions et illustrations de films et séries traduits lorsqu’ils sont disponibles. Les filtres de langue originale, les dates de sortie et la langue audio restent inchangés.",
-  "settingsMetadataServerUpdate": "Mettez à jour votre serveur Cantinarr pour choisir la langue des métadonnées. Les titres utilisent actuellement leur langue source."
+  "settingsMetadataServerUpdate": "Mettez à jour votre serveur Cantinarr pour choisir la langue des métadonnées. Les titres utilisent actuellement leur langue source.",
+  "settingsMovieAllowedProfiles": "Profils de qualité autorisés pour les films",
+  "settingsMovieLimitProfiles": "Limiter les profils de qualité des films",
+  "settingsMovieLimitProfilesHelp": "Choisissez les profils que cette personne peut utiliser pour demander des films dans cette bibliothèque. Désactivez cette option pour autoriser tous les profils.",
+  "settingsMovieNoProfiles": "Cette bibliothèque ne contient aucun profil de qualité.",
+  "settingsMovieKeepSavedProfile": "Cette demande utilisera le profil de qualité enregistré.",
+  "settingsMovieProfileNeedsAttention": "Le profil de qualité enregistré est indisponible ou n’est plus autorisé. Rétablissez-le et réessayez, ou clôturez la demande.",
+  "settingsTvAllowedProfiles": "Profils de qualité TV autorisés",
+  "settingsTvLimitProfiles": "Limiter les profils de qualité TV",
+  "settingsTvLimitProfilesHelp": "Choisissez les profils que cette personne peut utiliser pour les demandes de séries dans cette bibliothèque. Les demandes d’épisodes manquants sont indisponibles tant que cette limite est active.",
+  "settingsTvKeepSavedProfile": "Cette demande utilisera le profil de qualité TV enregistré.",
+  "settingsTvProfileNeedsAttention": "Le profil de qualité enregistré ou celui de la série est indisponible ou n’est plus autorisé. Vérifiez les profils et réessayez, ou clôturez la demande.",
+  "settingsMissingTvProfileRestricted": "Les demandes d’épisodes manquants sont indisponibles lorsque les profils de qualité sont limités dans cette bibliothèque. Vous pouvez demander une copie pour la bibliothèque."
 }

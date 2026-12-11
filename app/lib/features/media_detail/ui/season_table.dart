@@ -7,6 +7,7 @@ import '../../media_download/data/media_download_models.dart';
 import '../../media_download/ui/media_download_button.dart';
 import '../../request/data/request_service.dart';
 import '../../request/logic/request_provider.dart';
+import '../../request/ui/request_options_sheet.dart';
 
 /// Interactive per-season request table (Overseerr-style): one row per season
 /// with a checkbox, "Season N" (with its first-air year when TMDB knows one),
@@ -37,7 +38,7 @@ class SeasonTable extends StatefulWidget {
   /// Called after a season request is accepted, so the caller can nudge
   /// stale-by-design surfaces (the shell's search-chip snapshot).
   final VoidCallback? onRequested;
-  final Future<bool> Function()? confirmDestination;
+  final Future<RequestOptionsResult?> Function()? confirmDestination;
 
   /// Exact episode files currently present in Sonarr, grouped per season.
   /// A season with multiple files opens a picker so one browser gesture starts
@@ -223,8 +224,10 @@ class _SeasonTableState extends State<SeasonTable> {
       _confirming = widget.confirmDestination != null;
     });
     try {
-      if (widget.confirmDestination != null &&
-          !await widget.confirmDestination!()) return;
+      final confirm = widget.confirmDestination;
+      final selection =
+          confirm == null ? const RequestOptionsResult() : await confirm();
+      if (selection == null) return;
       if (!mounted || notifier != widget.notifier) return;
       setState(() => _confirming = false);
       // The destination's refreshed status may cover or block these seasons.
@@ -235,6 +238,7 @@ class _SeasonTableState extends State<SeasonTable> {
         title: widget.sourceTitle ?? widget.title,
         tvdbId: widget.tvdbId,
         seasons: seasons,
+        qualityProfileId: selection.qualityProfileId,
       );
       if (!mounted ||
           notifier != widget.notifier ||

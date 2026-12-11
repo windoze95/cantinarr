@@ -10,8 +10,13 @@ class MediaAvailabilityPanel extends StatefulWidget {
   final RequestNotifier notifier;
   final VoidCallback? onLibraryCopy;
   final VoidCallback? onFollow;
+  final bool tvProfileRestricted;
   const MediaAvailabilityPanel(
-      {super.key, required this.notifier, this.onLibraryCopy, this.onFollow});
+      {super.key,
+      required this.notifier,
+      this.onLibraryCopy,
+      this.onFollow,
+      this.tvProfileRestricted = false});
   @override
   State<MediaAvailabilityPanel> createState() => _MediaAvailabilityPanelState();
 }
@@ -38,8 +43,11 @@ class _MediaAvailabilityPanelState extends State<MediaAvailabilityPanel> {
     final l = context.l10n;
     final state = widget.notifier.state;
     final availability = state.availability;
-    if (availability == null && state.following.isEmpty)
+    if (availability == null &&
+        state.following.isEmpty &&
+        !widget.tvProfileRestricted) {
       return const SizedBox.shrink();
+    }
     final names = availability?.sources
             .where((source) =>
                 source.state == 'available' ||
@@ -72,7 +80,10 @@ class _MediaAvailabilityPanelState extends State<MediaAvailabilityPanel> {
                 l.availabilityLibraryRequest(
                     browseLabel(context, state.status.label)),
                 textAlign: TextAlign.center),
-          if ((availability?.hasFiles == true || availability?.isKnown == false) && widget.onLibraryCopy != null)
+          if ((widget.tvProfileRestricted ||
+                  availability?.hasFiles == true ||
+                  availability?.isKnown == false) &&
+              widget.onLibraryCopy != null)
             TextButton.icon(
                 onPressed: state.isRequesting ? null : widget.onLibraryCopy,
                 icon: const Icon(Icons.library_add_outlined),

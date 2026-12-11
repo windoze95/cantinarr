@@ -8438,5 +8438,17 @@
   "narrationsLoadFailed": "Couldn’t check the recordings in this library.",
   "settingsMetadataFollowApp": "Follow app language",
   "settingsMetadataLanguageHelp": "Use translated movie and TV titles, descriptions, and artwork when available. Original language filters, release dates, and audio are unchanged.",
-  "settingsMetadataServerUpdate": "Update your Cantinarr server to choose metadata language. Titles currently use their source language."
+  "settingsMetadataServerUpdate": "Update your Cantinarr server to choose metadata language. Titles currently use their source language.",
+  "settingsMovieAllowedProfiles": "Allowed movie quality profiles",
+  "settingsMovieLimitProfiles": "Limit movie quality profiles",
+  "settingsMovieLimitProfilesHelp": "Choose which profiles this person can use when requesting movies in this library. Turn off to allow any profile.",
+  "settingsMovieNoProfiles": "This library has no quality profiles.",
+  "settingsMovieKeepSavedProfile": "This request will use the saved movie quality profile.",
+  "settingsMovieProfileNeedsAttention": "The saved movie quality profile is unavailable or no longer allowed. Restore it and try again, or close the request.",
+  "settingsTvAllowedProfiles": "Allowed TV quality profiles",
+  "settingsTvLimitProfiles": "Limit TV quality profiles",
+  "settingsTvLimitProfilesHelp": "Choose which profiles this person can use for regular series requests in this library. Missing TV is unavailable while this limit is on.",
+  "settingsTvKeepSavedProfile": "This request will use the saved TV quality profile.",
+  "settingsTvProfileNeedsAttention": "The saved quality profile or the series profile is unavailable or no longer allowed. Review the profiles and try again, or close the request.",
+  "settingsMissingTvProfileRestricted": "Missing TV is unavailable with quality profile restrictions in this library. You can request a library copy instead."
 }

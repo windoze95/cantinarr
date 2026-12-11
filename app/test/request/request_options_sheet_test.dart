@@ -14,6 +14,7 @@ void main() {
     canChooseQuality: true,
     defaultSeasonScope: SeasonScope.all,
     qualityProfiles: [
+      QualityProfileOption(id: 6, name: 'HD-720p'),
       QualityProfileOption(id: 7, name: 'HD-1080p'),
     ],
   );
@@ -28,6 +29,7 @@ void main() {
   Future<RequestOptionsResult? Function()> openSheet(
     WidgetTester tester, {
     List<LibraryChoice> libraries = twoLibraries,
+    String selectedLibraryId = 'radarr-main',
     Future<RequestOptions?> Function(String libraryId)? onLibraryOptions,
   }) async {
     RequestOptionsResult? result;
@@ -43,7 +45,7 @@ void main() {
                     builder: (_) => RequestOptionsSheet(
                       options: options,
                       libraries: libraries,
-                      selectedLibraryId: 'radarr-main',
+                      selectedLibraryId: selectedLibraryId,
                       onLibraryOptions: onLibraryOptions,
                     ),
                   );
@@ -90,11 +92,18 @@ void main() {
           canChooseQuality: true,
           defaultSeasonScope: SeasonScope.all,
           qualityProfiles: [
-            QualityProfileOption(id: 42, name: '4K Remux'),
+            QualityProfileOption(id: 7, name: '4K Remux'),
           ],
         );
       },
     );
+
+    await tester.tap(find.byType(DropdownButtonFormField<int?>));
+    await tester.pumpAndSettle();
+    expect(find.text('HD-720p'), findsOneWidget);
+    expect(find.text('4K Remux'), findsNothing);
+    await tester.tap(find.text('HD-1080p'));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('4K Movies'));
     await tester.pumpAndSettle();
@@ -105,6 +114,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('4K Remux'), findsOneWidget);
     expect(find.text('HD-1080p'), findsNothing);
+    expect(find.text('HD-720p'), findsNothing);
     await tester.tap(find.text('Default').last);
     await tester.pumpAndSettle();
 
@@ -123,6 +133,42 @@ void main() {
 
     expect(find.text('Library'), findsNothing);
     expect(find.text('Movies'), findsNothing);
+  });
+
+  testWidgets('TV picker clears a profile ID also allowed by a sibling',
+      (tester) async {
+    final result = await openSheet(
+      tester,
+      libraries: const [
+        LibraryChoice(id: 'sonarr-main', name: 'TV'),
+        LibraryChoice(id: 'sonarr-remux', name: 'TV Remux'),
+      ],
+      selectedLibraryId: 'sonarr-main',
+      onLibraryOptions: (id) async {
+        expect(id, 'sonarr-remux');
+        return const RequestOptions(
+          canChooseSeason: false,
+          canChooseQuality: true,
+          defaultSeasonScope: SeasonScope.all,
+          qualityProfiles: [QualityProfileOption(id: 7, name: 'Sibling 1080p')],
+        );
+      },
+    );
+    final quality = find.byType(DropdownButtonFormField<int?>);
+    await tester.tap(quality);
+    await tester.pumpAndSettle();
+    expect(find.text('4K'), findsNothing);
+    await tester.tap(find.text('HD-1080p'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('TV Remux'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<DropdownButtonFormField<int?>>(quality).initialValue,
+        isNull);
+    expect(find.text('HD-1080p'), findsNothing);
+    await tester.tap(find.text('Request'));
+    await tester.pumpAndSettle();
+    expect(result()?.instanceId, 'sonarr-remux');
+    expect(result()?.qualityProfileId, isNull);
   });
 
   testWidgets('switching libraries waits for options and discards late reads',

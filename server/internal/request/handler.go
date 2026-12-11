@@ -455,6 +455,10 @@ func requestErrorStatus(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, ErrTVMatchStale):
 		return http.StatusConflict
+	case errors.Is(err, errProfileNotAllowed), errors.Is(err, errProfilePolicyChanged):
+		return http.StatusConflict
+	case errors.Is(err, errProfilesUnreadable):
+		return http.StatusServiceUnavailable
 	case errors.Is(err, ErrChaptarrInstanceForbidden), errors.Is(err, ErrLidarrInstanceForbidden), errors.Is(err, ErrArrInstanceForbidden):
 		return http.StatusForbidden
 	case errors.Is(err, ErrChaptarrInstanceInvalid), errors.Is(err, ErrLidarrInstanceInvalid), errors.Is(err, ErrArrInstanceInvalid):
@@ -660,7 +664,68 @@ func (h *Handler) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, dto)
+	writeJSON(w, http.StatusOK, struct {
+		UserSettingsDTO
+		RadarrProfileRestrictions bool `json:"radarr_profile_restrictions"`
+		SonarrProfileRestrictions bool `json:"sonarr_profile_restrictions"`
+	}{dto, true, true})
+}
+
+func (h *Handler) GetMovieProfileSettings(w http.ResponseWriter, r *http.Request) {
+	h.profileSettings(w, r, "radarr", radarrProfilePolicies, false)
+}
+
+func (h *Handler) UpdateMovieProfileSettings(w http.ResponseWriter, r *http.Request) {
+	h.profileSettings(w, r, "radarr", radarrProfilePolicies, true)
+}
+
+func (h *Handler) GetTVProfileSettings(w http.ResponseWriter, r *http.Request) {
+	h.profileSettings(w, r, "sonarr", sonarrProfilePolicies, false)
+}
+
+func (h *Handler) UpdateTVProfileSettings(w http.ResponseWriter, r *http.Request) {
+	h.profileSettings(w, r, "sonarr", sonarrProfilePolicies, true)
+}
+
+func (h *Handler) profileSettings(w http.ResponseWriter, r *http.Request, serviceType string, table profilePolicyTable, update bool) {
+	claims := auth.GetClaims(r.Context())
+	if claims == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	userID, err := strconv.ParseInt(chi.URLParam(r, "userID"), 10, 64)
+	if err != nil || userID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user id"})
+		return
+	}
+	instanceID := chi.URLParam(r, "instanceID")
+	var view *qualityProfileSettings
+	if update {
+		var body struct {
+			AllowedProfileIDs *[]int `json:"allowed_profile_ids"`
+		}
+		if err = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil || body.AllowedProfileIDs == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "allowed_profile_ids must be an array"})
+			return
+		}
+		err = h.service.setProfileSettings(claims.UserID, userID, instanceID, serviceType, table, *body.AllowedProfileIDs)
+	} else {
+		view, err = h.service.getProfileSettings(claims.UserID, userID, instanceID, serviceType, table)
+	}
+	if err != nil {
+		status := requestErrorStatus(err)
+		message := err.Error()
+		if status == http.StatusInternalServerError {
+			message = "could not load or save request quality settings"
+		}
+		writeJSON(w, status, map[string]string{"error": message})
+		return
+	}
+	if update {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 // UpdateUserSettings persists one user's per-user request overrides.

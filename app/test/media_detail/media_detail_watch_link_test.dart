@@ -60,6 +60,8 @@ void main() {
     int watchStatus = 200,
     MediaAppLauncher? launcher,
     Map<String, dynamic>? availability,
+    Map<String, dynamic> requestOptions = const {},
+    List<Map<String, dynamic>> tvSeasons = const [],
   }) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -87,6 +89,8 @@ void main() {
       availability: availability,
       links: links,
       watchStatus: watchStatus,
+      requestOptions: requestOptions,
+      tvSeasons: tvSeasons,
     );
     final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
       ..httpClientAdapter = adapter;
@@ -129,6 +133,80 @@ void main() {
     expect(find.text('Available'), findsOneWidget);
     expect(adapter.watchRequests, isEmpty);
     expect(find.textContaining('Watch on'), findsNothing);
+  });
+
+  const restrictedTVOptions = {
+    'tv_profile_restricted': true,
+    'can_choose_quality': true,
+    'quality_profiles': [
+      {'id': 7, 'name': '720p'},
+      {'id': 8, 'name': '1080p'},
+    ],
+  };
+
+  Future<void> chooseTVProfile(WidgetTester tester) async {
+    await tester.tap(find.byType(DropdownButtonFormField<int?>));
+    await tester.pumpAndSettle();
+    expect(find.text('4K'), findsNothing);
+    await tester.tap(find.text('1080p'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Request').last);
+    await tester.pumpAndSettle();
+  }
+
+  for (final copy in [false, true]) {
+    testWidgets('restricted TV submits the chosen profile (library copy: $copy)',
+        (tester) async {
+      final adapter = await pumpDetail(
+        tester,
+        status: 'unavailable',
+        links: [],
+        mediaType: MediaType.tv,
+        availability: {'status': 'unavailable', 'status_known': true},
+        requestOptions: restrictedTVOptions,
+      );
+      final action = find.text(copy ? 'Request in library' : 'Request');
+      await tester.ensureVisible(action);
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+      await chooseTVProfile(tester);
+      expect(adapter.submissions.single, containsPair('request_mode', copy ? 'library_copy' : 'missing'));
+      expect(adapter.submissions.single, containsPair('instance_id', 'sonarr-main'));
+      expect(adapter.submissions.single, containsPair('quality_profile_id', 8));
+    });
+  }
+
+  testWidgets('restricted Follow selected seasons keeps the profile and exact season',
+      (tester) async {
+    final adapter = await pumpDetail(
+      tester,
+      status: 'unavailable',
+      links: [],
+      mediaType: MediaType.tv,
+      availability: {'status': 'partial', 'status_known': true},
+      requestOptions: {
+        ...restrictedTVOptions,
+        'can_choose_season': true,
+      },
+      tvSeasons: [
+        {'id': 1, 'season_number': 1, 'name': 'First season'},
+        {'id': 2, 'season_number': 2, 'name': 'Second season'},
+      ],
+    );
+    final follow = find.text('Follow selected seasons');
+    await tester.ensureVisible(follow);
+    await tester.tap(follow);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(CheckboxListTile, 'Second season'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Follow selected seasons'));
+    await tester.pumpAndSettle();
+    expect(adapter.submissions, isEmpty);
+    await chooseTVProfile(tester);
+    expect(adapter.submissions.single, containsPair('request_mode', 'missing'));
+    expect(adapter.submissions.single, containsPair('instance_id', 'sonarr-main'));
+    expect(adapter.submissions.single, containsPair('quality_profile_id', 8));
+    expect(adapter.submissions.single, containsPair('seasons', [2]));
   });
 
   for (final server in [_plex, _jellyfin, _emby]) {
@@ -558,12 +636,17 @@ class _JsonAdapter implements HttpClientAdapter {
   final List<Map<String, dynamic>> links;
   final int watchStatus;
   final List<Uri> watchRequests = [];
+  final Map<String, dynamic> requestOptions;
+  final List<Map<String, dynamic>> tvSeasons;
+  final List<Map<String, dynamic>> submissions = [];
 
   _JsonAdapter({
     required this.status,
     this.availability,
     required this.links,
     required this.watchStatus,
+    required this.requestOptions,
+    required this.tvSeasons,
   });
 
   @override
@@ -582,6 +665,12 @@ class _JsonAdapter implements HttpClientAdapter {
       if (code != 200) body = {'error': 'temporarily unavailable'};
     } else if (path.endsWith('/status')) {
       body = {'status': status, 'seasons': <dynamic>[], if (availability != null) 'availability': availability};
+    } else if (path == '/api/requests/options') {
+      body = requestOptions;
+    } else if (path == '/api/requests' && options.method == 'POST') {
+      final bytes = await requestStream!.expand((chunk) => chunk).toList();
+      submissions.add(jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>);
+      body = {'status': 'requested'};
     } else if (path.endsWith('/recommendations') || path.endsWith('/similar')) {
       body = {'results': <dynamic>[]};
     } else if (path.contains('/api/media/tv/')) {
@@ -590,7 +679,7 @@ class _JsonAdapter implements HttpClientAdapter {
         'name': 'The Show',
         'first_air_date': '2008-01-20',
         'external_ids': {'tvdb_id': 81189},
-        'seasons': <dynamic>[],
+        'seasons': tvSeasons,
       };
     } else if (path.contains('/api/media/movie/')) {
       body = {
