@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/windoze95/cantinarr-server/internal/radarr"
 	"github.com/windoze95/cantinarr-server/internal/requestquota"
 )
 
@@ -202,29 +203,26 @@ func (s *Service) dispatchMovie(ctx context.Context, id int64, token string, r *
 		}
 		return nil
 	}
-	r.beforeMovieMutation = func(profileID int, policy qualityProfilePolicy) error {
-		if _, _, err := s.resolveRadarr(r.userID, r.instanceID); err != nil {
-			return err
-		}
+	r.beforeMovieMutation = func(prepare func() error, checkProfile func(qualityProfilePolicy) error) error {
 		if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "movie", r.tmdbID); err != nil {
 			return err
 		}
 		if err := checkMedia(); err != nil {
 			return err
 		}
+		prepareErr := prepare()
+		if _, err := s.deliveryInstance(r.userID, "movie", r.instanceID); err != nil {
+			return err
+		}
+		if prepareErr != nil {
+			return prepareErr
+		}
 		return s.startDeliveryChecked(ctx, id, "", token, func(tx *sql.Tx) error {
 			current, err := radarrProfilePolicies.read(tx, r.userID, r.instanceID)
 			if err != nil {
 				return err
 			}
-			if !current.allows(profileID) || !current.allows(r.qualityProfileID) {
-				return errProfileNotAllowed
-			}
-			if len(current) != 0 && len(policy) == 0 {
-				// This attempt didn't validate the saved ID against live Radarr.
-				return errProfilePolicyChanged
-			}
-			return nil
+			return checkProfile(current)
 		})
 	}
 	if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "movie", r.tmdbID); err != nil {
@@ -246,6 +244,8 @@ func (s *Service) dispatchMovie(ctx context.Context, id int64, token string, r *
 			s.finishDelivery(id, "", token, "complete", StatusAvailable, nil)
 		case errors.Is(err, errProfileNotAllowed):
 			s.finishDelivery(id, "", token, "attention", movieProfileAttention, nil)
+		case errors.Is(err, ErrArrInstanceForbidden), errors.Is(err, ErrArrInstanceInvalid), errors.Is(err, ErrTitleNotAvailable):
+			s.finishDelivery(id, "", token, "attention", "access_unavailable", nil)
 		default:
 			s.finishDelivery(id, "", token, "retry", "library_unavailable", err)
 		}
@@ -258,6 +258,81 @@ func (s *Service) dispatchMovie(ctx context.Context, id int64, token string, r *
 }
 
 var errMovieCovered = errors.New("movie became available before delivery")
+
+func (s *Service) reviveMovie(r *resolvedRequest, client *radarr.Client, existing *radarr.Movie) (string, string, error) {
+	if existing.ID <= 0 {
+		return "", "", errors.New("the existing Radarr movie has no native ID")
+	}
+	var profiles []QualityProfile
+	var liveProfileID int
+	prepare := func() error {
+		// Fetch the exact record last, as the profile or file can change even
+		// while Radarr is serving the profile list or accepting the monitor.
+		var profileErr error
+		profiles, profileErr = readLiveMovieProfiles(client)
+		movie, err := client.GetMovie(existing.ID)
+		if err != nil {
+			return err
+		}
+		if movie.ID != existing.ID || movie.TmdbID != r.tmdbID {
+			return errors.New("the existing Radarr movie changed identity")
+		}
+		if movie.HasFile {
+			return errMovieCovered
+		}
+		liveProfileID = movie.QualityProfileID
+		return profileErr
+	}
+	validate := func(policy qualityProfilePolicy) error {
+		if err := policy.validate(profiles, liveProfileID); err != nil {
+			return err
+		}
+		if r.movieProfilePinned || len(policy) != 0 {
+			return policy.validate(profiles, r.qualityProfileID)
+		}
+		return nil
+	}
+	check := func() error {
+		if r.beforeMovieMutation != nil {
+			return r.beforeMovieMutation(prepare, validate)
+		}
+		if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "movie", r.tmdbID); err != nil {
+			return err
+		}
+		prepareErr := prepare()
+		if _, err := s.deliveryInstance(r.userID, "movie", r.instanceID); err != nil {
+			return err
+		}
+		if prepareErr != nil {
+			return prepareErr
+		}
+		policy, err := radarrProfilePolicies.read(s.db, r.userID, r.instanceID)
+		if err != nil {
+			return err
+		}
+		return validate(policy)
+	}
+	var guardErr error
+	guarded := client.WithMutationGuard(func() error {
+		guardErr = check()
+		return guardErr
+	})
+	ids := []int{existing.ID}
+	if err := guarded.SetMoviesMonitored(ids, true); err == nil {
+		// The search itself is best effort after monitoring. Its guard is not.
+		_ = guarded.TriggerMoviesSearch(ids)
+	} else if guardErr == nil {
+		return "", "", fmt.Errorf("monitor movie failed: %w", err)
+	}
+	if errors.Is(guardErr, errMovieCovered) {
+		return StatusAvailable, existing.Title, nil
+	}
+	if guardErr != nil {
+		return "", "", guardErr
+	}
+	r.newWork = true
+	return StatusRequested, existing.Title, nil
+}
 
 func (s *Service) migrateMovieApproval(id int64, r *resolvedRequest) error {
 	_, instanceID, err := s.resolveRadarr(r.userID, r.instanceID)

@@ -443,6 +443,49 @@ func TestMissingTVProfilePolicyOnLegacyRequestsAndFollowers(t *testing.T) {
 		if err := s.db.QueryRow(`SELECT state,pause_code FROM request_tv_follows WHERE request_id=?`, active.RequestID).Scan(&state, &code); err != nil || state != "paused" || code != tvProfileAttention {
 			t.Fatalf("follower = %q %q, %v", state, code, err)
 		}
+
+		// Restoring access to the original profile does not resume a paused
+		// follow. A delivered request also cannot be retried as a delivery.
+		if err := s.setProfileSettings(admin, uid, instanceID, "sonarr", sonarrProfilePolicies, []int{7}); err != nil {
+			t.Fatal(err)
+		}
+		followMissingTV(t, s)
+		if _, err := s.DeliveryAction(context.Background(), uid, active.RequestID, "retry", ""); err == nil {
+			t.Fatal("completed delivery unexpectedly accepted a retry")
+		}
+		following, err := s.tvFollowing(uid, 200, instanceID)
+		if err != nil || len(following) != 1 || following[0].State != "paused" || !following[0].CanStop ||
+			len(f.adds)+len(f.monitorWrites)+len(f.commands) != writes {
+			t.Fatalf("restoring the profile must leave the paused follow alone: %+v, %v", following, err)
+		}
+		stopped, err := s.StopTVFollow(uid, active.RequestID)
+		if err != nil || stopped.State != "stopped" {
+			t.Fatalf("stop paused follow = %+v, %v", stopped, err)
+		}
+		f.mu.Lock()
+		f.files[5], f.files[6], f.files[7] = true, true, true
+		f.mu.Unlock()
+		replacement, err := s.CreateMediaRequest(uid, &CreateRequest{
+			TmdbID: 200, MediaType: "tv", Title: "Show", InstanceID: instanceID,
+			Seasons: []int{1}, RequestMode: RequestModeMissing,
+		})
+		if err != nil || replacement.RequestID == active.RequestID {
+			t.Fatalf("follow again = %+v, %v", replacement, err)
+		}
+		retryMissingTV(t, s)
+		f.mu.Lock()
+		f.files[8] = true
+		f.count = 9
+		f.mu.Unlock()
+		followMissingTV(t, s)
+		following, err = s.tvFollowing(uid, 200, instanceID)
+		if err != nil || len(following) != 2 || following[0].RequestID != replacement.RequestID || following[0].State != "active" ||
+			!slices.Equal(following[0].SourceSeasons, []int{1}) || following[1].RequestID != active.RequestID || following[1].State != "stopped" {
+			t.Fatalf("replacement follow = %+v, %v", following, err)
+		}
+		if len(f.adds) != 1 || fmt.Sprint(f.commands[3:]) != "[[108] [109]]" || fmt.Sprint(f.monitorWrites[3:]) != "[[108] [109]]" {
+			t.Fatalf("replacement must only acquire exact missing episodes: adds=%v monitor=%v search=%v", f.adds, f.monitorWrites, f.commands)
+		}
 	})
 }
 

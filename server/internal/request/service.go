@@ -933,7 +933,7 @@ type resolvedRequest struct {
 	previewOnly           bool
 	authority             string
 	beforeMutation        func() error
-	beforeMovieMutation   func(int, qualityProfilePolicy) error
+	beforeMovieMutation   func(prepare func() error, checkProfile func(qualityProfilePolicy) error) error
 	newSubmission         bool // public intake only; approval replays never emit creation
 	newWork               bool // a new arr record or genuinely revived monitoring
 	userID                int64
@@ -2261,6 +2261,9 @@ func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
 	if existing != nil && existing.Monitored {
 		return StatusRequested, existing.Title, nil
 	}
+	if existing != nil {
+		return s.reviveMovie(r, radarrClient, existing)
+	}
 
 	policy, err := radarrProfilePolicies.read(s.db, r.userID, r.instanceID)
 	if err != nil {
@@ -2270,27 +2273,16 @@ func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
 	if !policy.allows(r.qualityProfileID) {
 		return "", "", errProfileNotAllowed
 	}
-	var profiles []QualityProfile
-	if strict || existing == nil {
-		profiles, err = readLiveMovieProfiles(radarrClient)
-		if err != nil {
-			return "", "", err
-		}
+	profiles, err := readLiveMovieProfiles(radarrClient)
+	if err != nil {
+		return "", "", err
 	}
 	profileID := r.qualityProfileID
 	if strict {
 		if err = policy.validate(profiles, profileID); err != nil {
 			return "", "", err
 		}
-	}
-	if existing != nil {
-		profileID = existing.QualityProfileID
-		if len(policy) != 0 {
-			if err = policy.validate(profiles, profileID); err != nil {
-				return "", "", err
-			}
-		}
-	} else if !strict && policy.validate(profiles, profileID) != nil {
+	} else if policy.validate(profiles, profileID) != nil {
 		if len(profiles) == 0 {
 			return "", "", errProfilesUnreadable
 		}
@@ -2300,41 +2292,30 @@ func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
 	if r.beforeMovieMutation != nil {
 		liveClient := radarrClient
 		radarrClient = radarrClient.WithMutationGuard(func() error {
-			if strict {
+			guardErr = r.beforeMovieMutation(func() error {
+				if !strict {
+					return nil
+				}
 				profiles, err := readLiveMovieProfiles(liveClient)
-				switch {
-				case err != nil:
-					guardErr = err
-				case policy.validate(profiles, r.qualityProfileID) != nil,
-					policy.validate(profiles, profileID) != nil:
-					guardErr = errProfileNotAllowed
+				if err != nil {
+					return err
 				}
-				if guardErr != nil {
-					return guardErr
+				if policy.validate(profiles, r.qualityProfileID) != nil {
+					return errProfileNotAllowed
 				}
-			}
-			guardErr = r.beforeMovieMutation(profileID, policy)
+				return policy.validate(profiles, profileID)
+			}, func(current qualityProfilePolicy) error {
+				if !current.allows(profileID) || !current.allows(r.qualityProfileID) {
+					return errProfileNotAllowed
+				}
+				if len(current) != 0 && len(policy) == 0 {
+					// This attempt didn't validate the saved ID against live Radarr.
+					return errProfilePolicyChanged
+				}
+				return nil
+			})
 			return guardErr
 		})
-	}
-	if existing != nil {
-		// The movie is in Radarr without a file. If it isn't monitored Radarr
-		// will never grab it, so a fresh request revives it (monitor + search)
-		// instead of reporting "requested" while nothing would ever happen.
-		if err := radarrClient.SetMoviesMonitored([]int{existing.ID}, true); err != nil {
-			if guardErr != nil {
-				return "", "", guardErr
-			}
-			return "", "", fmt.Errorf("monitor movie failed: %w", err)
-		}
-		// Best-effort: with the movie monitored again, RSS will still pick
-		// it up even if this immediate search fails.
-		_ = radarrClient.TriggerMoviesSearch([]int{existing.ID})
-		if guardErr != nil {
-			return "", "", guardErr
-		}
-		r.newWork = true
-		return StatusRequested, existing.Title, nil
 	}
 
 	lookup, err := radarrClient.LookupByTMDB(r.tmdbID)

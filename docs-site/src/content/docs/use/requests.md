@@ -52,6 +52,14 @@ Use cancellation when you no longer want a saved request and the control is avai
 
 Changing a default library later does not silently move an existing saved request. It stays tied to its original library. See [request troubleshooting](/troubleshooting/requests/).
 
+### Replace a follow paused by a quality profile change
+
+If the show's details say **Episode following paused** because of a quality profile, fixing the profiles leaves the old follow paused. To start a replacement, the show must still have verified playable media and season selection must be enabled for your account.
+
+1. Ask your administrator to make the series' current Sonarr profile available and allowed for you in the original TV library.
+2. On the show's details, select **Stop following** on the paused follow.
+3. Select **Follow selected seasons**, confirm the same TV library, and select the seasons again. Use an allowed quality profile if asked. This starts a new request under your usual approval and allowance rules.
+
 ## TV names and season numbers
 
 TMDB and Sonarr's TVDB catalog sometimes organize a show differently. If the wrong series or seasons are selected, report the exact mismatch. An administrator can use **Correct TV match**. Do not keep requesting a similarly named show as a workaround.

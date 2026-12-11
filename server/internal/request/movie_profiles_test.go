@@ -3,6 +3,7 @@ package request
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -178,5 +179,105 @@ func TestMovieProfileRevokedAtMutationBoundary(t *testing.T) {
 	result, err := s.CreateMediaRequest(requester, &CreateRequest{MediaType: "movie", TmdbID: 550})
 	if err != nil || len(result.Delivery) != 1 || result.Delivery[0].Code != movieProfileAttention || radarr.addBody != nil {
 		t.Fatalf("mutation must stop: result=%+v add=%v err=%v", result, radarr.addBody, err)
+	}
+}
+
+func TestExistingMovieProfileAtMutationBoundaries(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		profileBeforeEditor int
+		profileAfterEditor  int
+		fileBeforeEditor    bool
+		fileAfterEditor     bool
+		revokeAfterEditor   bool
+		wantEditor          bool
+		wantSearch          bool
+		wantCode            string
+	}{
+		{name: "profile changed before monitoring", profileBeforeEditor: 1, wantCode: movieProfileAttention},
+		{name: "profile changed after monitoring", profileAfterEditor: 1, wantEditor: true, wantCode: movieProfileAttention},
+		{name: "profile no longer exists", profileBeforeEditor: 9, wantCode: movieProfileAttention},
+		{name: "still allowed after monitoring", profileAfterEditor: 8, wantEditor: true, wantSearch: true, wantCode: StatusRequested},
+		{name: "file arrived before monitoring", profileBeforeEditor: 1, fileBeforeEditor: true, wantCode: StatusAvailable},
+		{name: "file arrived after monitoring", profileAfterEditor: 1, fileAfterEditor: true, wantEditor: true, wantCode: StatusAvailable},
+		{name: "requester grant revoked after admin approved", revokeAfterEditor: true, wantEditor: true, wantCode: "access_unavailable"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeRadarr{
+				libraryJSON:  `[{"id":12,"tmdbId":550,"title":"Fight Club","qualityProfileId":7}]`,
+				profilesJSON: fixtureMovieProfiles,
+			}
+			fallback := f.handler(t)
+			var revoke func()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie/12" {
+					profile, hasFile := tt.profileBeforeEditor, tt.fileBeforeEditor
+					if f.editorBody != nil {
+						profile, hasFile = tt.profileAfterEditor, tt.fileAfterEditor
+					}
+					if profile == 0 {
+						profile = 7
+					}
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprintf(w, `{"id":12,"tmdbId":550,"title":"Fight Club","qualityProfileId":%d,"hasFile":%t}`, profile, hasFile)
+					return
+				}
+				fallback.ServeHTTP(w, r)
+				if tt.revokeAfterEditor && r.Method == http.MethodPut && r.URL.Path == "/api/v3/movie/editor" {
+					revoke()
+				}
+			}))
+			t.Cleanup(srv.Close)
+			s, requester, store, library, sibling := newTwoRadarrTestService(t, srv.URL, srv.URL)
+			admin := movieProfileUser(t, s, "admin", "admin")
+			settings := s.GetGlobalSettings()
+			settings.RequireApproval, settings.AllowQualityChoice = true, true
+			if err := s.SetGlobalSettings(settings); err != nil {
+				t.Fatal(err)
+			}
+			if tt.profileBeforeEditor != 9 {
+				if err := s.setMovieProfileSettings(admin, requester, library, []int{7, 8}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			revoke = func() {
+				if err := store.SetUserGrants(requester, map[string][]string{"radarr": {sibling}}); err != nil {
+					t.Errorf("revoke requester grant: %v", err)
+				}
+			}
+			pending, err := s.CreateMediaRequest(requester, &CreateRequest{
+				MediaType: "movie", TmdbID: 550, InstanceID: library, QualityProfileID: 8,
+			})
+			if err != nil || pending.Status != StatusPending {
+				t.Fatalf("submit = %+v, %v", pending, err)
+			}
+			approved, err := s.ApproveRequest(admin, pending.RequestID, nil)
+			if err != nil || len(approved.Delivery) != 1 || approved.Delivery[0].Code != tt.wantCode {
+				t.Fatalf("approve = %+v, %v; want delivery code %q", approved, err, tt.wantCode)
+			}
+			wantState := "complete"
+			if tt.wantCode == movieProfileAttention || tt.wantCode == "access_unavailable" {
+				wantState = "attention"
+			}
+			if approved.Delivery[0].State != wantState {
+				t.Fatalf("delivery = %+v; want %s", approved.Delivery[0], wantState)
+			}
+			ids := []any{float64(12)}
+			if f.addBody != nil || (f.editorBody != nil) != tt.wantEditor ||
+				(tt.wantEditor && !reflect.DeepEqual(f.editorBody, map[string]any{"movieIds": ids, "monitored": true})) {
+				t.Fatalf("unexpected Radarr writes: add=%v editor=%v", f.addBody, f.editorBody)
+			}
+			var commands []map[string]any
+			if tt.wantSearch {
+				commands = []map[string]any{{"name": "MoviesSearch", "movieIds": ids}}
+			}
+			if !reflect.DeepEqual(f.commands, commands) {
+				t.Fatalf("commands = %v; want %v", f.commands, commands)
+			}
+			saved, _, err := s.loadRequest(pending.RequestID)
+			if err != nil || saved.qualityProfileID != 8 || saved.instanceID != library {
+				t.Fatalf("saved request changed: %+v, %v", saved, err)
+			}
+		})
 	}
 }
