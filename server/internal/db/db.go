@@ -141,6 +141,8 @@ CREATE TABLE IF NOT EXISTS request_log (
     status TEXT NOT NULL DEFAULT 'requested',
     season_scope TEXT,
     quality_profile_id INTEGER,
+    movie_profile_pinned INTEGER NOT NULL DEFAULT 0,
+    tv_profile_pinned INTEGER NOT NULL DEFAULT 0,
     book_format TEXT,
     book_record_id INTEGER,
     search_term TEXT,
@@ -370,22 +372,6 @@ CREATE TABLE IF NOT EXISTS user_default_instances (
 CREATE TABLE IF NOT EXISTS user_instance_grants (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
-    PRIMARY KEY (user_id, instance_id)
-);
-
--- Movie request policy. Profile IDs are local to the named Radarr instance.
-CREATE TABLE IF NOT EXISTS user_radarr_request_profiles (
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
-    profile_ids TEXT NOT NULL,
-    PRIMARY KEY (user_id, instance_id)
-);
-
--- Series request policy. Profile IDs are local to the named Sonarr instance.
-CREATE TABLE IF NOT EXISTS user_sonarr_request_profiles (
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
-    profile_ids TEXT NOT NULL,
     PRIMARY KEY (user_id, instance_id)
 );
 
@@ -1161,6 +1147,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_change_proposals_one_pending
     ON profile_change_proposals(service_type, instance_id, profile_id) WHERE status = 'pending';
 ` + mediaAvailabilitySQL + mediaFollowSQL
 
+// Create these after the ALTER ladder so fresh databases don't reparse
+// the request policy tables on every schema change in the ladder.
+const requestProfilePolicySQL = `
+-- Movie request policy. Profile IDs are local to the named Radarr instance.
+CREATE TABLE IF NOT EXISTS user_radarr_request_profiles (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
+    profile_ids TEXT NOT NULL,
+    PRIMARY KEY (user_id, instance_id)
+);
+
+-- Series request policy. Profile IDs are local to the named Sonarr instance.
+CREATE TABLE IF NOT EXISTS user_sonarr_request_profiles (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
+    profile_ids TEXT NOT NULL,
+    PRIMARY KEY (user_id, instance_id)
+);
+`
+
 type schemaMigration struct {
 	alter    string
 	backfill []string
@@ -1239,8 +1245,6 @@ func Open(dbPath string) (*sql.DB, error) {
 		{alter: "ALTER TABLE request_log ADD COLUMN tvdb_id INTEGER"},
 		{alter: "ALTER TABLE request_log ADD COLUMN season_scope TEXT"},
 		{alter: "ALTER TABLE request_log ADD COLUMN quality_profile_id INTEGER"},
-		{alter: "ALTER TABLE request_log ADD COLUMN movie_profile_pinned INTEGER NOT NULL DEFAULT 0"},
-		{alter: "ALTER TABLE request_log ADD COLUMN tv_profile_pinned INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE request_log ADD COLUMN book_format TEXT"},
 		{alter: "ALTER TABLE request_log ADD COLUMN approved_by INTEGER REFERENCES users(id)"},
 		{alter: "ALTER TABLE request_log ADD COLUMN decided_at DATETIME"},
@@ -1441,12 +1445,19 @@ func Open(dbPath string) (*sql.DB, error) {
 		// verification/device flow cannot replace a newer connection or deletion.
 		{alter: "ALTER TABLE service_instances ADD COLUMN hardcover_revision INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE discord_availability ADD COLUMN observed_key TEXT NOT NULL DEFAULT ''"},
+		// Fresh request_log already has these; older databases still need them.
+		{alter: "ALTER TABLE request_log ADD COLUMN movie_profile_pinned INTEGER NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE request_log ADD COLUMN tv_profile_pinned INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		if err := applySchemaMigration(db, m); err != nil {
 			db.Close()
 			return nil, err
 		}
+	}
+	if _, err := db.Exec(requestProfilePolicySQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create request profile policy tables: %w", err)
 	}
 	// Repairs awaiting an end-user verdict now belong to the admin queue.
 	// Reassign legacy open waits without closing them or replaying a push.
