@@ -6,7 +6,9 @@ from http.client import RemoteDisconnected
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
+from textwrap import dedent
 from threading import Barrier, Lock
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch
@@ -105,6 +107,19 @@ class Fixture:
 class ScheduledClosureTests(unittest.TestCase):
     # STAMP is exactly 30 days before this instant.
     now = datetime(2027, 1, 9, tzinfo=timezone.utc).timestamp()
+
+    def test_scheduled_dry_run_keeps_window_and_revalidates_without_deleting(self):
+        fixture = Fixture()
+        fixture.add(53, "pr-800", OTHER)
+        fixture.other_pulls[800] = dict(pull(800), closed_at="2026-12-09T23:59:59Z")
+        dry_run = cleanup.workflow_mode(cleanup.REPO, "refs/heads/main", "main", "schedule", "true")
+        with patch("time.time", return_value=self.now):
+            output = fixture.run(dry_run=dry_run)
+        self.assertIn("Would delete pr-792", output)
+        self.assertNotIn("Would delete pr-800", output)
+        self.assertEqual(fixture.inventory_reads, 2)
+        self.assertFalse(fixture.pulls)
+        self.assertFalse(fixture.deletes)
 
     def test_schedule_only_removes_recent_closures(self):
         fixture = Fixture()
@@ -484,11 +499,56 @@ class MetadataTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_cleanup_workflow_uses_schedule_and_dispatch(self):
+    def setUp(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/docker-cleanup.yml").read_text()
-        self.assertNotRegex(workflow, r"(?m)^[ \t]*pull_request_target[ \t]*:")
-        self.assertRegex(workflow, r"(?m)^  schedule:")
-        self.assertRegex(workflow, r"(?m)^  workflow_dispatch:")
+        self.header, jobs = workflow.split("\njobs:\n")
+        verify, jobs = jobs.split("\n  dry-run:\n")
+        self.verify = verify.removeprefix("  verify-ref:\n")
+        self.reader, self.writer = jobs.split("\n  cleanup:\n")
+
+    def test_cleanup_workflow_uses_schedule_and_dispatch(self):
+        self.assertNotRegex(self.header, r"(?m)^[ \t]*pull_request_target[ \t]*:")
+        self.assertRegex(self.header, r"(?m)^  schedule:")
+        self.assertRegex(self.header, r"(?m)^  workflow_dispatch:")
+        self.assertIn("      dry_run:", self.header)
+        self.assertIn("        default: true", self.header)
+
+    def test_routing_output_selects_only_the_corresponding_package_permission(self):
+        self.assertIn("\npermissions: {}\n", self.header)
+        self.assertNotIn("permissions:", self.verify)
+        self.assertNotIn("uses:", self.verify)
+        self.assertIn("mode: ${{ steps.route.outputs.mode }}", self.verify)
+        self.assertIn("id: route", self.verify)
+        self.assertIn("SCHEDULE_DELETE: ${{ vars.CANTINARR_PREVIEW_CLEANUP_DELETE }}", self.verify)
+        self.assertIn("MANUAL_DRY_RUN: ${{ github.event.inputs.dry_run }}", self.verify)
+        for job, mode, permission, flag in ((self.reader, "dry-run", "read", "true"),
+                                            (self.writer, "apply", "write", "false")):
+            self.assertIn("    needs: verify-ref\n", job)
+            self.assertIn(f"    if: needs.verify-ref.outputs.mode == '{mode}'\n", job)
+            self.assertEqual(job.split("    permissions:\n")[1].split("    steps:")[0].splitlines(),
+                             ["      contents: read", f"      packages: {permission}", "      pull-requests: read"])
+            self.assertIn("run: python3 scripts/preview_cleanup.py", job)
+            self.assertIn(f"DRY_RUN: '{flag}'", job)
+
+    def test_actual_verify_step_routes_schedule_and_manual_independently(self):
+        script = dedent(self.verify.split("        run: |\n")[1])
+        self.assertNotIn("${{", script)
+        env = {"GITHUB_REPOSITORY": cleanup.REPO, "DEFAULT_BRANCH": "main",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_OUTPUT": "/dev/stdout"}
+        for value in (None, "", "false", "TRUE", "True", "1", " true", "true ", "true\nmode=apply", "true"):
+            for event, manual, expected in (
+                ("schedule", "", "apply" if value == "true" else "dry-run"),
+                ("workflow_dispatch", "", "dry-run"),
+                ("workflow_dispatch", "true", "dry-run"),
+                ("workflow_dispatch", "false", "apply"),
+            ):
+                with self.subTest(value=value, event=event, manual=manual):
+                    inputs = dict(env, GITHUB_EVENT_NAME=event, MANUAL_DRY_RUN=manual)
+                    if value is not None:
+                        inputs["SCHEDULE_DELETE"] = value
+                    result = subprocess.run(["bash", "-e", "-c", script], env=inputs,
+                                            capture_output=True, text=True, check=True)
+                    self.assertEqual(result.stdout, f"mode={expected}\n")
 
     def test_only_fixed_repo_default_branch_and_supported_events(self):
         self.assertTrue(cleanup.workflow_mode("windoze95/cantinarr", "refs/heads/main", "main",
@@ -497,8 +557,8 @@ class WorkflowTests(unittest.TestCase):
                                               "workflow_dispatch", "true"))
         self.assertFalse(cleanup.workflow_mode("windoze95/cantinarr", "refs/heads/main", "main",
                                                "workflow_dispatch", "false"))
-        self.assertFalse(cleanup.workflow_mode("windoze95/cantinarr", "refs/heads/main", "main",
-                                               "schedule", ""))
+        self.assertTrue(cleanup.workflow_mode(cleanup.REPO, "refs/heads/main", "main", "schedule", ""))
+        self.assertFalse(cleanup.workflow_mode(cleanup.REPO, "refs/heads/main", "main", "schedule", "false"))
         for repo, ref, event, dry_run in (
             ("fork/cantinarr", "refs/heads/main", "schedule", ""),
             ("windoze95/cantinarr", "refs/heads/other", "workflow_dispatch", ""),

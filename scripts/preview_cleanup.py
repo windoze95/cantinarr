@@ -275,9 +275,7 @@ def sweep(github, registry, *, dry_run):
 def workflow_mode(repo, ref, default_branch, event, dry_run):
     if repo != REPO or not default_branch or ref != f"refs/heads/{default_branch}":
         raise CleanupError("Cleanup requires the default branch of windoze95/cantinarr")
-    if event == "schedule" and not dry_run:
-        return False
-    if event == "workflow_dispatch" and dry_run in ("", "true", "false"):
+    if event in ("schedule", "workflow_dispatch") and dry_run in ("", "true", "false"):
         return dry_run != "false"
     raise CleanupError("Unsupported cleanup event or dry-run input")
 

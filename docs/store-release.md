@@ -22,13 +22,20 @@ and therefore follow stable releases too. Use `edge` to follow development.
 
 ### PR preview cleanup
 
-The **Cleanup PR Docker Image** workflow runs hourly from the default branch. Scheduled
-runs only consider PRs confirmed closed within the past 30 days (UTC), including on the
-first run. They skip older, future, or invalid closure times and recheck the cutoff before
-deletion. If no candidate on the page qualifies, cleanup skips the manifest scan.
+The **Cleanup PR Docker Image** workflow runs hourly from the default branch with
+read-only package access by default. Enable scheduled deletion only after a successful
+default-branch dry run authenticates with the real `GITHUB_TOKEN` and verifies the GHCR
+inventory. A local replay of public metadata is insufficient. Only the exact lowercase
+value `true` for the repository Actions variable `CANTINARR_PREVIEW_CLEANUP_DELETE`
+selects the scheduled job with package write access.
 
-Manual dispatch is restricted to the default branch and defaults to a dry run. Both manual
-dry runs and explicit manual deletion include older closures.
+Both scheduled modes consider only PRs confirmed closed within the past 30 days (UTC).
+They skip older, future, or invalid closure times and recheck the cutoff before deletion.
+If no candidate on the page qualifies, cleanup skips the manifest scan.
+
+Manual dispatch is independent of the variable, restricted to the default branch, and
+defaults to a read-only dry run. Both manual dry runs and explicit manual deletion include
+older closures.
 Each workflow run rotates to a page of up to 100 candidates in PR-number order and deletes
 at most three eligible versions. A version needs exactly one `pr-N` tag and a confirmed
 closed PR. Cleanup retains SHA aliases and any digest referenced by another tag or its
