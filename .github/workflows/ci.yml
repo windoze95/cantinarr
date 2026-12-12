@@ -67,6 +67,7 @@ jobs:
   go:
     name: Go
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: server
@@ -107,7 +108,7 @@ jobs:
           echo "CANTINARR_CODEX_APP_SERVER_SMOKE_BINARY=$RUNNER_TEMP/codex-app-server" >> "$GITHUB_ENV"
 
       - name: Test
-        run: go test -race ./...
+        run: go test -timeout=15m -race ./...
 
       - name: Build
         run: CGO_ENABLED=0 go build -o cantinarr ./cmd/server
