@@ -1,34 +1,70 @@
 name: Cleanup PR Docker Image
 
 on:
-  # Fork pull_request runs receive a read-only token, even after the PR closes.
-  # Cleanup needs the base repository's package write permission. Keep this
-  # metadata-only: no checkout or execution of PR code; only its numeric PR
-  # number selects the preview tag in the fixed package below.
-  pull_request_target:
-    types: [closed]
+  schedule:
+    - cron: '43 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report eligible previews without deleting them
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: docker-preview-cleanup
+  cancel-in-progress: false
 
 jobs:
-  cleanup:
+  verify-ref:
     runs-on: ubuntu-latest
-    permissions:
-      packages: write
     steps:
-      - name: Delete PR container image
-        env:
-          PR_TAG: pr-${{ github.event.pull_request.number }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          PACKAGE="cantinarr"
-
-          VERSION_ID=$(gh api \
-            "/users/windoze95/packages/container/${PACKAGE}/versions" \
-            --paginate --jq ".[] | select(.metadata.container.tags[] == \"${PR_TAG}\") | .id")
-
-          if [ -n "$VERSION_ID" ]; then
-            echo "Deleting image tagged ${PR_TAG} (version ID: ${VERSION_ID})"
-            gh api --method DELETE \
-              "/users/windoze95/packages/container/${PACKAGE}/versions/${VERSION_ID}"
-          else
-            echo "No image found with tag ${PR_TAG}, skipping."
+          if [[ "$GITHUB_REPOSITORY" != windoze95/cantinarr || -z "$DEFAULT_BRANCH" ||
+                "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Cleanup requires the default branch of windoze95/cantinarr"
+            exit 1
           fi
+
+  dry-run:
+    needs: verify-ref
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/preview_cleanup.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DRY_RUN: 'true'
+
+  cleanup:
+    needs: verify-ref
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/preview_cleanup.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}

@@ -20,6 +20,21 @@ numbers guarantee compatibility.
 the next deliberate stable release replaces it. Existing catalog installs keep using `latest`
 and therefore follow stable releases too. Use `edge` to follow development.
 
+### PR preview cleanup
+
+The **Cleanup PR Docker Image** workflow checks for closed PR previews hourly from the
+default branch. Manual dispatch is restricted to that branch and defaults to a dry run.
+The workflow checks up to 100 preview candidates in PR-number order and deletes up to three
+eligible versions per run. It requires matching GitHub Packages and GHCR tag inventories, one exact
+`pr-N` tag on the version, and a confirmed closed PR. Versions with other tags, including
+SHA aliases, are retained. A preview digest referenced by any non-preview tag or by any
+nested image index under one is also retained.
+
+Cleanup stops on metadata errors, disagreement, or scan limits. A stopped run may have
+already removed earlier eligible versions. If a preview remains, check the workflow log
+and use a dry run to inspect the next sweep. GitHub Packages does not provide a conditional
+version delete, so a tag or PR change after the final checks can still race deletion.
+
 There can be **only one** active release branch. Its existence gives it ownership of public
 mobile betas and listing updates. Main keeps running CI and publishing `edge`; mobile/listing
 workflows exit without publishing while frozen. Release-branch pushes run CI and build server
