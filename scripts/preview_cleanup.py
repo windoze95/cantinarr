@@ -1,14 +1,18 @@
 """Reap closed-PR previews using package, pull request and registry metadata."""
 
 import base64
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 import hashlib
 from http.client import HTTPException, HTTPSConnection
 import json
 import os
+from queue import LifoQueue
 import re
 import sys
+import time
 from urllib.parse import urlencode
 
 
@@ -19,7 +23,9 @@ PAGE_SIZE = 100
 MAX_PAGES = 200
 MAX_PR_CHECKS = 100
 MAX_DELETES = 3
+SCHEDULE_WINDOW = timedelta(days=30)
 MAX_MANIFESTS = 8000
+REGISTRY_WORKERS = 8
 MAX_INDEX_DEPTH = 16
 MAX_BODY = 8 * 1024 * 1024
 TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
@@ -126,11 +132,6 @@ class RegistryManifests:
         self.reads = 0
 
     def read(self, ref, digest):
-        if ref == digest and digest in self.by_digest:
-            return self.by_digest[digest]
-        self.reads += 1
-        if self.reads > MAX_MANIFESTS:
-            raise CleanupError("Registry manifest read limit reached")
         body, headers = self.registry(f"{REGISTRY}/manifests/{ref}")
         media_type = headers.get("Content-Type", "").split(";", 1)[0].strip()
         if (headers.get("Docker-Content-Digest") != digest or media_type not in MANIFEST_TYPES
@@ -153,32 +154,40 @@ class RegistryManifests:
         elif ("manifests" in data or not isinstance(data.get("layers"), list)
               or not isinstance(data.get("config"), dict)):
             raise CleanupError("Invalid registry image manifest")
-        result = media_type, children
-        self.by_digest[digest] = result
-        return result
+        return media_type, children
 
-    def protected(self, tags):
-        visited = {}
+    def load(self, refs):
+        if not refs:
+            return
+        self.reads += len(refs)
+        if self.reads > MAX_MANIFESTS:
+            raise CleanupError("Registry manifest read limit reached")
+        # Workers only fetch and validate. Keep accounting and cache writes serial.
+        with ThreadPoolExecutor(max_workers=REGISTRY_WORKERS) as pool:
+            results = pool.map(self.read, refs, refs.values())
+            for digest, result in zip(refs.values(), results):
+                if self.by_digest.setdefault(digest, result) != result:
+                    raise CleanupError("Inconsistent registry manifest metadata")
 
-        def visit(ref, digest, depth):
-            if depth > MAX_INDEX_DEPTH:
+    def descendants(self, tags):
+        # A single-tag version with a unique digest cannot have another direct
+        # alias once every tag mapping checks out. Protect *all* index children,
+        # including those under other previews, regardless of PR state.
+        self.load(tags)
+        protected = set()
+        frontier = set(tags.values())
+        for depth in range(MAX_INDEX_DEPTH + 1):
+            children = {child for digest in frontier for child in self.by_digest[digest][1]}
+            if not children:
+                return protected
+            if depth == MAX_INDEX_DEPTH:
                 raise CleanupError("Registry index depth limit reached")
-            if ref == digest and digest in visited:
-                return visited[digest]
-            media_type, children = self.read(ref, digest)
-            if digest not in visited:
-                for child, child_type in children:
-                    if visit(child, child, depth + 1) != child_type:
-                        raise CleanupError("Registry index descriptor media type does not match")
-                visited[digest] = media_type
-            return media_type
-
-        # All non-preview tags are protected, including old SHA tags and any
-        # future release tag formats. Untagged children are followed by digest.
-        for tag, digest in sorted(tags.items()):
-            if not PREVIEW.fullmatch(tag):
-                visit(tag, digest, 0)
-        return visited.keys()
+            self.load({child: child for child, _ in children if child not in self.by_digest})
+            for child, media_type in children:
+                if self.by_digest[child][0] != media_type:
+                    raise CleanupError("Registry index descriptor media type does not match")
+            frontier = {child for child, _ in children} - protected
+            protected.update(frontier)
 
 
 def closed_pull(github, number):
@@ -188,6 +197,15 @@ def closed_pull(github, number):
             or not matches(TIMESTAMP, pull.get("closed_at"))
             or not matches(TIMESTAMP, pull.get("updated_at"))):
         return None
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+        # Check the UTC closure, not the image age or the PR's last update.
+        # This runs both before traversal and immediately before deletion.
+        try:
+            closed_at = datetime.fromisoformat(pull["closed_at"]).timestamp()
+        except ValueError:
+            return None
+        if not 0 <= time.time() - closed_at <= SCHEDULE_WINDOW.total_seconds():
+            return None
     return pull["closed_at"], pull["updated_at"]
 
 
@@ -213,23 +231,28 @@ def sweep(github, registry, *, dry_run):
     if not candidates:
         return
     protected = None
+    # Rotate through PR-number-ordered pages, including a short final page.
+    run = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+    pages = (len(candidates) + MAX_PR_CHECKS - 1) // MAX_PR_CHECKS
+    start = ((run - 1) % pages) * MAX_PR_CHECKS
     processed = 0
-    for number, tag, version in sorted(candidates)[:MAX_PR_CHECKS]:
+    for number, tag, version in sorted(candidates)[start:start + MAX_PR_CHECKS]:
         pull = closed_pull(github, number)
         if pull is None:
-            print(f"Preserving {tag}: PR is not confirmed closed.")
+            print(f"Preserving {tag}: no eligible PR closure confirmed.")
             continue
         if protected is None:
-            protected = manifests.protected(tags)
+            protected = manifests.descendants(tags)
         if version.digest in protected:
             print(f"Preserving {tag}: reachable from a protected tag.")
             continue
-        manifests.read(tag, version.digest)
-
-        # Re-scan, including release tag targets, before each version DELETE.
-        if version.digest in manifests.protected(tags) or snapshot() != (versions, tags):
-            raise CleanupError("Package metadata or release references changed during cleanup")
-        manifests.read(tag, version.digest)
+        # Only digest-addressed children are immutable. Re-read every mutable
+        # root, leaving the inventory and candidate checks until after the
+        # bulk scan. Unchanged hashes prove the same descendants.
+        manifests.load({ref: digest for ref, digest in tags.items() if ref != tag})
+        if snapshot() != (versions, tags):
+            raise CleanupError("Package metadata or tag inventory changed during cleanup")
+        manifests.load({tag: version.digest})
         path = f"{PACKAGE_VERSIONS}/{version.id}"
         if read_version(github(path)) != version:
             raise CleanupError("Package version changed during cleanup")
@@ -264,8 +287,18 @@ def request(connection, path, authorization, accept, *, method="GET", allow_miss
     if connection.host == "api.github.com":
         headers["X-GitHub-Api-Version"] = "2022-11-28"
     try:
-        connection.request(method, path, headers=headers)
-        with connection.getresponse() as response:
+        try:
+            connection.request(method, path, headers=headers)
+            reply = connection.getresponse()
+        except (ConnectionResetError, BrokenPipeError):
+            # RemoteDisconnected is a ConnectionResetError. An idle keep-alive
+            # may expire during registry scans. Only replay a GET, once.
+            if method != "GET":
+                raise
+            connection.close()
+            connection.request(method, path, headers=headers)
+            reply = connection.getresponse()
+        with reply as response:
             body = response.read(MAX_BODY + 1)
             if len(body) > MAX_BODY:
                 raise CleanupError("Metadata response size limit reached")
@@ -292,11 +325,23 @@ def run_authenticated(api, ghcr, actor, github_token, *, dry_run):
                           method=method, allow_missing=path.startswith(f"/repos/{REPO}/pulls/"))
         return None if body is None or method == "DELETE" else json_object(body)
 
-    def registry(path):
-        accept = ", ".join(MANIFEST_TYPES) if "/manifests/" in path else "application/json"
-        return request(ghcr, path, f"Bearer {token}", accept)
+    # HTTPSConnection is not thread-safe. Lease one socket per in-flight read
+    # and reuse it across batches; the GitHub API stays strictly serial.
+    with ExitStack() as stack:
+        connections = LifoQueue()
+        for _ in range(REGISTRY_WORKERS - 1):
+            connections.put(stack.enter_context(closing(HTTPSConnection("ghcr.io", timeout=15))))
+        connections.put(ghcr)
 
-    sweep(github, registry, dry_run=dry_run)
+        def registry(path):
+            accept = ", ".join(MANIFEST_TYPES) if "/manifests/" in path else "application/json"
+            connection = connections.get()
+            try:
+                return request(connection, path, f"Bearer {token}", accept)
+            finally:
+                connections.put(connection)
+
+        sweep(github, registry, dry_run=dry_run)
 
 
 def main():

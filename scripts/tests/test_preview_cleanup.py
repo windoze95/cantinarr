@@ -1,11 +1,15 @@
+from collections import Counter
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 import hashlib
+from http.client import RemoteDisconnected
 import io
 import json
 from pathlib import Path
 import sys
+from threading import Barrier, Lock
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import preview_cleanup as cleanup
@@ -46,35 +50,49 @@ class Fixture:
         self.tags = ["pr-792"]
         self.manifests = {"pr-792": PREVIEW, PREVIEW[0]: PREVIEW}
         self.pulls = [pull(792), pull(792)]
+        self.other_pulls = {}
         self.deletes = []
         self.inventory_reads = 0
         self.change = lambda: None
 
     def github(self, path, *, method="GET"):
-        if path == cleanup.PACKAGE_VERSIONS + "?per_page=100&page=1":
-            self.inventory_reads += 1
-            if self.inventory_reads == 2:
-                self.change()
-            return self.versions
-        if path == cleanup.PACKAGE_VERSIONS + "?per_page=100&page=2":
-            return []
+        if path.startswith(cleanup.PACKAGE_VERSIONS + "?per_page=100&page="):
+            start = (int(path.rsplit("=", 1)[1]) - 1) * 100
+            if start == 0:
+                self.inventory_reads += 1
+                if self.inventory_reads == 2:
+                    self.change()
+            return self.versions[start:start + 100]
         if path == "/repos/windoze95/cantinarr/pulls/792":
             return self.pulls.pop(0)
-        if path == cleanup.PACKAGE_VERSIONS + "/52" and method == "GET":
-            return self.versions[0]
-        if path == cleanup.PACKAGE_VERSIONS + "/52" and method == "DELETE":
-            self.deletes.append(path)
-            return None
+        if path.startswith("/repos/windoze95/cantinarr/pulls/"):
+            return self.other_pulls[int(path.rsplit("/", 1)[1])]
+        for row in self.versions:
+            if path == f"{cleanup.PACKAGE_VERSIONS}/{row['id']}":
+                if method == "GET":
+                    return row
+                if method == "DELETE":
+                    self.deletes.append(path)
+                    self.versions.remove(row)
+                    self.tags.remove(row["metadata"]["container"]["tags"][0])
+                    return None
         raise AssertionError((path, method))
 
     def registry(self, path):
-        if path == "/v2/windoze95/cantinarr/tags/list?n=100":
-            return json.dumps({"name": "windoze95/cantinarr", "tags": self.tags}).encode(), {}
+        if path.startswith("/v2/windoze95/cantinarr/tags/list?n=100"):
+            last = path.partition("&last=")[2]
+            start = self.tags.index(last) + 1 if last else 0
+            return json.dumps({"name": "windoze95/cantinarr", "tags": self.tags[start:start + 100]}).encode(), {}
         key = path.removeprefix("/v2/windoze95/cantinarr/manifests/")
         if key not in self.manifests:
             raise cleanup.CleanupError("missing manifest fixture")
         _, body, headers = self.manifests[key]
         return body, headers
+
+    def add(self, version_id, tag, image):
+        self.versions.append(version(version_id, image[0], tag))
+        self.tags.append(tag)
+        self.manifests[tag] = self.manifests[image[0]] = image
 
     def run(self, *, dry_run=False):
         output = io.StringIO()
@@ -83,7 +101,125 @@ class Fixture:
         return output.getvalue()
 
 
+@patch.dict("os.environ", GITHUB_EVENT_NAME="schedule")
+class ScheduledClosureTests(unittest.TestCase):
+    # STAMP is exactly 30 days before this instant.
+    now = datetime(2027, 1, 9, tzinfo=timezone.utc).timestamp()
+
+    def test_schedule_only_removes_recent_closures(self):
+        fixture = Fixture()
+        fixture.add(53, "pr-800", OTHER)
+        fixture.other_pulls[800] = dict(pull(800), closed_at="2026-12-09T23:59:59Z")
+        with patch("time.time", return_value=self.now):
+            fixture.run()
+        self.assertEqual(fixture.deletes, [cleanup.PACKAGE_VERSIONS + "/52"])
+
+    def test_historical_future_and_invalid_closures_skip_manifest_scan(self):
+        for stamp in ("2026-12-09T23:59:59Z", "2027-01-09T00:00:01Z", "2026-12-32T00:00:00Z"):
+            with self.subTest(stamp=stamp), patch("time.time", return_value=self.now):
+                fixture = Fixture()
+                fixture.pulls = [dict(pull(792), closed_at=stamp)] * 2
+                fixture.registry = Mock(wraps=fixture.registry)
+                fixture.run()
+                self.assertFalse(fixture.deletes)
+                self.assertFalse(any("/manifests/" in c.args[0] for c in fixture.registry.call_args_list))
+
+    def test_closure_can_age_out_before_delete(self):
+        fixture = Fixture()
+        with patch("time.time", side_effect=[self.now, self.now + 1]):
+            fixture.run()
+        self.assertFalse(fixture.deletes)
+
+    @patch.dict("os.environ", GITHUB_EVENT_NAME="workflow_dispatch")
+    def test_manual_dry_run_and_apply_still_include_historical_closures(self):
+        with patch("time.time", return_value=self.now + 1):
+            self.assertIn("Would delete pr-792", Fixture().run(dry_run=True))
+            fixture = Fixture()
+            fixture.run()
+            self.assertEqual(fixture.deletes, [cleanup.PACKAGE_VERSIONS + "/52"])
+
+
+@patch.dict("os.environ", GITHUB_EVENT_NAME="workflow_dispatch")
 class SweepTests(unittest.TestCase):
+    def test_open_or_unknown_preview_index_protects_another_preview(self):
+        for parent, state in ((NESTED, pull(800, "open")), (RELEASE, None)):
+            with self.subTest(state=state):
+                fixture = Fixture()
+                fixture.add(53, "pr-800", parent)
+                fixture.manifests[NESTED[0]] = NESTED
+                fixture.other_pulls[800] = state
+                fixture.add(54, "pr-801", OTHER)
+                fixture.other_pulls[801] = pull(801)
+                fixture.run()
+                self.assertEqual(fixture.deletes, [cleanup.PACKAGE_VERSIONS + "/54"])
+
+    def test_other_preview_mapping_must_match_on_every_pass(self):
+        for changed_on in (1, 2, 3):
+            with self.subTest(changed_on=changed_on):
+                fixture = Fixture()
+                fixture.add(53, "pr-800", OTHER)
+                fixture.other_pulls[800] = pull(800, "open")
+                fixture.add(54, "pr-801", manifest(IMAGE, config={"id": 801}, layers=[]))
+                fixture.other_pulls[801] = pull(801)
+                reads = 0
+
+                def registry(path):
+                    nonlocal reads
+                    if path.endswith("/manifests/pr-800"):
+                        reads += 1
+                        if reads == changed_on:
+                            return NESTED[1:]
+                    return fixture.registry(path)
+
+                with redirect_stdout(io.StringIO()), self.assertRaises(cleanup.CleanupError):
+                    cleanup.sweep(fixture.github, registry, dry_run=False)
+                expected = [cleanup.PACKAGE_VERSIONS + "/52"] if changed_on == 3 else []
+                self.assertEqual(fixture.deletes, expected)
+
+    def test_run_after_first_hundred_open_prs_reaches_candidate_101(self):
+        fixture = Fixture()
+        for number in range(1, 101):
+            fixture.add(1000 + number, f"pr-{number}", manifest(IMAGE, config={"id": number}, layers=[]))
+            fixture.other_pulls[number] = pull(number, "open")
+        with patch.dict("os.environ", GITHUB_RUN_NUMBER="1"):
+            fixture.run()
+        self.assertFalse(fixture.deletes)
+        with patch.dict("os.environ", GITHUB_RUN_NUMBER="2"):
+            fixture.run()
+        self.assertEqual(fixture.deletes, [cleanup.PACKAGE_VERSIONS + "/52"])
+
+    def test_large_inventory_parallel_checks_every_tag_but_reads_immutable_children_once(self):
+        fixture = Fixture()
+        for number in range(800, 832):
+            fixture.add(number, f"pr-{number}", manifest(IMAGE, config={"id": number}, layers=[]))
+            fixture.other_pulls[number] = pull(number)
+        for number in range(832):
+            children = []
+            for platform in range(4):
+                image = manifest(IMAGE, config={"id": [number, platform]}, layers=[])
+                fixture.manifests[image[0]] = image
+                children.append({"digest": image[0], "mediaType": IMAGE})
+            fixture.add(1000 + number, f"sha-{number}", manifest(INDEX, manifests=children))
+
+        reads, lock, rendezvous = Counter(), Lock(), Barrier(2, timeout=2)
+
+        def registry(path):
+            if "/manifests/" in path:
+                ref = path.rsplit("/", 1)[1]
+                with lock:
+                    reads[ref] += 1
+                    first_pair = len(reads) <= 2 and reads[ref] == 1
+                if first_pair:
+                    rendezvous.wait()
+            return fixture.registry(path)
+
+        with redirect_stdout(io.StringIO()):
+            cleanup.sweep(fixture.github, registry, dry_run=False)
+        self.assertEqual(len(fixture.deletes), 3)
+        self.assertEqual([reads[tag] for tag in ("pr-792", "pr-800", "pr-801")], [2, 3, 4])
+        self.assertTrue(all(reads[tag] == 4 for tag in fixture.tags))
+        self.assertEqual(sum(reads.values()), 865 + 865 + 864 + 863 + 832 * 4)
+
     def test_closed_preview_gets_one_delete_after_revalidation(self):
         fixture = Fixture()
         fixture.run()
@@ -248,7 +384,24 @@ class SweepTests(unittest.TestCase):
         self.assertFalse(fixture.deletes)
 
 
+@patch.dict("os.environ", GITHUB_EVENT_NAME="workflow_dispatch")
 class MetadataTests(unittest.TestCase):
+    def test_stale_get_reconnects_once_but_delete_is_never_retried(self):
+        api = Mock(host="api.github.com")
+        response = MagicMock(status=200, headers={})
+        response.__enter__.return_value = response
+        response.read.return_value = b"[]"
+        api.getresponse.side_effect = [RemoteDisconnected(), response]
+        self.assertEqual(cleanup.request(api, "/fixture", "fixture", "application/json"), (b"[]", {}))
+        api.close.assert_called_once()
+        self.assertEqual(api.request.call_count, 2)
+        for method, attempts in (("GET", 2), ("DELETE", 1)):
+            api.reset_mock()
+            api.getresponse.side_effect = RemoteDisconnected()
+            with self.assertRaises(cleanup.CleanupError):
+                cleanup.request(api, "/fixture", "fixture", "application/json", method=method)
+            self.assertEqual(api.request.call_count, attempts)
+
     def test_package_inventory_reads_all_pages_including_short_pages(self):
         github = Mock(side_effect=[[version(52, PREVIEW[0])], [version(53, OTHER[0])], []])
         self.assertEqual(set(cleanup.package_versions(github)), {52, 53})
@@ -310,7 +463,7 @@ class MetadataTests(unittest.TestCase):
 
         api.getresponse.side_effect = lambda: connection_reply(api, github_reply)
         ghcr.getresponse.side_effect = lambda: connection_reply(ghcr, registry_reply)
-        with redirect_stdout(io.StringIO()):
+        with patch.object(cleanup, "HTTPSConnection"), redirect_stdout(io.StringIO()):
             cleanup.run_authenticated(api, ghcr, "actor", "fixture-github-token", dry_run=False)
         self.assertEqual(fixture.deletes, [cleanup.PACKAGE_VERSIONS + "/52"])
 

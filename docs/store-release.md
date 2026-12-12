@@ -22,17 +22,26 @@ and therefore follow stable releases too. Use `edge` to follow development.
 
 ### PR preview cleanup
 
-The **Cleanup PR Docker Image** workflow checks for closed PR previews hourly from the
-default branch. Manual dispatch is restricted to that branch and defaults to a dry run.
-The workflow checks up to 100 preview candidates in PR-number order and deletes up to three
-eligible versions per run. It requires matching GitHub Packages and GHCR tag inventories, one exact
-`pr-N` tag on the version, and a confirmed closed PR. Versions with other tags, including
-SHA aliases, are retained. A preview digest referenced by any non-preview tag or by any
-nested image index under one is also retained.
+The **Cleanup PR Docker Image** workflow runs hourly from the default branch. Scheduled
+runs only consider PRs confirmed closed within the past 30 days (UTC), including on the
+first run. They skip older, future, or invalid closure times and recheck the cutoff before
+deletion. If no candidate on the page qualifies, cleanup skips the manifest scan.
+
+Manual dispatch is restricted to the default branch and defaults to a dry run. Both manual
+dry runs and explicit manual deletion include older closures.
+Each workflow run rotates to a page of up to 100 candidates in PR-number order and deletes
+at most three eligible versions. A version needs exactly one `pr-N` tag and a confirmed
+closed PR. Cleanup retains SHA aliases and any digest referenced by another tag or its
+nested image indexes, including previews for open or unknown PRs.
+
+On the first eligible closure and before each deletion, cleanup checks every GitHub
+Packages tag against its GHCR digest. It reads up to eight manifests in parallel and
+reuses verified immutable children by digest. A stale connection permits one GET retry.
+DELETE is never retried.
 
 Cleanup stops on metadata errors, disagreement, or scan limits. A stopped run may have
 already removed earlier eligible versions. If a preview remains, check the workflow log
-and use a dry run to inspect the next sweep. GitHub Packages does not provide a conditional
+and use a dry run to inspect that run's page. GitHub Packages does not provide a conditional
 version delete, so a tag or PR change after the final checks can still race deletion.
 
 There can be **only one** active release branch. Its existence gives it ownership of public
