@@ -205,3 +205,47 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p test_publish_android_apk.py
       - name: Validate workflow wiring
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck=''
+
+  pr797-race-diagnostic:
+    name: "Temporary PR #797 race diagnostic"
+    if: >-
+      github.repository == 'windoze95/cantinarr' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.number == 797 &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 9f48d3dfe6290658338d54efcb4740cc716e07ea
+          path: race-base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 63ac2de74c0ebf09151cecaa213814ba537ddd85
+          path: race-original-head
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: race-base/server/go.mod
+          cache: false
+      - name: Compare pinned checkouts in order
+        run: >-
+          python3 diagnostic/scripts/pr797_race_diagnostic.py race-base race-original-head
+          "$RUNNER_TEMP/pr797-evidence"
+      - name: Retain redacted evidence from both legs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr797-race-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr797-evidence/*.jsonl
+          if-no-files-found: error
+          retention-days: 7
