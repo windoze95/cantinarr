@@ -1,43 +1,7 @@
-After upgrade, check sign-in, browsing, requests, downloads, passkeys, connect links, and push on 1.0.1 and 1.1.0. Admins: check Request Defaults and OpenAI OAuth models.
+Use the matching server build. In Settings > Notifications, send test messages to a Telegram forum topic and a webhook receiver before saving. Enable selected request and report events; check decision, availability, and report deliveries and confirm disabled events stay quiet. For a signed webhook, verify the signature and check that a temporary receiver failure retries with the same webhook ID.
 
-Test Telegram/webhook alerts.
+Set a one-minute grouping time on one destination and two minutes on another. Import two requested episodes for the same title and library about 70 seconds apart. Check that the shorter window sends separately and the longer window combines them without extending its deadline. Decision and report alerts should not wait for the availability window.
 
-Sign in with a bare hostname and broken HTTPS. Stay on the address screen with no HTTP fallback. Use `http://` for a LAN server without TLS. Check old artwork stays hidden after switching accounts or book/music assignments.
+In Settings > Users, limit a requester's movie and TV quality profiles separately for each assigned library. Check the movie, TV, and Missing TV pickers and their default choices. Disallow a saved profile before approval: the request should need attention without substituting a profile. Restore it and try again; a request that still needs approval should return to the queue. Check that an affected season follow pauses and has to be replaced after access is restored.
 
 Report issues with your device, iOS version, and server version.
-
-With AI off, one stuck Sonarr season download should open one issue and respect your Problem reports push preference.
-
-On 1.1.0, test Plex/Jellyfin/Emby scanning, household Library access only, in-library copy and missing-episode requests, and season following. Scanning or associating a library must not start a download.
-
-Save an AI provider and model, check its API or OAuth endpoint, and try a chat with tool lookups.
-
-Optional fallback uses provider-managed defaults or rolling aliases for OpenAI OAuth, Gemini, xAI API, and Grok OAuth. Check that unsupported providers hide the switch, the saved choice stays unchanged, and chat and administrator notices identify the replacement.
-
-Test Import users, Invite user, and explicit Plex/Jellyfin/Emby/Audiobookshelf linking. Check existing-account mapping, interrupted retries, recipient setup, and separate sign-in, request, and media access status.
-
-French: test device language, App language, and Metadata language independently. Compare titles, summaries, posters, Trakt, library, Releases, Downloads, and My reports with providers. Switch with a title open, restart, and sign out. Missing translations keep source text and request identity. Older servers explain the update and keep the preference.
-
-Check English and French in app and iOS settings. Choices should survive upgrade, and regional variants should survive restart.
-
-In Settings > Account > App icon, try Play Sign, Play Dome, Original, and Play Sun. Check dark/tinted appearance, restart, upgrade, push taps, and auth links with an alternate icon.
-
-Cold launch: check Play Sun has no tile.
-
-Test Only my requests in Push Notifications. Movie, episode, book-format, and music alerts should follow your requests and library. Check shared books, season follows, other household requests, saved choices, and opt-outs. Discord stays separate; older servers hide the switch.
-
-iPhone: test completed/canceled left-edge Back swipes on direct and nested pages, list position, tabs, and resume. Drawer swipes still work. Protected editors use button Back; Keep editing retains the draft and position, and Discard exits.
-
-Open a title from a notification after sign-in. With no previous page, toolbar Back should return to that title's Discover tab.
-
-Discovery: check badges after sign-in refresh, titles absent from your libraries, and complete shows with an empty upcoming season. Real library failures must still show Status unknown.
-
-In Radarr and Sonarr Interactive search, grab one release and check the queue. With the updated server, an expired selection should ask you to search again.
-
-Sonarr: compare pending, importing, and blocked episodes. In Review import, select files from a test pack and a second download. Check copy/move modes, competing episodes, and partial results. Check results again should verify the same submission. Force import should confirm one file.
-
-Books: request both formats or add a missing format. Only that title should be tracked. Choose a narration and verify the approved recording.
-
-Edit Discover or Single sign-on. Check Save above the keyboard, scroll to its usual place, then undo the edit.
-
-Limit quality by requester and library. Check the allowed picker and exact episodes in Missing TV and Follow selected seasons. Revoke a pending profile: approval and retry must not substitute. Restore it and retry; approval is still required.
