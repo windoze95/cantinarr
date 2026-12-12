@@ -20,6 +20,37 @@ numbers guarantee compatibility.
 the next deliberate stable release replaces it. Existing catalog installs keep using `latest`
 and therefore follow stable releases too. Use `edge` to follow development.
 
+### PR preview cleanup
+
+The **Cleanup PR Docker Image** workflow runs hourly from the default branch with
+read-only package access by default. Enable scheduled deletion only after a successful
+default-branch dry run authenticates with the real `GITHUB_TOKEN` and verifies the GHCR
+inventory. A local replay of public metadata is insufficient. Only the exact lowercase
+value `true` for the repository Actions variable `CANTINARR_PREVIEW_CLEANUP_DELETE`
+selects the scheduled job with package write access.
+
+Both scheduled modes consider only PRs confirmed closed within the past 30 days (UTC).
+They skip older, future, or invalid closure times and recheck the cutoff before deletion.
+If no candidate on the page qualifies, cleanup skips the manifest scan.
+
+Manual dispatch is independent of the variable, restricted to the default branch, and
+defaults to a read-only dry run. Both manual dry runs and explicit manual deletion include
+older closures.
+Each workflow run rotates to a page of up to 100 candidates in PR-number order and deletes
+at most three eligible versions. A version needs exactly one `pr-N` tag and a confirmed
+closed PR. Cleanup retains SHA aliases and any digest referenced by another tag or its
+nested image indexes, including previews for open or unknown PRs.
+
+On the first eligible closure and before each deletion, cleanup checks every GitHub
+Packages tag against its GHCR digest. It reads up to eight manifests in parallel and
+reuses verified immutable children by digest. A stale connection permits one GET retry.
+DELETE is never retried.
+
+Cleanup stops on metadata errors, disagreement, or scan limits. A stopped run may have
+already removed earlier eligible versions. If a preview remains, check the workflow log
+and use a dry run to inspect that run's page. GitHub Packages does not provide a conditional
+version delete, so a tag or PR change after the final checks can still race deletion.
+
 There can be **only one** active release branch. Its existence gives it ownership of public
 mobile betas and listing updates. Main keeps running CI and publishing `edge`; mobile/listing
 workflows exit without publishing while frozen. Release-branch pushes run CI and build server
