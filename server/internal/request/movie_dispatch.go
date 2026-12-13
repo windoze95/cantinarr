@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/windoze95/cantinarr-server/internal/mediaavailability"
 	"github.com/windoze95/cantinarr-server/internal/radarr"
 	"github.com/windoze95/cantinarr-server/internal/requestquota"
 )
@@ -27,60 +28,48 @@ func (s *Service) createMovieRequest(r *resolvedRequest, approval bool, explicit
 	if client == nil && !approval {
 		return nil, errors.New("radarr is not configured")
 	}
-	var existing *radarr.MovieLocation
-	if r.existingTitleRevision != "" {
-		if client == nil {
-			return nil, errDestinationChanged
-		}
-		existing, err = readDestinationMovie(client, r.tmdbID)
-		if err != nil {
-			return nil, err
-		}
-		if existing == nil {
-			return nil, errDestinationChanged
-		}
-		if err := cfg.checkExistingTitle(r, existing.ID, ""); err != nil {
-			return nil, err
-		}
-	}
+	var media mediaavailability.Result
 	if r.requestMode == RequestModeMissing && s.mediaAvailability != nil && client != nil {
-		media, e := s.mediaLookup(context.Background(), r.userID, r.tmdbID, "movie", true)
-		if e != nil {
-			return nil, e
+		media, err = s.mediaLookup(context.Background(), r.userID, r.tmdbID, "movie", true)
+		if err != nil {
+			return nil, err
 		}
-		if media.Enabled && media.Movie {
-			if selection.DestinationKey != "" {
-				return nil, errDestinationExisting
-			}
-			current, id, e := s.resolveRadarr(r.userID, r.instanceID)
-			if e != nil {
-				return nil, e
-			}
-			if current == nil || id != initialInstance {
-				return nil, ErrArrInstanceForbidden
-			}
-			known := true
-			out := &CreateResponse{Success: true, Status: StatusAvailable, Title: r.title, InstanceID: r.instanceID, StatusKnown: &known,
-				Availability: &Availability{Status: StatusAvailable, StatusKnown: true, Progress: 1, Is4K: media.Is4K, Sources: media.Sources}, Message: "Already available on your media server."}
-			if r.previewOnly {
-				p, _, e := s.Quotas.Price(s.db, r.userID, []requestquota.Unit{movieUnit(r, 0, true)})
-				out.QuotaPreview = p
-				return out, e
-			}
-			return out, nil
-		}
-		if media.Enabled && !media.Known {
-			return nil, ErrMediaAvailabilityUnknown
-		}
-		r.mediaCoverageRequired, r.mediaScope = media.Enabled, media.ScopeRevision
 	}
-	free, liveStatus := false, StatusRequested
-	if client != nil && r.existingTitleRevision == "" {
+	covered := media.Enabled && media.Movie
+	if media.Enabled && !media.Known && !covered {
+		return nil, ErrMediaAvailabilityUnknown
+	}
+	var existing *radarr.MovieLocation
+	if client != nil && (!covered || r.existingTitleRevision != "") {
 		existing, err = readDestinationMovie(client, r.tmdbID)
 		if err != nil {
 			return nil, err
 		}
 	}
+	var nativeID int
+	if existing != nil {
+		nativeID = existing.ID
+	}
+	if err := cfg.checkExistingTitle(r, nativeID, ""); err != nil {
+		return nil, err
+	}
+	if covered {
+		if selection.DestinationKey != "" {
+			return nil, errDestinationExisting
+		}
+		if err := s.checkDestinationRead(r, r.authority, cfg); err != nil {
+			return nil, err
+		}
+		known := true
+		out := &CreateResponse{Success: true, Status: StatusAvailable, Title: r.title, InstanceID: r.instanceID, StatusKnown: &known,
+			Availability: &Availability{Status: StatusAvailable, StatusKnown: true, Progress: 1, Is4K: media.Is4K, Sources: media.Sources}, Message: "Already available on your media server."}
+		if r.previewOnly {
+			out.QuotaPreview, _, err = s.Quotas.Price(s.db, r.userID, []requestquota.Unit{movieUnit(r, 0, true)})
+		}
+		return out, err
+	}
+	r.mediaCoverageRequired, r.mediaScope = media.Enabled, media.ScopeRevision
+	free, liveStatus := false, StatusRequested
 	if existing != nil {
 		if selection.supplied() {
 			return nil, errDestinationExisting

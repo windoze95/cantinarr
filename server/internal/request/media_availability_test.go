@@ -94,6 +94,36 @@ func TestMovieUnknownAvailabilityBlocksDefaultOnly(t *testing.T) {
 	}
 }
 
+func TestCoveredMovieChecksExistingTitleAfterMediaLookup(t *testing.T) {
+	for _, preview := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preview=%t", preview), func(t *testing.T) {
+			f := &fakeRadarr{libraryJSON: `[{"id":42,"tmdbId":550,"title":"Fixture","path":"/movies/Fixture"}]`}
+			srv := newFakeRadarrServer(t, f)
+			s, userID := newHistoryTestService(t, srv.URL, "", "")
+			id := s.effectiveArrInstanceID(userID, "movie")
+			options, err := s.GetRequestOptions(userID, false, "movie", id, 550)
+			if err != nil || options.ExistingTitleRevision == "" {
+				t.Fatalf("existing title options: %+v (%v)", options, err)
+			}
+			s.SetMediaAvailability(&fakeMediaAvailability{
+				result: mediaavailability.Result{Enabled: true, Known: true, Movie: true},
+				onLookup: func() {
+					if _, err := s.db.Exec(`UPDATE service_instances SET destination_generation=destination_generation+1 WHERE id=?`, id); err != nil {
+						t.Fatal(err)
+					}
+				},
+			})
+			out, err := s.CreateMediaRequest(userID, &CreateRequest{
+				TmdbID: 550, MediaType: "movie", InstanceID: id, previewOnly: preview,
+				ExistingTitleRevision: options.ExistingTitleRevision,
+			})
+			if !errors.Is(err, errDestinationChanged) || out != nil || f.addBody != nil || f.editorBody != nil {
+				t.Fatalf("accepted stale native proof: %+v (%v)", out, err)
+			}
+		})
+	}
+}
+
 func TestMediaCoverageUsesCanonicalEpisodeIdentity(t *testing.T) {
 	canonical := []CanonicalEpisode{{TMDBID: 201, TVDBID: 101, SeasonNumber: 1, EpisodeNumber: 1}, {TMDBID: 202, TVDBID: 102, SeasonNumber: 1, EpisodeNumber: 2}}
 	tests := []struct {
