@@ -94,6 +94,10 @@ func TestAutomaticMovieCreationDoesNotRepeatForExistingWork(t *testing.T) {
 		t.Fatal("alert lost canonical title")
 	}
 	other := createTestAdmin(t, s)
+	if _, err := s.db.Exec(`INSERT INTO user_instance_grants(user_id,instance_id)
+		SELECT ?,id FROM service_instances WHERE service_type='radarr'`, other); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.CreateMediaRequest(other, &CreateRequest{TmdbID: 550, MediaType: "movie"}); err != nil {
 		t.Fatal(err)
 	}

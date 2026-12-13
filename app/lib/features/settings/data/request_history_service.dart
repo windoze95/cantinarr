@@ -2,6 +2,7 @@ import '../../media_availability/data/request_episode_scope.dart';
 import 'package:dio/dio.dart';
 
 import '../../request/data/request_service.dart';
+import '../../request/data/request_destination.dart';
 
 class RequesterTagReceipt {
   final String username;
@@ -61,6 +62,8 @@ class HistoryRequester {
 }
 
 class RequestHistoryItem {
+  final DestinationChoice? originalDestination;
+  final DestinationChoice? effectiveDestination;
   final int id;
   final int tmdbId;
   final String foreignId;
@@ -84,7 +87,9 @@ class RequestHistoryItem {
   final RequesterTagStatus? requesterTagging;
 
   RequestHistoryItem.fromJson(Map<String, dynamic> json)
-      : id = json['id'] as int,
+      : originalDestination = DestinationChoice.optional(json['original_destination']),
+        effectiveDestination = DestinationChoice.optional(json['effective_destination']),
+        id = json['id'] as int,
         tmdbId = json['tmdb_id'] as int? ?? 0,
         foreignId = json['foreign_id'] as String? ?? '',
         catalogProvider = json['catalog_provider'] as String? ?? '',
@@ -112,7 +117,9 @@ class RequestHistoryItem {
             : null;
 
   RequestHistoryItem.withTagging(RequestHistoryItem item, RequesterTagStatus tagging)
-      : id = item.id,
+      : originalDestination = item.originalDestination,
+        effectiveDestination = item.effectiveDestination,
+        id = item.id,
         tmdbId = item.tmdbId,
         foreignId = item.foreignId,
         catalogProvider = item.catalogProvider,

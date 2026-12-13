@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart' show DioException;
 import '../../discover/data/tmdb_models.dart';
 import '../data/request_service.dart';
+import '../data/request_destination.dart';
 import '../data/tv_match_service.dart';
 
 /// State for a single media item's request status.
@@ -199,8 +200,13 @@ class RequestNotifier extends ChangeNotifier {
 
   /// Fetch the option set the current user may choose for this item, scoped
   /// to [libraryId] (defaults to the current selection).
-  Future<RequestOptions?> fetchOptions({String? libraryId}) =>
-      _service.fetchOptions(_mediaType, instanceId: libraryId ?? instanceId);
+  Future<RequestOptions?> fetchOptions(
+          {String? libraryId, bool withDestination = false}) =>
+      _service.fetchOptions(_mediaType,
+          instanceId: libraryId ?? instanceId,
+          tmdbId: withDestination ? _tmdbId : null);
+
+  String? get lastDestinationError => _service.lastDestinationError;
 
   /// Submit the request, optionally with chosen season scope / quality. The
   /// resulting status (which may be [RequestStatus.pending]) is reflected in
@@ -214,6 +220,7 @@ class RequestNotifier extends ChangeNotifier {
     List<int>? seasons,
     int? qualityProfileId,
     String? requestMode,
+    DestinationSelection? destination,
   }) async {
     if (state.isRequesting) return false;
     if (_mediaType == MediaType.tv && !state.hasStatus) return false;
@@ -236,6 +243,7 @@ class RequestNotifier extends ChangeNotifier {
       qualityProfileId: qualityProfileId,
       instanceId: instanceId,
       requestMode: requestMode,
+      destination: destination,
     );
 
     if (_disposed || libraryVersion != _libraryVersion) return status != null;
@@ -246,7 +254,8 @@ class RequestNotifier extends ChangeNotifier {
       state = state.copyWith(
         isRequesting: false,
         isCheckingStatus: false,
-        error: _service.lastRequestQuotaExceeded
+        error: _service.lastRequestQuotaExceeded ||
+                _service.lastDestinationError != null
             ? null
             : _service.lastRequestError ?? 'Request failed. Please try again.',
         quotaMessage: _service.lastRequestQuotaExceeded ? _service.lastRequestError : null,
@@ -254,7 +263,8 @@ class RequestNotifier extends ChangeNotifier {
       return false;
     }
     state = state.copyWith(status: status, isCheckingStatus: false);
-    if (_mediaType == MediaType.tv || state.availability != null || requestMode != null) await checkStatus();
+    if (_mediaType == MediaType.tv || state.availability != null ||
+        requestMode != null || destination != null) await checkStatus();
     if (_disposed || libraryVersion != _libraryVersion) return true;
     state = state.copyWith(isRequesting: false, error: state.error);
     return true;

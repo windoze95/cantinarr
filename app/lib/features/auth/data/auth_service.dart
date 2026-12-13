@@ -610,6 +610,8 @@ class ServerConfig {
   final bool requestQuotas;
   final bool requesterTagging;
   final bool instanceAssignments;
+  final bool radarrRequestDestinations;
+  final bool sonarrRequestDestinations;
 
   /// Fresh-install admin discovery stays visible until the first instance.
   final bool initialInstanceSetup;
@@ -644,6 +646,8 @@ class ServerConfig {
     this.requestQuotas = false,
     this.requesterTagging = false,
     this.instanceAssignments = false,
+    this.radarrRequestDestinations = false,
+    this.sonarrRequestDestinations = false,
     this.initialInstanceSetup = false,
     this.downloadsActivity = false,
     this.downloadsUserScope = 'all',
@@ -684,6 +688,8 @@ class ServerConfig {
       requestQuotas: json['request_quotas'] as bool? ?? false,
       requesterTagging: json['requester_tagging'] as bool? ?? false,
       instanceAssignments: json['instance_assignments'] as bool? ?? false,
+      radarrRequestDestinations: json['radarr_request_destinations'] == true,
+      sonarrRequestDestinations: json['sonarr_request_destinations'] == true,
       initialInstanceSetup: json['initial_instance_setup'] as bool? ?? false,
       downloadsActivity: json['downloads_activity'] as bool? ?? false,
       downloadsUserScope: json['downloads_user_scope'] as String? ?? 'all',

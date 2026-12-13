@@ -51,6 +51,7 @@ class SettingsSearchGates {
   final bool videoServersVisible;
   final bool appleTvRemote;
   final bool requestQuotas;
+  final bool requestDestinations;
 
   const SettingsSearchGates({
     required this.user,
@@ -64,6 +65,7 @@ class SettingsSearchGates {
     this.videoServersVisible = false,
     this.appleTvRemote = false,
     this.requestQuotas = false,
+    this.requestDestinations = false,
   });
 }
 
@@ -74,6 +76,8 @@ class SettingsSearchGates {
 bool gateEveryone(SettingsSearchGates g) => true;
 bool gateRequestQuotas(SettingsSearchGates g) => g.requestQuotas;
 bool gateAdmin(SettingsSearchGates g) => g.user?.isAdmin == true;
+bool gateRequestDestinations(SettingsSearchGates g) =>
+    gateAdmin(g) && g.requestDestinations;
 bool gateNonAdmin(SettingsSearchGates g) =>
     g.user != null && g.user!.isAdmin != true;
 bool gateAiChat(SettingsSearchGates g) =>
@@ -870,6 +874,16 @@ const List<SettingsSearchEntry> _rootEntries = [
 
 // ── Request Defaults — /settings/request-settings ───────────────────────────
 const List<SettingsSearchEntry> _requestDefaultsEntries = [
+  SettingsSearchEntry(
+    id: SettingsAnchors.requestsDestinations,
+    title: 'Destinations',
+    icon: Icons.folder_outlined,
+    route: '/settings/request-settings',
+    screenTitle: 'Request Defaults',
+    keywords: ['root folder', 'dossier', 'radarr', 'sonarr', 'library'],
+    gate: gateRequestDestinations,
+    anchorId: SettingsAnchors.requestsDestinations,
+  ),
   SettingsSearchEntry(
     id: SettingsAnchors.requestsRequireApproval,
     title: 'Require approval for new requests',
@@ -1854,6 +1868,7 @@ String _settingsSearchLabel(AppLocalizations l10n, String label) =>
       'Require approval for new requests' =>
         l10n.settingsRequireApprovalForNewRequests,
       'Request Defaults' => l10n.settingsRequestDefaults,
+      'Destinations' => l10n.requestDestinations,
       'Approval' => l10n.settingsApproval,
       'Let users choose seasons' => l10n.settingsLetUsersChooseSeasons,
       'Seasons' => l10n.settingsSeasons,

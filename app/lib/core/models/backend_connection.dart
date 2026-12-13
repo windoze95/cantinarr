@@ -106,6 +106,14 @@ class BackendConnection {
   final bool requestQuotas;
   final bool requesterTagging;
   final bool instanceAssignments;
+  final bool radarrRequestDestinations;
+  final bool sonarrRequestDestinations;
+
+  bool supportsDestinations(String service) => switch (service) {
+        'radarr' => radarrRequestDestinations,
+        'sonarr' => sonarrRequestDestinations,
+        _ => false,
+      };
 
   /// Fresh-install admin discovery stays visible until the first instance.
   final bool initialInstanceSetup;
@@ -147,6 +155,8 @@ class BackendConnection {
     this.requestQuotas = false,
     this.requesterTagging = false,
     this.instanceAssignments = false,
+    this.radarrRequestDestinations = false,
+    this.sonarrRequestDestinations = false,
     this.initialInstanceSetup = false,
     this.downloadsActivity = false,
     this.downloadsUserScope = 'all',
@@ -179,6 +189,8 @@ class BackendConnection {
     bool? requestQuotas,
     bool? requesterTagging,
     bool? instanceAssignments,
+    bool? radarrRequestDestinations,
+    bool? sonarrRequestDestinations,
     bool? initialInstanceSetup,
     bool? downloadsActivity,
     String? downloadsUserScope,
@@ -203,6 +215,10 @@ class BackendConnection {
         requestQuotas: requestQuotas ?? this.requestQuotas,
         requesterTagging: requesterTagging ?? this.requesterTagging,
         instanceAssignments: instanceAssignments ?? this.instanceAssignments,
+        radarrRequestDestinations:
+            radarrRequestDestinations ?? this.radarrRequestDestinations,
+        sonarrRequestDestinations:
+            sonarrRequestDestinations ?? this.sonarrRequestDestinations,
         initialInstanceSetup: initialInstanceSetup ?? this.initialInstanceSetup,
         downloadsActivity: downloadsActivity ?? this.downloadsActivity,
         downloadsUserScope: downloadsUserScope ?? this.downloadsUserScope,

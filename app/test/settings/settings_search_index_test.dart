@@ -122,6 +122,18 @@ void main() {
         isFalse);
   });
 
+  test('Destinations search is localized and gated by server capability', () async {
+    final french = await AppLocalizations.delegate.load(const Locale('fr'));
+    const enabled = SettingsSearchGates(user: _admin, requestDestinations: true);
+    final match = searchSettingsIndex('dossier', enabled, localizations: french)
+        .singleWhere((entry) => entry.id == 'requests.destinations');
+    expect(match.title, 'Destinations');
+    expect(match.route, '/settings/request-settings');
+    expect(match.anchorId, 'requests.destinations');
+    expect(searchSettingsIndex('dossier', _adminGates)
+        .where((entry) => entry.id == match.id), isEmpty);
+  });
+
   test('video app search follows the configured video-server gate', () {
     final entry =
         settingsSearchIndex.singleWhere((e) => e.id == 'screen.video-apps');

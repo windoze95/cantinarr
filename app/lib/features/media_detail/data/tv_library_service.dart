@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 
 import '../../discover/data/tmdb_models.dart';
 import '../../request/data/request_service.dart';
+import '../../request/data/request_destination.dart';
 import '../../request/data/tv_match_service.dart';
 import '../../request/data/request_quota.dart';
 
@@ -131,10 +132,14 @@ class TVLibraryService extends RequestService {
       List<int>? seasons,
       int? qualityProfileId,
       String? instanceId,
-      String? requestMode}) async {
+      String? requestMode,
+      DestinationSelection? destination}) async {
     lastRequestError = null;
+    lastDestinationError = null;
     lastRequestQuotaExceeded = false;
-    if (instanceId != libraryId || current == null) return null;
+    if (instanceId != libraryId || current == null || destination != null) {
+      return null;
+    }
     try {
       final response = await dio.post('/api/requests/tv-library', data: {
         'instance_id': libraryId,

@@ -9,12 +9,15 @@ Open a title and choose **Request**. The options depend on the media type, your 
 
 ## Review the choices
 
-- **Library:** where the request should go. With multiple personal assignments for that service, confirm a library before submitting. Your default is preselected, even if you were browsing another library. A 4K library and a standard library may have different contents.
+- **Library:** where the request should go. With multiple personal assignments for that service, confirm a library before submitting. The library chip you selected or your personal default is preselected. A 4K library and a standard library may have different contents.
+- **Destination:** the folder for a new movie or series, when you have permission to choose. Switching libraries clears the choice and reloads the available folders. Existing movies and series keep their location.
 - **Seasons:** the TV seasons you want, when your account permits selecting them. Specials are separate from ordinary seasons.
 - **Quality:** an administrator-provided profile, when your account permits choosing one. A profile guides the library manager's future release selection.
 - **Format:** ebook, audiobook, or both for books.
 
 If a choice is absent, your administrator may have set it for your account. There is no need to look up an API key or a TVDB ID to make a normal request.
+
+If Cantinarr cannot verify the options, select **Reload options** and review the choices again. If it still cannot verify the destination, ask an administrator to check your library assignment and folder settings.
 
 Missing TV and **Follow selected seasons** use the quality profiles allowed in the selected TV library. A saved selection applies only to the requested work. Cantinarr keeps the chosen episodes and does not change the profile of a series already in Sonarr.
 

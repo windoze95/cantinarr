@@ -28,12 +28,18 @@ func (h *Handler) Preview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req CreateRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&req); err != nil {
+	if err := DecodeMediaRequestBody(http.MaxBytesReader(w, r.Body, 65536), &req); err != nil {
+		if writeDestinationError(w, err) {
+			return
+		}
 		writeJSON(w, 400, map[string]string{"error": "invalid request body"})
 		return
 	}
 	out, err := h.service.PreviewRequest(claims.UserID, &req)
 	if err != nil {
+		if writeDestinationError(w, err) {
+			return
+		}
 		writeJSON(w, requestErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}

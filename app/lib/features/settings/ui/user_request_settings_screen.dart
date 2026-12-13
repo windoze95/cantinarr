@@ -15,6 +15,7 @@ import '../../../core/widgets/settings_save_action.dart';
 import '../data/content_policy_service.dart';
 import '../data/request_settings_service.dart';
 import 'request_profile_dialog.dart';
+import 'destination_settings_dialog.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../../discover/data/discover_api_service.dart';
 import '../../discover/data/tmdb_models.dart';
@@ -502,6 +503,7 @@ class _UserRequestSettingsScreenState
         ..._buildDefaultInstancesSection(),
         if (_radarrProfileRestrictions) ..._profileEditors('radarr'),
         if (_sonarrProfileRestrictions) ..._profileEditors('sonarr'),
+        ..._destinationEditors(),
         const SizedBox(height: 24),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -542,6 +544,22 @@ class _UserRequestSettingsScreenState
                   ),
                 ),
       );
+    }
+  }
+
+  Iterable<Widget> _destinationEditors() sync* {
+    final connection = ref.watch(authProvider).valueOrNull?.connection;
+    if (connection == null) return;
+    for (final instance in connection.instances) {
+      if (connection.supportsDestinations(instance.serviceType) &&
+          _savedProfileAssignments[instance.serviceType]?.contains(instance.id) == true) {
+        yield DestinationSettingsTile(
+          instance: instance,
+          service: _service,
+          userId: widget.userId,
+          enabled: !_saving,
+        );
+      }
     }
   }
 

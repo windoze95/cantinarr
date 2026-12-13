@@ -26,6 +26,7 @@ abstract final class SettingsAnchors {
   static const requestsQualityChoice = 'requests.quality-choice';
   static const requestsQualityRadarr = 'requests.quality-radarr';
   static const requestsQualitySonarr = 'requests.quality-sonarr';
+  static const requestsDestinations = 'requests.destinations';
 
   // /settings/push-notifications
   static const notificationsRequestDecision = 'notifications.request-decision';

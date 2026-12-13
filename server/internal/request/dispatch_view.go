@@ -32,6 +32,16 @@ func dispatchMessage(state string) string {
 // URLs, credentials, or untrusted upstream error bodies.
 func deliveryMessage(state, code string) string {
 	switch code {
+	case "destination_changed":
+		return errDestinationChanged.Error()
+	case "destination_unavailable":
+		return errDestinationMissing.Error()
+	case "destination_choice_forbidden":
+		return errDestinationChoice.Error()
+	case "destinations_unreadable":
+		return errDestinationUnreadable.Error()
+	case "tv_add_uncertain":
+		return errTVAddUncertain.Error()
 	case movieProfileAttention:
 		return "The saved movie quality profile is unavailable or no longer allowed. Restore it in this library and try again, or close the request. No replacement was selected."
 	case tvProfileAttention, missingTVAttention:

@@ -336,9 +336,9 @@ func TestQuotaMovieLostResponseDurableRecoveryAndRetry(t *testing.T) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v3/movie":
 			if available.Load() {
-				fmt.Fprint(w, `[{"id":7,"tmdbId":550,"title":"Movie","monitored":true,"hasFile":true}]`)
+				fmt.Fprint(w, `[{"id":7,"tmdbId":550,"title":"Movie","monitored":true,"hasFile":true,"path":"/movies/Movie"}]`)
 			} else if added.Load() {
-				fmt.Fprint(w, `[{"id":7,"tmdbId":550,"title":"Movie","monitored":true}]`)
+				fmt.Fprint(w, `[{"id":7,"tmdbId":550,"title":"Movie","monitored":true,"path":"/movies/Movie"}]`)
 			} else {
 				fmt.Fprint(w, `[]`)
 			}

@@ -214,7 +214,7 @@ func (s *Service) followGuard(ctx context.Context, id int64, r *resolvedRequest,
 			}
 		}
 	}
-	if _, _, err := s.resolveSonarr(r.userID, r.instanceID); err != nil {
+	if err := checkDestinationAssignment(s.db, r.userID, r.instanceID, tvDestinationService); err != nil {
 		s.pauseTVFollow(id, "Library access changed. Review this request before following again.")
 		return err
 	}
@@ -236,7 +236,7 @@ func (s *Service) followGuard(ctx context.Context, id int64, r *resolvedRequest,
 // Initial delivery uses the existing request/instance lease, approval gate and
 // quota receipt. Subsequent discovery owns a separate lease; it never changes
 // a completed request back into a pending request.
-func (s *Service) dispatchMissingTV(ctx context.Context, id int64, token string, r *resolvedRequest, target *TVRequestTarget, client *sonarr.Client, policy qualityProfilePolicy, guard func() error, guardMutation func(int, int) error, fail func(error)) {
+func (s *Service) dispatchMissingTV(ctx context.Context, id int64, token string, r *resolvedRequest, target *TVRequestTarget, client *sonarr.Client, plan *tvDeliveryDestination, policy qualityProfilePolicy, guard func() error, guardMutation func(*sonarr.AddSeriesRequest, int) error, fail func(error)) {
 	// A lost command response can be reconciled by positive queue/file/command
 	// evidence. Absence never authorizes replay of that POST.
 	s.reconcileTVSearches(ctx, id, r, target, client)
@@ -247,12 +247,12 @@ func (s *Service) dispatchMissingTV(ctx context.Context, id int64, token string,
 		}
 		return s.followGuard(ctx, id, r, target, client, true)
 	}
-	var addProfile, seriesID int
+	var add *sonarr.AddSeriesRequest
 	checkMutation := func() error {
 		if err := guard(); err != nil {
 			return err
 		}
-		return guardMutation(addProfile, seriesID)
+		return guardMutation(add, plan.boundID)
 	}
 	client = client.WithMutationGuard(checkMutation)
 	if err := guard(); err != nil {
@@ -263,30 +263,16 @@ func (s *Service) dispatchMissingTV(ctx context.Context, id int64, token string,
 		fail(err)
 		return
 	}
-	series, err := client.GetSeriesByTVDB(target.Match.TVDBID)
-	if err != nil {
-		fail(err)
-		return
-	}
+	var err error
 	var savedID, owned int
 	if err = s.db.QueryRow(`SELECT series_id,series_owned FROM request_tv_follows WHERE request_id=?`, id).Scan(&savedID, &owned); err != nil {
 		fail(err)
 		return
 	}
-	if series == nil {
+	if plan.existing == nil {
 		if savedID > 0 {
 			s.pauseTVFollow(id, "The Sonarr series was removed. Following is paused.")
 			s.finishDelivery(id, "", token, "attention", "tv_series_removed", nil)
-			return
-		}
-		_, phase, _, e := s.loadTVTarget(id)
-		if e != nil {
-			fail(e)
-			return
-		}
-		if phase == "adding" {
-			s.pauseTVFollow(id, "The series add could not be confirmed. Check Sonarr before retrying.")
-			s.finishDelivery(id, "", token, "attention", "tv_add_uncertain", nil)
 			return
 		}
 		lookup, e := client.LookupByTVDB(target.Match.TVDBID)
@@ -299,19 +285,9 @@ func (s *Service) dispatchMissingTV(ctx context.Context, id int64, token string,
 			fail(e)
 			return
 		}
-		folders, e := client.GetRootFolders()
-		if e != nil {
-			fail(e)
-			return
-		}
-		if len(folders) == 0 {
-			fail(errors.New("Sonarr has no request root folder"))
-			return
-		}
-		addProfile = profile
-		add := &sonarr.AddSeriesRequest{Title: lookup.Title, TvdbID: target.Match.TVDBID, Year: lookup.Year, QualityProfileID: profile, RootFolderPath: folders[0].Path, SeasonFolder: true, MonitorNewItems: "none", Monitored: false, Seasons: seasonSelection(lookup.Seasons, nil)}
+		add = &sonarr.AddSeriesRequest{Title: lookup.Title, TvdbID: target.Match.TVDBID, Year: lookup.Year, QualityProfileID: profile, RootFolderPath: plan.saved.Effective.Path, SeasonFolder: true, MonitorNewItems: "none", Monitored: false, Seasons: seasonSelection(lookup.Seasons, nil)}
 		add.AddOptions.Monitor = "none"
-		if err = client.AddSeries(add); err != nil {
+		if _, err = client.AddSeries(add); err != nil {
 			fail(err)
 			return
 		}
@@ -319,7 +295,7 @@ func (s *Service) dispatchMissingTV(ctx context.Context, id int64, token string,
 		s.finishDelivery(id, "", token, "retry", "tv_metadata_refresh", nil)
 		return
 	}
-	seriesID = series.ID
+	series := &plan.existing.Series
 	if savedID > 0 && savedID != series.ID {
 		s.pauseTVFollow(id, "The Sonarr series identity changed. Following is paused.")
 		fail(ErrTVMatchStale)
@@ -333,7 +309,6 @@ func (s *Service) dispatchMissingTV(ctx context.Context, id int64, token string,
 		fail(err)
 		return
 	}
-	_, _ = s.db.Exec(`UPDATE request_tv_targets SET series_id=? WHERE request_id=?`, series.ID, id)
 	if !series.Monitored {
 		if owned != 1 {
 			s.pauseTVFollow(id, "The Sonarr series is unmonitored. Following will not change existing monitoring.")
@@ -640,8 +615,8 @@ func (s *Service) sweepTVFollow(ctx context.Context, id int64) {
 		if err != nil {
 			return
 		}
-		client, _, err := s.resolveSonarr(r.userID, r.instanceID)
-		if err != nil || client == nil {
+		_, client, err := s.followDestinationInstance(id, r)
+		if err != nil {
 			return
 		}
 		if s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "tv", r.tmdbID) != nil {
@@ -670,8 +645,12 @@ func (s *Service) sweepTVFollow(ctx context.Context, id int64) {
 	if err != nil || target.RequestMode != RequestModeMissing {
 		return
 	}
-	client, _, err := s.resolveSonarr(r.userID, r.instanceID)
-	if err != nil || client == nil {
+	authority, err := requestAuthority(s.db, r.userID)
+	if err != nil {
+		return
+	}
+	cfg, client, err := s.followDestinationInstance(id, r)
+	if err != nil {
 		s.pauseTVFollow(id, "Library access changed. Following is paused.")
 		return
 	}
@@ -699,7 +678,29 @@ func (s *Service) sweepTVFollow(ctx context.Context, id int64) {
 			}
 			return err
 		}
-		return policy.checkSnapshot(s.db, r)
+		native, err := readDestinationSeries(liveClient, target.Match.TVDBID)
+		if err != nil {
+			return err
+		}
+		if native == nil || native.ID != seriesID || !native.Monitored {
+			s.pauseTVFollow(id, "The Sonarr series was removed, replaced, or unmonitored. Following is paused.")
+			return errDestinationChanged
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := checkDestinationAuthority(tx, r, authority, tvDestinationService); err != nil {
+			return err
+		}
+		if err := cfg.checkGeneration(tx); err != nil {
+			return err
+		}
+		if err := checkTVMatchRevision(tx, target.Match); err != nil {
+			return err
+		}
+		return policy.checkSnapshot(tx, r)
 	}
 	if err = guard(); err != nil {
 		return
@@ -768,6 +769,21 @@ func (s *Service) sweepTVFollow(ctx context.Context, id int64) {
 		return
 	}
 	_, _ = s.db.Exec(`UPDATE request_tv_follows SET message='',updated_at=? WHERE request_id=? AND state='active'`, time.Now().Unix(), id)
+}
+
+func (s *Service) followDestinationInstance(id int64, r *resolvedRequest) (destinationConfig, *sonarr.Client, error) {
+	cfg, client, err := s.tvDestinationInstance(r)
+	if err != nil {
+		return cfg, nil, err
+	}
+	saved, err := loadDestination(s.db, id)
+	if err != nil {
+		return cfg, nil, err
+	}
+	if (saved == nil && cfg.Generation != 0) || (saved != nil && (saved.InstanceID != cfg.InstanceID || saved.Generation != cfg.Generation)) {
+		return cfg, nil, errDestinationChanged
+	}
+	return cfg, client, nil
 }
 
 // No provider configuration/access change can turn an accepted missing-only

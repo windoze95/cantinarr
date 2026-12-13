@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync/atomic"
 	"testing"
 )
 
@@ -159,8 +160,9 @@ func TestMovieProfileRevokedAtMutationBoundary(t *testing.T) {
 	radarr := &fakeRadarr{profilesJSON: fixtureMovieProfiles, lookupJSON: fixtureMovieLookup}
 	handler := radarr.handler(t)
 	var revoke func()
+	var rootReads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v3/rootfolder" {
+		if r.URL.Path == "/api/v3/rootfolder" && rootReads.Add(1) == 3 {
 			revoke()
 		}
 		handler.ServeHTTP(w, r)

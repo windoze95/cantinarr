@@ -6,10 +6,13 @@ import 'package:cantinarr/core/models/user_profile.dart';
 import 'package:cantinarr/core/network/backend_client.dart';
 import 'package:cantinarr/features/auth/logic/auth_provider.dart';
 import 'package:cantinarr/features/settings/ui/user_request_settings_screen.dart';
+import 'package:cantinarr/features/settings/ui/request_settings_screen.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../support/destination_evidence.dart';
 
 /// The per-user admin screen: the default-instance dropdowns keep their pin
 /// semantics, and the new grants checkboxes (shown only where siblings exist)
@@ -18,9 +21,12 @@ void main() {
   late _FakeAdapter adapter;
 
   Future<void> pumpScreen(WidgetTester tester,
-      {bool targetIsAdmin = false, bool assignments = false}) async {
-    tester.view.physicalSize = const Size(390, 1600);
+      {bool targetIsAdmin = false, bool assignments = false, bool destinations = false}) async {
+    tester.view.physicalSize = destinationEvidenceEnabled
+        ? const Size(440, 980)
+        : const Size(390, 1600);
     tester.view.devicePixelRatio = 1;
+    await loadDestinationEvidenceFont(tester);
     addTearDown(() {
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
@@ -30,23 +36,152 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          authProvider.overrideWith(() => _FakeAuthNotifier(_adminState(assignments: assignments))),
+          authProvider.overrideWith(() => _FakeAuthNotifier(_adminState(assignments: assignments, destinations: destinations))),
           backendClientProvider.overrideWithValue(dio),
         ],
-        child: MaterialApp(
+        child: destinationEvidenceFrame(MaterialApp(
+          theme: destinationEvidenceTheme(),
+          debugShowCheckedModeBanner: false,
           home: UserRequestSettingsScreen(
               userId: 7, username: 'alice', targetIsAdmin: targetIsAdmin),
-        ),
+        )),
       ),
     );
     await tester.pumpAndSettle();
   }
+
+  testWidgets('destination settings only show for saved assignments', (tester) async {
+    adapter = _FakeAdapter(grants: {'radarr': ['radarr-main']});
+    await pumpScreen(tester, assignments: true, destinations: true);
+    final editor = find.widgetWithText(ListTile, 'Destinations');
+    await tester.scrollUntilVisible(editor, 200,
+        scrollable: find.byType(Scrollable).first,
+        maxScrolls: 8);
+    expect(editor, findsOneWidget);
+    expect(find.descendant(of: editor, matching: find.text('Movies')), findsOneWidget);
+    expect(adapter.requests.where((r) => r.path.endsWith('/destinations')), isEmpty);
+  });
 
   Future<void> scrollTo(WidgetTester tester, Finder finder) async {
     await tester.scrollUntilVisible(finder, 200,
         scrollable: find.byType(Scrollable).first);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('destination modes and picker permission save independently',
+      (tester) async {
+    adapter = _FakeAdapter(grants: {'radarr': ['radarr-main']});
+    await pumpScreen(tester, assignments: true, destinations: true);
+    final tile = find.widgetWithText(ListTile, 'Destinations');
+    await scrollTo(tester, tile);
+    Future<void> openEditor() async {
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+    }
+    Future<void> choose(String label) async {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    final save = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.widgetWithText(ElevatedButton, 'Save'),
+    );
+    final picker = find.descendant(
+      of: find.byType(AlertDialog), matching: find.byType(SwitchListTile));
+    final folders = find.descendant(
+      of: find.byType(AlertDialog), matching: find.byType(CheckboxListTile));
+    List<Map> writes() => adapter.requests
+        .where((r) => r.path.endsWith('/destinations') && r.method == 'PUT')
+        .map((r) => r.body as Map)
+        .toList();
+
+    await openEditor();
+    expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Default only')).selected, isTrue);
+    expect(picker, findsNothing);
+    await captureDestinationEvidence(tester, '01-default-only');
+    await choose('All folders');
+    expect(folders, findsNothing);
+    expect(tester.widget<SwitchListTile>(picker).value, isTrue);
+    await captureDestinationEvidence(tester, '02-all-folders');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(writes().single, {
+      'policy_revision': 'editor-1',
+      'destination_scope': 'all',
+      'allow_choice': true,
+    });
+    await openEditor();
+    await choose('Selected folders');
+    expect(tester.widget<ElevatedButton>(save).onPressed, isNull);
+    await choose('/fixture/family');
+    await captureDestinationEvidence(tester, '03-selected-folders');
+    await choose('/fixture/family');
+    expect(tester.widget<ElevatedButton>(save).onPressed, isNull);
+    expect(writes(), hasLength(1));
+    await choose('/fixture/family');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(writes().last['allowed_destination_keys'], ['a']);
+    await openEditor();
+    expect(tester.widget<CheckboxListTile>(
+      find.widgetWithText(CheckboxListTile, '/fixture/family')).value, isTrue);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(writes().last, {
+      'policy_revision': 'editor-3',
+      'destination_scope': 'restricted',
+      'allow_choice': false,
+    });
+    await openEditor();
+    expect(tester.widget<CheckboxListTile>(
+      find.widgetWithText(CheckboxListTile, '/fixture/family')).value, isTrue);
+    expect(tester.widget<SwitchListTile>(picker).value, isFalse);
+    expect(find.text('Default for new requests: /fixture/family'), findsOneWidget);
+  });
+
+  testWidgets('instance defaults send a folder key or explicit Automatic',
+      (tester) async {
+    adapter = _FakeAdapter();
+    tester.view.physicalSize = const Size(430, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+      ..httpClientAdapter = adapter;
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(() => _FakeAuthNotifier(_adminState(destinations: true))),
+      backendClientProvider.overrideWithValue(dio),
+    ], child: const MaterialApp(home: RequestSettingsScreen())));
+    await tester.pumpAndSettle();
+    final tile = find.widgetWithText(ListTile, 'Destinations').first;
+    await scrollTo(tester, tile);
+    final picker = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(DropdownButtonFormField<String>),
+    );
+    for (final choice in ['/fixture/archive', 'Automatic']) {
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      await tester.tap(picker);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(choice).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.widgetWithText(ElevatedButton, 'Save'),
+      ));
+      await tester.pumpAndSettle();
+    }
+    final writes = adapter.requests
+        .where((r) => r.path.endsWith('/destinations') && r.method == 'PUT')
+        .toList();
+    expect(writes.map((request) => request.body), [
+      {'policy_revision': 'editor-1', 'default_destination_key': 'b'},
+      {'policy_revision': 'editor-2', 'default_destination_key': null},
+    ]);
+  });
 
   Future<void> save(WidgetTester tester) async {
     await scrollTo(tester, find.widgetWithText(ElevatedButton, 'Save'));
@@ -395,10 +530,12 @@ void main() {
   });
 }
 
-AuthState _adminState({bool assignments = false}) => AuthState(
+AuthState _adminState({bool assignments = false, bool destinations = false}) => AuthState(
       connection: BackendConnection(
         serverUrl: 'http://localhost',
         instanceAssignments: assignments,
+        radarrRequestDestinations: destinations,
+        sonarrRequestDestinations: destinations,
         accessToken: 'access',
         refreshToken: 'refresh',
         services: const AvailableServices(),
@@ -453,6 +590,11 @@ class _FakeAdapter implements HttpClientAdapter {
   final String? profileRestrictionService;
   bool _profilesOffline = true;
   List<int> _allowedProfiles = [];
+  String _scope = 'default_only';
+  bool _allowDestinationChoice = false;
+  List<String> _destinationKeys = [];
+  String? _defaultDestinationKey;
+  int _destinationRevision = 1;
 
   _FakeAdapter({
     this.grants = const {},
@@ -544,6 +686,46 @@ class _FakeAdapter implements HttpClientAdapter {
             {'id': 7, 'name': '720p'},
             {'id': 8, 'name': '1080p'},
           ],
+        };
+      }
+    } else if (path.endsWith('/destinations')) {
+      const roots = [
+        {'key': 'a', 'label': 'Family', 'path': '/fixture/family'},
+        {'key': 'b', 'label': 'Archive', 'path': '/fixture/archive'},
+      ];
+      final policy = path.contains('/users/');
+      if (options.method == 'PUT') {
+        _destinationRevision++;
+        if (policy) {
+          _scope = body['destination_scope'] as String;
+          _allowDestinationChoice = body['allow_choice'] as bool;
+          if (body['allowed_destination_keys'] case final List keys) {
+            _destinationKeys = keys.cast<String>();
+          }
+        } else {
+          _defaultDestinationKey = body['default_destination_key'] as String?;
+        }
+        status = 204;
+      } else {
+        response = {
+          'request_destinations': true,
+          'destination_applicable': true,
+          'destination_instance_id': options.uri.pathSegments.reversed.skip(1).first,
+          'destination_revision': 'editor-$_destinationRevision',
+          'can_choose_destination': _allowDestinationChoice,
+          'destinations': roots,
+          'default_destination_key': _defaultDestinationKey ?? 'a',
+          if (_defaultDestinationKey != null)
+            'configured_default': {
+              ...roots.firstWhere((root) => root['key'] == _defaultDestinationKey),
+              'available': true,
+            },
+          if (policy) 'destination_scope': _scope,
+          if (policy)
+            'saved_destinations': [
+              for (final root in roots)
+                if (_destinationKeys.contains(root['key'])) {...root, 'available': true},
+            ],
         };
       }
     } else if (path.endsWith('/request-settings') && options.method == 'GET') {

@@ -17,7 +17,9 @@ import '../../../core/widgets/attention_menu_visibility_switch.dart';
 import '../../../core/widgets/cached_image.dart';
 import '../data/request_settings_service.dart';
 import '../../request/data/request_service.dart';
+import '../../request/data/request_destination.dart';
 import '../../request/logic/pending_approvals_provider.dart';
+import '../../auth/logic/auth_provider.dart';
 
 /// Sentinel season-scope value used in the approve dialog meaning "keep the
 /// exact seasons the user requested" (no coarse-scope override).
@@ -217,150 +219,205 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
         : (item.seasonScope.isNotEmpty ? item.seasonScope : SeasonScope.all);
     chosenScope = _approvalSelections[item.id]?.scope ?? chosenScope;
     int? chosenProfile = _approvalSelections[item.id]?.profile;
+    final checkDestination = (item.isTv || item.mediaType == 'movie') &&
+        ref
+                .read(authProvider)
+                .valueOrNull
+                ?.connection
+                ?.supportsDestinations(item.isTv ? 'sonarr' : 'radarr') ==
+            true;
+    Future<DestinationOptions>? review;
+    String? replacement;
+    DestinationSelection? destination;
 
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) {
         return StatefulBuilder(
           builder: (dialogContext, setDialogState) {
-            return AlertDialog(
-              scrollable: true,
-              backgroundColor: AppTheme.surface,
-              title: Text(
-                context.l10n
-                    .settingsMessageApproveValue1((item.title).toString()),
-                style: const TextStyle(color: AppTheme.textPrimary),
-              ),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    settingsPendingRequestedBy(context, item),
-                    style: const TextStyle(
-                      color: AppTheme.textSecondary,
-                      fontSize: 13,
-                    ),
+            if (checkDestination) {
+              review ??= _service.reviewDestinations(item.id, item.instanceId);
+            }
+            return FutureBuilder<DestinationOptions>(
+              future: review,
+              builder: (context, snapshot) {
+                final verified =
+                    snapshot.connectionState == ConnectionState.done
+                        ? snapshot.data
+                        : null;
+                final canApprove = !checkDestination ||
+                    (verified != null &&
+                        (verified.blocker == null || replacement != null));
+                return AlertDialog(
+                  scrollable: true,
+                  backgroundColor: AppTheme.surface,
+                  title: Text(
+                    context.l10n
+                        .settingsMessageApproveValue1((item.title).toString()),
+                    style: const TextStyle(color: AppTheme.textPrimary),
                   ),
-                  RequestIntentSummary(requestMode: item.requestMode, sourceSeasons: item.sourceSeasons),
-                  if (item.requestScope case final scope?) RequestScopeSummary(scope: scope),
-                  const SizedBox(height: 16),
-                  if (item.isTv && item.requestScope == null) ...[
-                    Text(
-                      context.l10n.settingsSeasonScope,
-                      style: TextStyle(
-                          color: AppTheme.textSecondary, fontSize: 13),
-                    ),
-                    const SizedBox(height: 4),
-                    DropdownButtonFormField<String>(
-                      isExpanded: true,
-                      initialValue: chosenScope,
-                      dropdownColor: AppTheme.surfaceVariant,
-                      style: const TextStyle(color: AppTheme.textPrimary),
-                      decoration: const InputDecoration(
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                      items: [
-                        if (isExplicit)
-                          DropdownMenuItem<String>(
-                            value: _keepRequestedScope,
-                            child: Text(context.l10n
-                                .settingsMessageKeepRequestedValue1(
-                                    (browseLabel(
-                                            context,
-                                            SeasonScope.describe(
-                                                item.seasonScope)))
-                                        .toString())),
-                          ),
-                        ...SeasonScope.choices.map((c) =>
-                            DropdownMenuItem<String>(
-                                value: c.value,
-                                child: Text(browseLabel(context, c.label)))),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) {
-                          setDialogState(() => chosenScope = v);
-                        }
-                      },
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-                  if (item.isBook) ...[
-                    Text(
-                      context.l10n.settingsRequestedFormat,
-                      style: TextStyle(
-                          color: AppTheme.textSecondary, fontSize: 13),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      browseLabel(context, requestedBookFormat!.label),
-                      style: const TextStyle(
-                        color: AppTheme.textPrimary,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    if (item.instanceName.isNotEmpty) ...[
-                      const SizedBox(height: 14),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
                       Text(
-                        context.l10n.settingsMessageLibraryValue1(
-                            (item.instanceName).toString()),
+                        settingsPendingRequestedBy(context, item),
                         style: const TextStyle(
                           color: AppTheme.textSecondary,
-                          fontSize: 14,
+                          fontSize: 13,
                         ),
                       ),
-                    ],
-                  ] else if (item.profileRestricted)
-                    Text(item.isTv
-                        ? context.l10n.settingsTvKeepSavedProfile
-                        : context.l10n.settingsMovieKeepSavedProfile)
-                  else ...[
-                    Text(
-                      context.l10n.settingsQualityProfile,
-                      style: TextStyle(
-                          color: AppTheme.textSecondary, fontSize: 13),
-                    ),
-                    const SizedBox(height: 4),
-                    DropdownButtonFormField<int?>(
-                      isExpanded: true,
-                      initialValue: chosenProfile,
-                      dropdownColor: AppTheme.surfaceVariant,
-                      style: const TextStyle(color: AppTheme.textPrimary),
-                      decoration: const InputDecoration(
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                      items: [
-                        DropdownMenuItem<int?>(
-                          value: null,
-                          child: Text(context.l10n.settingsDefault),
+                      RequestIntentSummary(
+                          requestMode: item.requestMode,
+                          sourceSeasons: item.sourceSeasons),
+                      if (item.requestScope case final scope?)
+                        RequestScopeSummary(scope: scope),
+                      if (checkDestination)
+                        _DestinationReview(
+                          item: item,
+                          options: verified,
+                          loading: snapshot.connectionState ==
+                              ConnectionState.waiting,
+                          replacement: replacement,
+                          select: (value) =>
+                              setDialogState(() => replacement = value),
+                          reload: () => setDialogState(() {
+                            replacement = null;
+                            review = _service.reviewDestinations(
+                                item.id, item.instanceId);
+                          }),
                         ),
-                        ...profiles.map((p) => DropdownMenuItem<int?>(
-                              value: p.id,
-                              child: Text(p.name),
-                            )),
+                      const SizedBox(height: 16),
+                      if (item.isTv && item.requestScope == null) ...[
+                        Text(
+                          context.l10n.settingsSeasonScope,
+                          style: TextStyle(
+                              color: AppTheme.textSecondary, fontSize: 13),
+                        ),
+                        const SizedBox(height: 4),
+                        DropdownButtonFormField<String>(
+                          isExpanded: true,
+                          initialValue: chosenScope,
+                          dropdownColor: AppTheme.surfaceVariant,
+                          style: const TextStyle(color: AppTheme.textPrimary),
+                          decoration: const InputDecoration(
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                          items: [
+                            if (isExplicit)
+                              DropdownMenuItem<String>(
+                                value: _keepRequestedScope,
+                                child: Text(context.l10n
+                                    .settingsMessageKeepRequestedValue1(
+                                        (browseLabel(
+                                                context,
+                                                SeasonScope.describe(
+                                                    item.seasonScope)))
+                                            .toString())),
+                              ),
+                            ...SeasonScope.choices.map((c) =>
+                                DropdownMenuItem<String>(
+                                    value: c.value,
+                                    child:
+                                        Text(browseLabel(context, c.label)))),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) {
+                              setDialogState(() => chosenScope = v);
+                            }
+                          },
+                        ),
+                        const SizedBox(height: 16),
                       ],
-                      onChanged: (v) => setDialogState(() => chosenProfile = v),
+                      if (item.isBook) ...[
+                        Text(
+                          context.l10n.settingsRequestedFormat,
+                          style: TextStyle(
+                              color: AppTheme.textSecondary, fontSize: 13),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          browseLabel(context, requestedBookFormat!.label),
+                          style: const TextStyle(
+                            color: AppTheme.textPrimary,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (item.instanceName.isNotEmpty) ...[
+                          const SizedBox(height: 14),
+                          Text(
+                            context.l10n.settingsMessageLibraryValue1(
+                                (item.instanceName).toString()),
+                            style: const TextStyle(
+                              color: AppTheme.textSecondary,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ],
+                      ] else if (item.profileRestricted)
+                        Text(item.isTv
+                            ? context.l10n.settingsTvKeepSavedProfile
+                            : context.l10n.settingsMovieKeepSavedProfile)
+                      else ...[
+                        Text(
+                          context.l10n.settingsQualityProfile,
+                          style: TextStyle(
+                              color: AppTheme.textSecondary, fontSize: 13),
+                        ),
+                        const SizedBox(height: 4),
+                        DropdownButtonFormField<int?>(
+                          isExpanded: true,
+                          initialValue: chosenProfile,
+                          dropdownColor: AppTheme.surfaceVariant,
+                          style: const TextStyle(color: AppTheme.textPrimary),
+                          decoration: const InputDecoration(
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                          items: [
+                            DropdownMenuItem<int?>(
+                              value: null,
+                              child: Text(context.l10n.settingsDefault),
+                            ),
+                            ...profiles.map((p) => DropdownMenuItem<int?>(
+                                  value: p.id,
+                                  child: Text(p.name),
+                                )),
+                          ],
+                          onChanged: (v) =>
+                              setDialogState(() => chosenProfile = v),
+                        ),
+                      ],
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(dialogContext).pop(false),
+                      child: Text(context.l10n.settingsCancel),
+                    ),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppTheme.available,
+                        foregroundColor: AppTheme.background,
+                      ),
+                      onPressed: !canApprove
+                          ? null
+                          : () {
+                              if (replacement != null &&
+                                  verified?.revision != null) {
+                                destination = DestinationSelection(
+                                    verified!.revision!,
+                                    key: replacement);
+                              }
+                              Navigator.of(dialogContext).pop(true);
+                            },
+                      child: Text(context.l10n.settingsApprove),
                     ),
                   ],
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(false),
-                  child: Text(context.l10n.settingsCancel),
-                ),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.available,
-                    foregroundColor: AppTheme.background,
-                  ),
-                  onPressed: () => Navigator.of(dialogContext).pop(true),
-                  child: Text(context.l10n.settingsApprove),
-                ),
-              ],
+                );
+              },
             );
           },
         );
@@ -382,6 +439,7 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
         qualityProfileId: item.isBook || item.isMusic || item.profileRestricted
             ? null
             : chosenProfile,
+        destination: destination,
       );
       if (!mounted) return;
       _approvalSelections.remove(item.id);
@@ -392,8 +450,18 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
       );
     } catch (e) {
       if (!mounted) return;
+      final staleDestination = destinationErrorCode(e) != null;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(_friendlyError(e))),
+        SnackBar(
+          content: Text(staleDestination
+              ? context.l10n.destinationChanged
+              : _friendlyError(e)),
+          action: staleDestination
+              ? SnackBarAction(
+                  label: context.l10n.destinationRefresh,
+                  onPressed: () => _approve(item))
+              : null,
+        ),
       );
     }
   }
@@ -632,6 +700,81 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _DestinationReview extends StatelessWidget {
+  const _DestinationReview({
+    required this.item,
+    required this.options,
+    required this.loading,
+    required this.replacement,
+    required this.select,
+    required this.reload,
+  });
+
+  final PendingRequestItem item;
+  final DestinationOptions? options;
+  final bool loading;
+  final String? replacement;
+  final ValueChanged<String?> select;
+  final VoidCallback reload;
+
+  @override
+  Widget build(BuildContext context) {
+    final view = options;
+    final original = view?.original ?? item.originalDestination;
+    final alternatives = view?.choices
+            .where((root) =>
+                original?.available != true || root.path != original?.path)
+            .toList() ??
+        [];
+    final l10n = context.l10n;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 12),
+        Text(l10n.settingsMessageLibraryValue1(
+          item.instanceName.isEmpty ? item.instanceId : item.instanceName,
+        )),
+        if (original != null) ...[
+          Text(l10n.destinationRequested,
+              style: Theme.of(context).textTheme.labelMedium),
+          Text(original.available == false
+              ? '${original.displayName} (${l10n.destinationUnavailable})'
+              : original.displayName),
+        ],
+        if (loading)
+          const LinearProgressIndicator()
+        else if (view == null) ...[
+          Text(l10n.destinationReviewFailed),
+          TextButton(onPressed: reload, child: Text(l10n.destinationRefresh)),
+        ] else ...[
+          if (view.blocker != null && replacement == null)
+            Text(l10n.destinationUnavailableDefault),
+          if (alternatives.isNotEmpty)
+            DropdownButtonFormField<String>(
+              key: ValueKey(view.revision),
+              initialValue: replacement ?? '',
+              isExpanded: true,
+              decoration: InputDecoration(labelText: l10n.destinationDeliverTo),
+              items: [
+                DropdownMenuItem(
+                    value: '', child: Text(l10n.destinationKeepRequested)),
+                for (final root in alternatives)
+                  DropdownMenuItem(
+                      value: root.key,
+                      child: Text(root.displayName,
+                          overflow: TextOverflow.ellipsis)),
+              ],
+              onChanged: (value) => select(value == '' ? null : value),
+            )
+          else if (view.applicable)
+            Text(
+                '${l10n.destinationDeliverTo}: ${l10n.destinationKeepRequested}'),
+        ],
+      ],
     );
   }
 }
@@ -888,7 +1031,8 @@ class _PendingTile extends StatelessWidget {
             settingsPendingRequestedBy(context, item),
             style: const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
           ),
-          RequestIntentSummary(requestMode: item.requestMode, sourceSeasons: item.sourceSeasons),
+          RequestIntentSummary(
+              requestMode: item.requestMode, sourceSeasons: item.sourceSeasons),
           // Most rows are a plain yes/no and say nothing here. A row whose add
           // already failed is not one, and without this it looked identical —
           // so Approve got pressed, failed, and left no idea what to do next.

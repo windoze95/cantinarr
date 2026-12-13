@@ -234,11 +234,15 @@ class _SeasonTableState extends State<SeasonTable> {
       seasons.retainWhere(_canRequestSeason);
       if (seasons.isEmpty || !notifier.state.hasStatus) return;
       final instanceId = notifier.instanceId;
+      if (selection.instanceId != null && selection.instanceId != instanceId) {
+        return;
+      }
       final accepted = await notifier.request(
         title: widget.sourceTitle ?? widget.title,
         tvdbId: widget.tvdbId,
         seasons: seasons,
         qualityProfileId: selection.qualityProfileId,
+        destination: selection.destination,
       );
       if (!mounted ||
           notifier != widget.notifier ||
@@ -246,6 +250,12 @@ class _SeasonTableState extends State<SeasonTable> {
         return;
       }
       if (!accepted) {
+        if (notifier.lastDestinationError != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(context.l10n.destinationChanged)),
+          );
+          return;
+        }
         final quotaMessage = notifier.state.quotaMessage;
         if (quotaMessage != null) {
           ScaffoldMessenger.of(context).showSnackBar(

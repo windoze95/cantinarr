@@ -28,6 +28,35 @@ String? defaultRequestLibrary(
       .id;
 }
 
+Future<RequestOptionsResult?> reviewRequestOptions(
+  BuildContext context, {
+  required RequestOptions? options,
+  required List<LibraryChoice> libraries,
+  required String libraryId,
+  required Future<RequestOptions?> Function(String libraryId) load,
+  RequestOptionsResult? initialSelection,
+  bool showLibrary = false,
+  bool showSeasonScope = true,
+  bool restrictedQualityOnly = false,
+  bool requireSeasonChoice = false,
+  String? libraryNote,
+}) =>
+    showAppSheet<RequestOptionsResult>(
+      context,
+      builder: (_) => RequestOptionsSheet(
+        options: options,
+        initialSelection: initialSelection,
+        libraries: libraries,
+        selectedLibraryId: libraryId,
+        showLibrary: showLibrary,
+        showSeasonScope: showSeasonScope,
+        restrictedQualityOnly: restrictedQualityOnly,
+        requireSeasonChoice: requireSeasonChoice,
+        libraryNote: libraryNote,
+        onLibraryOptions: load,
+      ),
+    );
+
 /// Null means cancel or no personal request destination. One assigned library
 /// needs no extra confirmation; multiple assignments always require a choice.
 Future<String?> confirmRequestLibrary(

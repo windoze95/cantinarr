@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_sheet.dart';
 import '../data/request_service.dart';
+import '../data/request_destination.dart';
 
 /// The user's picks from [RequestOptionsSheet]. Null fields mean "use the
 /// server default".
@@ -11,10 +12,14 @@ class RequestOptionsResult {
   final String? seasonScope;
   final int? qualityProfileId;
   final String? instanceId;
+  final DestinationSelection? destination;
+  final RequestOptions? resolvedOptions;
   const RequestOptionsResult({
     this.seasonScope,
     this.qualityProfileId,
     this.instanceId,
+    this.destination,
+    this.resolvedOptions,
   });
 }
 
@@ -31,7 +36,7 @@ class LibraryChoice {
 /// there is something to choose; popping with a result submits, popping with
 /// null cancels.
 class RequestOptionsSheet extends StatefulWidget {
-  final RequestOptions options;
+  final RequestOptions? options;
   final RequestOptionsResult? initialSelection;
 
   /// The libraries this user may choose between; the section renders only
@@ -42,6 +47,8 @@ class RequestOptionsSheet extends StatefulWidget {
   final String? selectedLibraryId;
   final bool showLibrary;
   final bool showSeasonScope;
+  final bool restrictedQualityOnly;
+  final bool requireSeasonChoice;
   final String? libraryNote;
 
   /// Refetches the option set for a newly selected library, since quality
@@ -57,6 +64,8 @@ class RequestOptionsSheet extends StatefulWidget {
     this.selectedLibraryId,
     this.showLibrary = false,
     this.showSeasonScope = true,
+    this.restrictedQualityOnly = false,
+    this.requireSeasonChoice = false,
     this.libraryNote,
     this.onLibraryOptions,
   });
@@ -68,8 +77,9 @@ class RequestOptionsSheet extends StatefulWidget {
 class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
   late String _seasonScope;
   int? _qualityProfileId;
-  late RequestOptions _options;
+  RequestOptions? _options;
   String? _libraryId;
+  String? _destinationKey;
   bool _loadingOptions = false;
   int _optionsVersion = 0;
 
@@ -78,10 +88,12 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
     super.initState();
     _options = widget.options;
     _seasonScope = widget.initialSelection?.seasonScope ??
-        widget.options.defaultSeasonScope;
+        widget.options?.defaultSeasonScope ??
+        SeasonScope.all;
     final savedProfile = widget.initialSelection?.qualityProfileId;
-    if (_options.canChooseQuality &&
-        _options.qualityProfiles.any((profile) => profile.id == savedProfile)) {
+    if (_options?.canChooseQuality == true &&
+        _options!.qualityProfiles
+            .any((profile) => profile.id == savedProfile)) {
       _qualityProfileId = savedProfile;
     }
     _libraryId = widget.libraries
@@ -90,8 +102,8 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
         : (widget.libraries.isNotEmpty ? widget.libraries.first.id : null);
   }
 
-  Future<void> _selectLibrary(String libraryId) async {
-    if (_libraryId == libraryId) return;
+  Future<void> _selectLibrary(String libraryId, {bool reload = false}) async {
+    if (_libraryId == libraryId && !reload) return;
     final version = ++_optionsVersion;
     final refetch = widget.onLibraryOptions;
     setState(() {
@@ -99,21 +111,21 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
       // Profile ids are per-library; a kept selection would silently name a
       // different profile (or nothing) on the new library.
       _qualityProfileId = null;
+      _destinationKey = null;
       _loadingOptions = refetch != null;
+      if (_loadingOptions) _options = null;
     });
     if (refetch == null) return;
-    final refreshed = await refetch(libraryId);
+    RequestOptions? refreshed;
+    try {
+      refreshed = await refetch(libraryId);
+    } catch (_) {
+      // Keep submission disabled until a later read succeeds.
+    }
     if (!mounted || version != _optionsVersion) return;
     setState(() {
-      // If options cannot be read, leave policy choices to the server rather
-      // than offering profiles or season settings from the previous library.
-      _options = refreshed ??
-          const RequestOptions(
-              canChooseSeason: false,
-              canChooseQuality: false,
-              defaultSeasonScope: SeasonScope.all,
-              qualityProfiles: []);
-      _seasonScope = _options.defaultSeasonScope;
+      _options = refreshed;
+      _seasonScope = refreshed?.defaultSeasonScope ?? SeasonScope.all;
       _loadingOptions = false;
     });
   }
@@ -121,6 +133,13 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
   @override
   Widget build(BuildContext context) {
     final o = _options;
+    final destination = o?.destinations;
+    final revision =
+        destination?.applicable == true ? destination?.revision : null;
+    final blocked = destination?.blocker != null && _destinationKey == null;
+    final defaultLabel = destination?.defaultChoice?.label;
+    final seasonBlocked =
+        widget.requireSeasonChoice && o?.canChooseSeason == false;
     return AppSheet(
       padding: const EdgeInsets.fromLTRB(
         AppTheme.spaceXl,
@@ -176,7 +195,50 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
             const LinearProgressIndicator(),
             const SizedBox(height: 16),
           ],
-          if (!_loadingOptions && widget.showSeasonScope && o.canChooseSeason) ...[
+          if (!_loadingOptions && seasonBlocked)
+            Text(context.l10n
+                .browseSeasonSelectionIsUnavailableForThisLibraryUseTheMainRequestButton),
+          if (!_loadingOptions &&
+              (o == null || destination?.blocker != null)) ...[
+            Text(o == null
+                ? context.l10n.destinationLoadFailed
+                : context.l10n.destinationUnavailableDefault),
+            if (_libraryId case final id? when widget.onLibraryOptions != null)
+              TextButton(
+                onPressed: () => _selectLibrary(id, reload: true),
+                child: Text(context.l10n.destinationRefresh),
+              ),
+          ],
+          if (!_loadingOptions &&
+              revision != null &&
+              destination!.canChoose &&
+              destination.choices.isNotEmpty) ...[
+            _SectionLabel(context.l10n.requestDestination),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              key: ValueKey('destination-$_optionsVersion'),
+              initialValue: '',
+              isExpanded: true,
+              decoration: const InputDecoration(border: OutlineInputBorder()),
+              items: [
+                DropdownMenuItem(
+                  value: '',
+                  child: Text(defaultLabel == null
+                      ? context.l10n.destinationAutomatic
+                      : '${context.l10n.destinationAutomatic} · $defaultLabel'),
+                ),
+                for (final root in destination.choices)
+                  DropdownMenuItem(value: root.key, child: Text(root.label)),
+              ],
+              onChanged: (value) => setState(() {
+                _destinationKey = value == '' ? null : value;
+              }),
+            ),
+            const SizedBox(height: 16),
+          ],
+          if (!_loadingOptions &&
+              widget.showSeasonScope &&
+              o?.canChooseSeason == true) ...[
             _SectionLabel(context.l10n.browseSeasons),
             const SizedBox(height: 8),
             Wrap(
@@ -204,7 +266,9 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
             const SizedBox(height: 16),
           ],
           if (!_loadingOptions &&
+              o != null &&
               o.canChooseQuality &&
+              (!widget.restrictedQualityOnly || o.tvProfileRestricted) &&
               o.qualityProfiles.isNotEmpty) ...[
             _SectionLabel(context.l10n.browseQuality),
             const SizedBox(height: 8),
@@ -258,19 +322,29 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
               const SizedBox(width: 12),
               Expanded(
                 child: ElevatedButton(
-                  onPressed: _loadingOptions
+                  onPressed: _loadingOptions ||
+                          o == null ||
+                          blocked ||
+                          seasonBlocked
                       ? null
                       : () => Navigator.of(context).pop(
                             RequestOptionsResult(
-                              seasonScope: widget.showSeasonScope &&
-                                      o.canChooseSeason
-                                  ? _seasonScope
-                                  : null,
+                              seasonScope:
+                                  widget.showSeasonScope && o.canChooseSeason
+                                      ? _seasonScope
+                                      : null,
                               qualityProfileId: _qualityProfileId,
-                              instanceId: widget.libraries.length > 1 ||
+                              instanceId: revision != null ||
+                                      widget.libraries.length > 1 ||
                                       widget.showLibrary
                                   ? _libraryId
                                   : null,
+                              destination:
+                                  revision != null && _destinationKey != null
+                                      ? DestinationSelection(revision,
+                                          key: _destinationKey)
+                                      : o.automaticDestination,
+                              resolvedOptions: o,
                             ),
                           ),
                   style: ElevatedButton.styleFrom(

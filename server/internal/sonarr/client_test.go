@@ -91,7 +91,7 @@ func TestTransportErrorOmitsHost(t *testing.T) {
 	c := NewClient("http://sonarr-internal:8989", "key")
 	c.httpClient = &http.Client{Transport: failingTransport{dnsFailure}}
 
-	if err := c.AddSeries(&AddSeriesRequest{}); err == nil {
+	if _, err := c.AddSeries(&AddSeriesRequest{}); err == nil {
 		t.Fatal("AddSeries succeeded against a failing transport")
 	} else if msg := err.Error(); strings.Contains(msg, "sonarr-internal") || strings.Contains(msg, "8989") {
 		t.Errorf("AddSeries error %q names the host", msg)
@@ -295,7 +295,7 @@ func TestAddSeriesCarriesSeasons(t *testing.T) {
 	addReq.AddOptions.SearchForMissingEpisodes = true
 
 	c := NewClient(srv.URL, "key")
-	if err := c.AddSeries(addReq); err != nil {
+	if _, err := c.AddSeries(addReq); err != nil {
 		t.Fatalf("AddSeries: %v", err)
 	}
 

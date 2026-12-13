@@ -62,6 +62,7 @@ void main() {
     Map<String, dynamic>? availability,
     Map<String, dynamic> requestOptions = const {},
     List<Map<String, dynamic>> tvSeasons = const [],
+    bool destinations = false,
   }) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -101,7 +102,8 @@ void main() {
           if (launcher != null)
             mediaAppLauncherProvider.overrideWithValue(launcher),
           authProvider.overrideWith(
-            () => _FakeAuthNotifier(_state(mediaServers, mediaType, availabilitySupport: availability != null)),
+            () => _FakeAuthNotifier(_state(mediaServers, mediaType,
+              availabilitySupport: availability != null, destinations: destinations)),
           ),
           backendClientProvider.overrideWithValue(dio),
           realtimeEventsProvider
@@ -143,9 +145,29 @@ void main() {
       {'id': 8, 'name': '1080p'},
     ],
   };
+  const tvDestinations = {
+    'request_destinations': true,
+    'destination_applicable': true,
+    'can_choose_destination': true,
+    'destination_instance_id': 'sonarr-main',
+    'destination_revision': 'tv-revision',
+    'default_destination_key': 'tv-family',
+    'destinations': [
+      {'key': 'tv-family', 'label': 'Family'},
+      {'key': 'tv-archive', 'label': 'Archive'},
+    ],
+  };
 
-  Future<void> chooseTVProfile(WidgetTester tester) async {
-    await tester.tap(find.byType(DropdownButtonFormField<int?>));
+  Future<void> chooseTVProfile(WidgetTester tester, {bool destination = false}) async {
+    if (destination) {
+      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Archive'));
+      await tester.pumpAndSettle();
+    }
+    final quality = find.byType(DropdownButtonFormField<int?>);
+    await tester.ensureVisible(quality);
+    await tester.tap(quality);
     await tester.pumpAndSettle();
     expect(find.text('4K'), findsNothing);
     await tester.tap(find.text('1080p'));
@@ -163,16 +185,19 @@ void main() {
         links: [],
         mediaType: MediaType.tv,
         availability: {'status': 'unavailable', 'status_known': true},
-        requestOptions: restrictedTVOptions,
+        requestOptions: {...restrictedTVOptions, ...tvDestinations},
+        destinations: true,
       );
       final action = find.text(copy ? 'Request in library' : 'Request');
       await tester.ensureVisible(action);
       await tester.tap(action);
       await tester.pumpAndSettle();
-      await chooseTVProfile(tester);
+      await chooseTVProfile(tester, destination: true);
       expect(adapter.submissions.single, containsPair('request_mode', copy ? 'library_copy' : 'missing'));
       expect(adapter.submissions.single, containsPair('instance_id', 'sonarr-main'));
       expect(adapter.submissions.single, containsPair('quality_profile_id', 8));
+      expect(adapter.submissions.single, containsPair('destination_key', 'tv-archive'));
+      expect(adapter.submissions.single, containsPair('destination_revision', 'tv-revision'));
     });
   }
 
@@ -186,8 +211,10 @@ void main() {
       availability: {'status': 'partial', 'status_known': true},
       requestOptions: {
         ...restrictedTVOptions,
+        ...tvDestinations,
         'can_choose_season': true,
       },
+      destinations: true,
       tvSeasons: [
         {'id': 1, 'season_number': 1, 'name': 'First season'},
         {'id': 2, 'season_number': 2, 'name': 'Second season'},
@@ -202,11 +229,67 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, 'Follow selected seasons'));
     await tester.pumpAndSettle();
     expect(adapter.submissions, isEmpty);
-    await chooseTVProfile(tester);
+    await chooseTVProfile(tester, destination: true);
     expect(adapter.submissions.single, containsPair('request_mode', 'missing'));
     expect(adapter.submissions.single, containsPair('instance_id', 'sonarr-main'));
     expect(adapter.submissions.single, containsPair('quality_profile_id', 8));
     expect(adapter.submissions.single, containsPair('seasons', [2]));
+    expect(adapter.submissions.single, containsPair('destination_key', 'tv-archive'));
+  });
+
+  testWidgets('pilot keeps the selected destination, quality and scope', (tester) async {
+    final adapter = await pumpDetail(
+      tester,
+      status: 'unavailable',
+      links: [],
+      mediaType: MediaType.tv,
+      destinations: true,
+      requestOptions: {
+        ...restrictedTVOptions,
+        ...tvDestinations,
+        'can_choose_season': true,
+      },
+    );
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Request'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Pilot only'));
+    await tester.tap(find.text('Pilot only'));
+    await tester.pumpAndSettle();
+    await chooseTVProfile(tester, destination: true);
+    expect(adapter.submissions.single, containsPair('season_scope', 'pilot'));
+    expect(adapter.submissions.single, containsPair('quality_profile_id', 8));
+    expect(adapter.submissions.single, containsPair('destination_revision', 'tv-revision'));
+    expect(adapter.submissions.single, containsPair('destination_key', 'tv-archive'));
+  });
+
+  testWidgets('movie library copy submits its explicit destination and mode',
+      (tester) async {
+    final adapter = await pumpDetail(
+      tester,
+      status: 'unavailable',
+      links: [],
+      availability: {'status': 'available', 'status_known': true},
+      destinations: true,
+      requestOptions: {
+        ...tvDestinations,
+        'destination_instance_id': 'radarr-main',
+        'destination_revision': 'movie-copy-revision',
+      },
+    );
+    final copy = find.text('Request in library');
+    await tester.ensureVisible(copy);
+    await tester.tap(copy);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Archive'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Request'));
+    await tester.pumpAndSettle();
+    expect(adapter.submissions.single, containsPair('request_mode', 'library_copy'));
+    expect(adapter.submissions.single, containsPair('instance_id', 'radarr-main'));
+    expect(adapter.submissions.single, containsPair('destination_key', 'tv-archive'));
+    expect(adapter.submissions.single, containsPair('destination_revision', 'movie-copy-revision'));
   });
 
   for (final server in [_plex, _jellyfin, _emby]) {
@@ -588,10 +671,13 @@ void main() {
   });
 }
 
-AuthState _state(List<ServiceInstance> mediaServers, MediaType mediaType, {bool availabilitySupport = false}) =>
+AuthState _state(List<ServiceInstance> mediaServers, MediaType mediaType,
+        {bool availabilitySupport = false, bool destinations = false}) =>
     AuthState(
       connection: BackendConnection(
         mediaLibraryAvailability: availabilitySupport,
+        sonarrRequestDestinations: destinations,
+        radarrRequestDestinations: destinations,
         serverUrl: 'http://localhost',
         accessToken: 'access',
         refreshToken: 'refresh',

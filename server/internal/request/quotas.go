@@ -13,6 +13,8 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/requestquota"
 )
 
+var errRequestAuthorityChanged = errors.New("request permissions or settings changed; refresh and try again")
+
 // One SQL snapshot captures the authority used during normalization. Recheck
 // under the write lock so role, grants, content policy and option changes
 // during provider reads cannot turn stale authority into accepted work.
@@ -43,7 +45,7 @@ func (s *Service) beginRequest(userID int64, authority string) (*sql.Tx, error) 
 	}
 	if authority != "" && current != authority {
 		tx.Rollback()
-		return nil, errors.New("request permissions or settings changed; refresh and try again")
+		return nil, errRequestAuthorityChanged
 	}
 	return tx, nil
 }

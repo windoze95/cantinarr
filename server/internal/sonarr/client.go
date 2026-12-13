@@ -47,10 +47,30 @@ func decodeBoundedResponse(resp *http.Response, out any, maxBytes int64) error {
 	return err
 }
 
+func decodeSingleResponse(resp *http.Response, out any) error {
+	if resp.ContentLength > maxJSONResponseBytes {
+		return errResponseTooLarge
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: maxJSONResponseBytes + 1}
+	decoder := json.NewDecoder(limited)
+	if err := decoder.Decode(out); err != nil {
+		return err
+	}
+	err := decoder.Decode(new(json.RawMessage))
+	if limited.N == 0 {
+		return errResponseTooLarge
+	}
+	if err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
 type Client struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
+	baseURL        string
+	apiKey         string
+	httpClient     *http.Client
+	seriesLocation *SeriesLocation
 }
 
 func NewClient(baseURL, apiKey string) *Client {
@@ -343,9 +363,35 @@ func (c *Client) GetSeriesContext(ctx context.Context, id int) (*Series, error) 
 }
 
 func (c *Client) GetSeriesByTVDB(tvdbID int) (*Series, error) {
-	var series []Series
-	if err := c.do("GET", fmt.Sprintf("/api/v3/series?tvdbId=%d", tvdbID), nil, &series); err != nil {
+	series, err := c.GetSeriesLocationByTVDB(tvdbID)
+	if series == nil || err != nil {
 		return nil, err
+	}
+	return &series.Series, nil
+}
+
+// SeriesLocation is only used by the server when verifying or preserving a
+// title's filesystem location. The general series projection omits its path.
+type SeriesLocation struct {
+	Series
+	Path string `json:"path"`
+}
+
+func (c *Client) GetSeriesLocationByTVDB(tvdbID int) (*SeriesLocation, error) {
+	resp, err := c.doRequest("GET", fmt.Sprintf("/api/v3/series?tvdbId=%d", tvdbID))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("sonarr GET /api/v3/series returned status %d", resp.StatusCode)
+	}
+	var series []SeriesLocation
+	if err := decodeSingleResponse(resp, &series); err != nil {
+		return nil, err
+	}
+	if series == nil {
+		return nil, fmt.Errorf("library did not return a series list")
 	}
 	if len(series) == 0 {
 		return nil, nil
@@ -480,23 +526,25 @@ func (c *Client) GetRootFolders() ([]RootFolder, error) {
 		return nil, fmt.Errorf("sonarr root folders: %w", err)
 	}
 	defer resp.Body.Close()
-
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("sonarr GET /api/v3/rootfolder returned status %d", resp.StatusCode)
+	}
 	var folders []RootFolder
-	if err := decodeResponse(resp, &folders); err != nil {
+	if err := decodeSingleResponse(resp, &folders); err != nil {
 		return nil, fmt.Errorf("decode root folders: %w", err)
 	}
 	return folders, nil
 }
 
-func (c *Client) AddSeries(addReq *AddSeriesRequest) error {
+func (c *Client) AddSeries(addReq *AddSeriesRequest) (*SeriesLocation, error) {
 	body, err := json.Marshal(addReq)
 	if err != nil {
-		return fmt.Errorf("marshal add series: %w", err)
+		return nil, fmt.Errorf("marshal add series: %w", err)
 	}
 
 	req, err := http.NewRequest("POST", c.baseURL+"/api/v3/series", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("create add request: %w", err)
+		return nil, fmt.Errorf("create add request: %w", err)
 	}
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -506,16 +554,22 @@ func (c *Client) AddSeries(addReq *AddSeriesRequest) error {
 		// Host-free: this error reaches requesters through request failures.
 		var guard *mutationGuardError
 		if errors.As(err, &guard) {
-			return guard
+			return nil, guard
 		}
-		return fmt.Errorf("sonarr add series: %s", transporterr.Summarize(err))
+		return nil, fmt.Errorf("sonarr add series: %s", transporterr.Summarize(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("sonarr add series returned status %d", resp.StatusCode)
+		return nil, fmt.Errorf("sonarr add series returned status %d", resp.StatusCode)
 	}
-	return nil
+	var series SeriesLocation
+	if err := decodeSingleResponse(resp, &series); err != nil || series.ID <= 0 || series.TvdbID != addReq.TvdbID {
+		// A successful add can return without a usable representation.
+		// The caller can still reconcile it via the live parent.
+		return nil, nil
+	}
+	return &series, nil
 }
 
 // UpdateSeriesMonitoring sets a series' monitored flag and the monitored flag
@@ -533,6 +587,19 @@ func (c *Client) UpdateSeriesMonitoring(seriesID int, seriesMonitored bool, seas
 	var raw map[string]json.RawMessage
 	if err := c.do("GET", fmt.Sprintf("/api/v3/series/%d", seriesID), nil, &raw); err != nil {
 		return fmt.Errorf("sonarr get series: %w", err)
+	}
+	if expected := c.seriesLocation; expected != nil {
+		payload, err := json.Marshal(raw)
+		if err != nil {
+			return err
+		}
+		var location SeriesLocation
+		if err := json.Unmarshal(payload, &location); err != nil {
+			return err
+		}
+		if !expected.SameLocation(&location) {
+			return ErrSeriesLocationChanged
+		}
 	}
 	monitored, err := json.Marshal(seriesMonitored)
 	if err != nil {
@@ -570,6 +637,22 @@ func (c *Client) UpdateSeriesMonitoring(seriesID int, seriesMonitored bool, seas
 		return fmt.Errorf("sonarr update series: %w", err)
 	}
 	return nil
+}
+
+var ErrSeriesLocationChanged = errors.New("series location or identity changed before monitoring")
+
+func (s *SeriesLocation) SameLocation(other *SeriesLocation) bool {
+	return other != nil && s.ID == other.ID && s.TvdbID == other.TvdbID &&
+		s.Path == other.Path && s.RootFolderPath == other.RootFolderPath
+}
+
+// WithSeriesLocation preserves the location in a full-object monitoring PUT.
+// The request mutation guard separately verifies this identity against Sonarr
+// again immediately before sending that payload.
+func (c *Client) WithSeriesLocation(expected *SeriesLocation) *Client {
+	clone := *c
+	clone.seriesLocation = expected
+	return &clone
 }
 
 // SetEpisodesMonitored sets the monitored flag on the given episodes. A no-op

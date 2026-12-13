@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 import '../../discover/data/tmdb_models.dart';
 import 'book_ownership.dart';
+import 'request_destination.dart';
 import 'tv_match_service.dart';
 
 /// Status of a media request from the user's perspective.
@@ -801,6 +802,7 @@ class RequestOptions {
   final String defaultSeasonScope;
   final List<QualityProfileOption> qualityProfiles;
   final bool tvProfileRestricted;
+  final DestinationOptions? destinations;
 
   const RequestOptions({
     required this.canChooseSeason,
@@ -808,15 +810,32 @@ class RequestOptions {
     required this.defaultSeasonScope,
     required this.qualityProfiles,
     this.tvProfileRestricted = false,
+    this.destinations,
   });
 
   bool get hasChoices =>
-      canChooseSeason || (canChooseQuality && qualityProfiles.isNotEmpty);
+      canChooseSeason ||
+      (canChooseQuality && qualityProfiles.isNotEmpty) ||
+      (destinations?.canChoose == true && destinations!.choices.isNotEmpty);
+
+  DestinationSelection? get automaticDestination {
+    final destination = destinations;
+    if (destination?.existingTitleRevision case final revision?) {
+      return DestinationSelection.existingTitle(revision);
+    }
+    final revision = destination?.revision;
+    return destination?.applicable == true && revision != null
+        ? DestinationSelection(revision)
+        : null;
+  }
 
   factory RequestOptions.fromJson(Map<String, dynamic> json) => RequestOptions(
         canChooseSeason: json['can_choose_season'] as bool? ?? false,
         canChooseQuality: json['can_choose_quality'] as bool? ?? false,
         tvProfileRestricted: json['tv_profile_restricted'] == true,
+        destinations: json['request_destinations'] == true
+            ? DestinationOptions.fromJson(json)
+            : null,
         defaultSeasonScope:
             json['default_season_scope'] as String? ?? SeasonScope.all,
         qualityProfiles: ((json['quality_profiles'] as List?) ?? const [])
@@ -837,6 +856,7 @@ class RequestService {
   final Dio _backendDio;
   String? lastRequestError;
   bool lastRequestQuotaExceeded = false;
+  String? lastDestinationError;
 
   RequestService({required Dio backendDio}) : _backendDio = backendDio;
 
@@ -879,21 +899,32 @@ class RequestService {
   /// Fetch the option set the current user may choose for [mediaType]. An
   /// [instanceId] scopes the quality profiles to that library (profiles live
   /// inside an instance, so a sibling's ids would be meaningless). Returns
-  /// null on error (the caller then submits with no options).
+  /// null on error. Title-specific callers require a verified option set.
   Future<RequestOptions?> fetchOptions(
     MediaType mediaType, {
     String? instanceId,
+    int? tmdbId,
   }) async {
     try {
       final resp = await _backendDio.get(
         '/api/requests/options',
         queryParameters: {
           'media_type': mediaType.name,
+          if (tmdbId != null) 'tmdb_id': tmdbId,
           if (instanceId != null && instanceId.isNotEmpty)
             'instance_id': instanceId,
         },
       );
-      return RequestOptions.fromJson(resp.data as Map<String, dynamic>);
+      final options = RequestOptions.fromJson(resp.data as Map<String, dynamic>);
+      if (tmdbId != null) {
+        final destination = options.destinations;
+        if (destination == null ||
+            destination.instanceId != instanceId ||
+            (destination.applicable && destination.revision == null)) {
+          return null;
+        }
+      }
+      return options;
     } catch (_) {
       return null;
     }
@@ -911,16 +942,19 @@ class RequestService {
     String? seasonScope,
     List<int>? seasons,
     int? qualityProfileId,
-    String? instanceId,
+  String? instanceId,
     String? requestMode,
+    DestinationSelection? destination,
   }) async {
     lastRequestError = null;
+    lastDestinationError = null;
     lastRequestQuotaExceeded = false;
     try {
       final body = <String, dynamic>{
         'tmdb_id': tmdbId,
         'media_type': mediaType.name,
         if (requestMode != null) 'request_mode': requestMode,
+        if (destination != null) ...destination.toJson(),
       };
       if (title != null) body['title'] = title;
       if (tvdbId != null && tvdbId != 0) body['tvdb_id'] = tvdbId;
@@ -947,6 +981,7 @@ class RequestService {
         orElse: () => RequestStatus.requested,
       );
     } catch (error) {
+      lastDestinationError = destinationErrorCode(error);
       final quota = requestQuotaError(error);
       lastRequestQuotaExceeded = quota != null;
       lastRequestError = quota ?? tvMatchError(error);
