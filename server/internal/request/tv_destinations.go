@@ -108,6 +108,8 @@ func (s *Service) tvRequestOptions(userID int64, instanceID string, tmdbID int) 
 			return nil, err
 		}
 		view, _, _ = cfg.intakeOptions(r, roots, match.Revision)
+	} else {
+		view.ExistingTitleRevision = cfg.existingTitleRevision(r, series.ID, match.Revision)
 	}
 	if err := s.checkDestinationRead(r, authority, cfg); err != nil {
 		return nil, err
@@ -117,6 +119,9 @@ func (s *Service) tvRequestOptions(userID int64, instanceID string, tmdbID int) 
 
 func (s *Service) chooseTVIntakeDestination(r *resolvedRequest, target *TVRequestTarget, selection destinationSelection) error {
 	cfg := target.destinationConfig
+	if err := cfg.checkExistingTitle(r, target.nativeID, target.Match.Revision); err != nil {
+		return err
+	}
 	if target.nativeID > 0 {
 		if selection.supplied() {
 			return errDestinationExisting

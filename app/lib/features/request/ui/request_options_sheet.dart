@@ -113,6 +113,7 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
       _qualityProfileId = null;
       _destinationKey = null;
       _loadingOptions = refetch != null;
+      if (_loadingOptions) _options = null;
     });
     if (refetch == null) return;
     RequestOptions? refreshed;
@@ -338,10 +339,11 @@ class _RequestOptionsSheetState extends State<RequestOptionsSheet> {
                                       widget.showLibrary
                                   ? _libraryId
                                   : null,
-                              destination: revision == null
-                                  ? null
-                                  : DestinationSelection(revision,
-                                      key: _destinationKey),
+                              destination:
+                                  revision != null && _destinationKey != null
+                                      ? DestinationSelection(revision,
+                                          key: _destinationKey)
+                                      : o.automaticDestination,
                               resolvedOptions: o,
                             ),
                           ),

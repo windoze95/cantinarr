@@ -149,6 +149,8 @@ func (s *Service) movieRequestOptions(userID int64, instanceID string, tmdbID in
 		// Keep the options usable for explicit choice even if the configured
 		// automatic destination is stale. The blocker describes automatic use.
 		view, _, _ = cfg.intakeOptions(r, roots, "")
+	} else {
+		view.ExistingTitleRevision = cfg.existingTitleRevision(r, movie.ID, "")
 	}
 	if err := s.checkDestinationRead(r, authority, cfg); err != nil {
 		return nil, err
@@ -502,13 +504,6 @@ func (p *movieDeliveryDestination) checkAdd(r *resolvedRequest, path string, pre
 	if path == "" || path != p.saved.Effective.Path || p.saved.NativeID != 0 {
 		return errDestinationChanged
 	}
-	roots, err := readMovieRoots(p.client)
-	if err != nil {
-		return err
-	}
-	if err := p.config.checkRoot(*p.saved, roots); err != nil {
-		return err
-	}
 	if err := prepare(); err != nil {
 		return err
 	}
@@ -519,5 +514,9 @@ func (p *movieDeliveryDestination) checkAdd(r *resolvedRequest, path string, pre
 	if movie != nil {
 		return errDestinationChanged
 	}
-	return nil
+	roots, err := readMovieRoots(p.client)
+	if err != nil {
+		return err
+	}
+	return p.config.checkRoot(*p.saved, roots)
 }

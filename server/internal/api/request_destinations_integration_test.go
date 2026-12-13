@@ -248,6 +248,7 @@ func TestRadarrDestinationModesAndLateChanges(t *testing.T) {
 	var existing atomic.Bool
 	var rootFailure atomic.Bool
 	var afterLookup atomic.Pointer[func()]
+	var afterMovieRead atomic.Pointer[func()]
 	var rootReads, writes atomic.Int32
 	var adds = make(chan radarr.AddMovieRequest, 12)
 	arr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -262,6 +263,9 @@ func TestRadarrDestinationModesAndLateChanges(t *testing.T) {
 			}
 			fmt.Fprint(w, roots.Load())
 		case "GET /api/v3/movie":
+			if hook := afterMovieRead.Swap(nil); hook != nil {
+				(*hook)()
+			}
 			if existing.Load() {
 				fmt.Fprintf(w, `[{"id":42,"tmdbId":%s,"title":"Fixture","path":"/untouched/Fixture","qualityProfileId":1}]`,
 					r.URL.Query().Get("tmdbId"))
@@ -324,12 +328,13 @@ func TestRadarrDestinationModesAndLateChanges(t *testing.T) {
 		return rec.Body.String()
 	}
 	type policies struct {
-		Choices    []request.DestinationOption `json:"destinations"`
-		Revision   string                      `json:"destination_revision"`
-		Choose     bool                        `json:"can_choose_destination"`
-		Scope      string                      `json:"destination_scope"`
-		Applicable bool                        `json:"destination_applicable"`
-		Default    string                      `json:"default_destination_key"`
+		ExistingRevision string                      `json:"existing_title_revision"`
+		Choices          []request.DestinationOption `json:"destinations"`
+		Revision         string                      `json:"destination_revision"`
+		Choose           bool                        `json:"can_choose_destination"`
+		Scope            string                      `json:"destination_scope"`
+		Applicable       bool                        `json:"destination_applicable"`
+		Default          string                      `json:"default_destination_key"`
 	}
 	parse := func(raw string) policies {
 		t.Helper()
@@ -460,6 +465,10 @@ func TestRadarrDestinationModesAndLateChanges(t *testing.T) {
 		{"native movie appeared", "destination_changed", func() { existing.Store(true) }, func() { existing.Store(false) }},
 		{"grant revoked during add", "access_unavailable", func() { grants(sibling) }, func() { grants(library, sibling) }},
 		{"root read failed", "destinations_unreadable", func() { rootFailure.Store(true) }, func() { rootFailure.Store(false) }},
+		{"root replaced during final movie read", "destination_unavailable", func() {
+			replace := func() { roots.Store(strings.Replace(expanded, `"id":7`, `"id":17`, 1)) }
+			afterMovieRead.Store(&replace)
+		}, func() { roots.Store(expanded) }},
 	}
 	for i, scenario := range late {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -547,10 +556,20 @@ func TestRadarrDestinationModesAndLateChanges(t *testing.T) {
 	existing.Store(true)
 	rootFailure.Store(true)
 	before := rootReads.Load()
-	if known := options(601, library); known.Applicable || known.Choose {
+	known := options(601, library)
+	if known.Applicable || known.Choose || known.ExistingRevision == "" {
 		t.Fatalf("existing title offered destinations: %+v", known)
 	}
-	submit("/api/requests", 601, library, "", 200)
+	precondition := fmt.Sprintf(`,"existing_title_revision":%q`, known.ExistingRevision)
+	submit("/api/requests", 601, library, `,"existing_title_revision":null`, 400)
+	submit("/api/requests", 601, library, precondition+precondition, 400)
+	submit("/api/requests", 601, library, precondition+selection(aKey, all.Revision), 400)
+	existing.Store(false)
+	for _, route := range []string{"/api/requests/preview", "/api/requests"} {
+		expect(submit(route, 601, library, precondition, 409), `"code":"destination_changed"`)
+	}
+	existing.Store(true)
+	submit("/api/requests", 601, library, precondition, 200)
 	if rootReads.Load() != before || writes.Load() != 10 || len(adds) != 0 {
 		t.Fatalf("existing title used destination catalog or unexpected writes: roots=%d → %d, writes=%d", before, rootReads.Load(), writes.Load())
 	}

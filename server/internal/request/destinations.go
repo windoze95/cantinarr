@@ -381,16 +381,29 @@ type DestinationSummary struct {
 }
 
 type DestinationOptions struct {
-	Supported  bool                `json:"request_destinations"`
-	Applicable bool                `json:"destination_applicable"`
-	Choose     bool                `json:"can_choose_destination"`
-	Revision   string              `json:"destination_revision,omitempty"`
-	DefaultKey string              `json:"default_destination_key,omitempty"`
-	Choices    []DestinationOption `json:"destinations"`
-	Original   *DestinationSummary `json:"original_destination,omitempty"`
-	Effective  *DestinationSummary `json:"effective_destination,omitempty"`
-	Blocker    string              `json:"destination_blocker,omitempty"`
-	InstanceID string              `json:"destination_instance_id"`
+	ExistingTitleRevision string              `json:"existing_title_revision,omitempty"`
+	Supported             bool                `json:"request_destinations"`
+	Applicable            bool                `json:"destination_applicable"`
+	Choose                bool                `json:"can_choose_destination"`
+	Revision              string              `json:"destination_revision,omitempty"`
+	DefaultKey            string              `json:"default_destination_key,omitempty"`
+	Choices               []DestinationOption `json:"destinations"`
+	Original              *DestinationSummary `json:"original_destination,omitempty"`
+	Effective             *DestinationSummary `json:"effective_destination,omitempty"`
+	Blocker               string              `json:"destination_blocker,omitempty"`
+	InstanceID            string              `json:"destination_instance_id"`
+}
+
+func (c destinationConfig) existingTitleRevision(r *resolvedRequest, nativeID int, match string) string {
+	return destinationDigest("existing-title", r.userID, r.tmdbID, c.Service, c.InstanceID, c.Generation, nativeID, match)
+}
+
+func (c destinationConfig) checkExistingTitle(r *resolvedRequest, nativeID int, match string) error {
+	if r.existingTitleRevision != "" &&
+		(nativeID <= 0 || r.existingTitleRevision != c.existingTitleRevision(r, nativeID, match)) {
+		return errDestinationChanged
+	}
+	return nil
 }
 
 func destinationLabel(path string) string {

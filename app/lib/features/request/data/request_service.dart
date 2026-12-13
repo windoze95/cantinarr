@@ -820,6 +820,9 @@ class RequestOptions {
 
   DestinationSelection? get automaticDestination {
     final destination = destinations;
+    if (destination?.existingTitleRevision case final revision?) {
+      return DestinationSelection.existingTitle(revision);
+    }
     final revision = destination?.revision;
     return destination?.applicable == true && revision != null
         ? DestinationSelection(revision)

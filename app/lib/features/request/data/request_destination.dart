@@ -30,6 +30,7 @@ class DestinationOptions {
   final bool applicable;
   final bool canChoose;
   final String? revision;
+  final String? existingTitleRevision;
   final String? defaultKey;
   final String? blocker;
   final List<DestinationChoice> choices;
@@ -40,6 +41,7 @@ class DestinationOptions {
         applicable = json['destination_applicable'] == true,
         canChoose = json['can_choose_destination'] == true,
         revision = json['destination_revision'] as String?,
+        existingTitleRevision = json['existing_title_revision'] as String?,
         defaultKey = json['default_destination_key'] as String?,
         blocker = json['destination_blocker'] as String?,
         choices = DestinationChoice.list(json['destinations']),
@@ -50,16 +52,24 @@ class DestinationOptions {
 }
 
 /// A revision alone confirms the displayed automatic choice. An explicit
-/// choice also has a key; an existing title has neither.
+/// choice also has a key. Existing titles carry an identity precondition
+/// instead of a folder selection.
 class DestinationSelection {
   final String revision;
   final String? key;
-  const DestinationSelection(this.revision, {this.key});
+  final bool _existingTitle;
+  const DestinationSelection(this.revision, {this.key})
+      : _existingTitle = false;
+  const DestinationSelection.existingTitle(this.revision)
+      : _existingTitle = true,
+        key = null;
 
-  Map<String, String> toJson() => {
-        'destination_revision': revision,
-        if (key != null) 'destination_key': key!,
-      };
+  Map<String, String> toJson() => _existingTitle
+      ? {'existing_title_revision': revision}
+      : {
+          'destination_revision': revision,
+          if (key != null) 'destination_key': key!,
+        };
 }
 
 String? destinationErrorCode(Object error) {

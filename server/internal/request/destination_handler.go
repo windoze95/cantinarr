@@ -20,10 +20,16 @@ import (
 // fields while distinguishing omitted destination input from invalid input.
 // MCP and Seerr use it too, so intermediaries cannot silently drop a choice.
 func DecodeDestinationBody(reader io.Reader, target any, allowSelection bool, optional bool) error {
-	return decodeDestinationBody(reader, target, allowSelection, optional, false)
+	return decodeDestinationBody(reader, target, allowSelection, optional, false, false)
 }
 
-func decodeDestinationBody(reader io.Reader, target any, allowSelection, optional, settings bool) error {
+// DecodeMediaRequestBody also accepts the native-title precondition used at
+// intake. It is not a valid override for approval or delivery actions.
+func DecodeMediaRequestBody(reader io.Reader, target any) error {
+	return decodeDestinationBody(reader, target, true, false, false, true)
+}
+
+func decodeDestinationBody(reader io.Reader, target any, allowSelection, optional, settings, intake bool) error {
 	var raw json.RawMessage
 	dec := json.NewDecoder(reader)
 	if err := dec.Decode(&raw); err != nil {
@@ -57,6 +63,13 @@ func decodeDestinationBody(reader io.Reader, target any, allowSelection, optiona
 			return err
 		}
 		switch strings.ToLower(name) {
+		case "existing_title_revision":
+			var revision string
+			if !intake || name != "existing_title_revision" || seen[name] ||
+				json.Unmarshal(value, &revision) != nil || !validDestinationToken(revision) {
+				return errInvalidDestination
+			}
+			seen[name] = true
 		case "destination_key", "destination_revision":
 			var key string
 			if !allowSelection || name != strings.ToLower(name) || seen[name] || json.Unmarshal(value, &key) != nil || !validDestinationToken(key) {
@@ -68,7 +81,7 @@ func decodeDestinationBody(reader io.Reader, target any, allowSelection, optiona
 				return errInvalidDestination
 			}
 			seen[name] = true
-		case "rootfolderpath", "root_folder_path", "rootfolder", "root_folder", "rootfolderid", "root_folder_id", "path", "destination_path", "destination", "destinationkey", "destinationrevision", "destination_id", "destinationid", "destinationpath":
+		case "rootfolderpath", "root_folder_path", "rootfolder", "root_folder", "rootfolderid", "root_folder_id", "path", "destination_path", "destination", "destinationkey", "destinationrevision", "destination_id", "destinationid", "destinationpath", "existingtitlerevision":
 			return errInvalidDestination
 		}
 	}
@@ -191,7 +204,7 @@ func (h *Handler) destinationSettings(w http.ResponseWriter, r *http.Request, ac
 		Choose   *bool           `json:"allow_choice"`
 		Allowed  json.RawMessage `json:"allowed_destination_keys"`
 	}
-	if err := decodeDestinationBody(http.MaxBytesReader(w, r.Body, 64<<10), &input, false, false, true); err != nil || !validDestinationToken(input.Revision) {
+	if err := decodeDestinationBody(http.MaxBytesReader(w, r.Body, 64<<10), &input, false, false, true, false); err != nil || !validDestinationToken(input.Revision) {
 		return errInvalidDestination
 	}
 	if input.Revision != revision {

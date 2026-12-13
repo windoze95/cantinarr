@@ -569,10 +569,11 @@ func (s *Service) resolveSonarr(userID int64, instanceID string) (*sonarr.Client
 }
 
 type CreateRequest struct {
-	DestinationKey      string           `json:"destination_key,omitempty"`
-	DestinationRevision string           `json:"destination_revision,omitempty"`
-	narration           *narrationChoice // populated only by the native narration endpoint
-	RequestMode         string           `json:"request_mode,omitempty"`
+	ExistingTitleRevision string           `json:"existing_title_revision,omitempty"`
+	DestinationKey        string           `json:"destination_key,omitempty"`
+	DestinationRevision   string           `json:"destination_revision,omitempty"`
+	narration             *narrationChoice // populated only by the native narration endpoint
+	RequestMode           string           `json:"request_mode,omitempty"`
 	// Only the library-series intake can set this proof. Public catalog
 	// requests cannot bypass season-choice policy or supply native IDs.
 	tvLibraryScope *tvLibraryScope
@@ -932,6 +933,7 @@ type effective struct {
 
 // resolvedRequest is a request whose options have all been resolved server-side.
 type resolvedRequest struct {
+	existingTitleRevision string
 	movieDestination      *savedDestination
 	tvDestination         *savedDestination
 	tvPreviousDestination *savedDestination
@@ -1175,7 +1177,9 @@ func (s *Service) effectiveSettings(userID int64, isAdmin bool) (effective, erro
 
 func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateResponse, error) {
 	destination := destinationSelection{req.DestinationKey, req.DestinationRevision}
-	if !destination.valid() || (destination.supplied() && ((req.MediaType != "movie" && req.MediaType != "tv") || strings.TrimSpace(req.InstanceID) == "")) {
+	existing := req.ExistingTitleRevision != ""
+	if !destination.valid() || (existing && (!validDestinationToken(req.ExistingTitleRevision) || destination.supplied())) ||
+		((destination.supplied() || existing) && (destinationService(req.MediaType) == "" || strings.TrimSpace(req.InstanceID) == "")) {
 		return nil, errInvalidDestination
 	}
 	if req.RequestMode != "" && req.RequestMode != RequestModeMissing && req.RequestMode != RequestModeLibraryCopy {
@@ -1230,19 +1234,20 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 	}
 
 	resolved := &resolvedRequest{
-		requestMode:    normalizedRequestMode(req.RequestMode),
-		tvLibraryScope: req.tvLibraryScope,
-		previewOnly:    req.previewOnly,
-		authority:      req.authority,
-		newSubmission:  true,
-		userID:         userID,
-		tmdbID:         req.TmdbID,
-		tvdbID:         req.TvdbID,
-		foreignID:      req.ForeignID,
-		searchTerm:     strings.TrimSpace(req.SearchTerm),
-		instanceID:     strings.TrimSpace(req.InstanceID),
-		mediaType:      req.MediaType,
-		title:          req.Title,
+		existingTitleRevision: req.ExistingTitleRevision,
+		requestMode:           normalizedRequestMode(req.RequestMode),
+		tvLibraryScope:        req.tvLibraryScope,
+		previewOnly:           req.previewOnly,
+		authority:             req.authority,
+		newSubmission:         true,
+		userID:                userID,
+		tmdbID:                req.TmdbID,
+		tvdbID:                req.TvdbID,
+		foreignID:             req.ForeignID,
+		searchTerm:            strings.TrimSpace(req.SearchTerm),
+		instanceID:            strings.TrimSpace(req.InstanceID),
+		mediaType:             req.MediaType,
+		title:                 req.Title,
 	}
 	if resolved.mediaType == "movie" || resolved.mediaType == "tv" {
 		// Resolve and authorize the target library up front so a pending row

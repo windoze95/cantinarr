@@ -27,6 +27,22 @@ func (s *Service) createMovieRequest(r *resolvedRequest, approval bool, explicit
 	if client == nil && !approval {
 		return nil, errors.New("radarr is not configured")
 	}
+	var existing *radarr.MovieLocation
+	if r.existingTitleRevision != "" {
+		if client == nil {
+			return nil, errDestinationChanged
+		}
+		existing, err = readDestinationMovie(client, r.tmdbID)
+		if err != nil {
+			return nil, err
+		}
+		if existing == nil {
+			return nil, errDestinationChanged
+		}
+		if err := cfg.checkExistingTitle(r, existing.ID, ""); err != nil {
+			return nil, err
+		}
+	}
 	if r.requestMode == RequestModeMissing && s.mediaAvailability != nil && client != nil {
 		media, e := s.mediaLookup(context.Background(), r.userID, r.tmdbID, "movie", true)
 		if e != nil {
@@ -59,22 +75,22 @@ func (s *Service) createMovieRequest(r *resolvedRequest, approval bool, explicit
 		r.mediaCoverageRequired, r.mediaScope = media.Enabled, media.ScopeRevision
 	}
 	free, liveStatus := false, StatusRequested
-	if client != nil {
-		existing, err := readDestinationMovie(client, r.tmdbID)
+	if client != nil && r.existingTitleRevision == "" {
+		existing, err = readDestinationMovie(client, r.tmdbID)
 		if err != nil {
 			return nil, err
 		}
-		if existing != nil {
-			if selection.supplied() {
-				return nil, errDestinationExisting
-			}
-			r.movieDestination = &savedDestination{InstanceID: initialInstance, Generation: cfg.Generation, NativeID: existing.ID}
-			free = existing.HasFile || existing.Monitored
-			if existing.HasFile {
-				liveStatus = StatusAvailable
-			}
-			r.title = existing.Title
+	}
+	if existing != nil {
+		if selection.supplied() {
+			return nil, errDestinationExisting
 		}
+		r.movieDestination = &savedDestination{InstanceID: initialInstance, Generation: cfg.Generation, NativeID: existing.ID}
+		free = existing.HasFile || existing.Monitored
+		if existing.HasFile {
+			liveStatus = StatusAvailable
+		}
+		r.title = existing.Title
 	}
 	var policy qualityProfilePolicy
 	if !free && client != nil {

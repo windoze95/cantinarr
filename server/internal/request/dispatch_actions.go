@@ -292,7 +292,6 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 	}
 	var policy qualityProfilePolicy
 	var blockedCode string
-	var destReview *destinationReview
 	var movieDelivery *movieDeliveryDestination
 	var tvDelivery *tvDeliveryDestination
 	var authority string
@@ -334,16 +333,12 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 			return nil, err
 		}
 	}
-	if service != "" && blockedCode == "" {
-		switch {
-		case r.parkReason == "":
-			destReview, err = s.reviewPendingDestination(id, r)
-			if err == nil {
-				err = destReview.blocked
-			}
-		case r.mediaType == "movie":
+	// Rechecking a pending profile only returns the row to approval. The
+	// administrator needs that decision dialog to replace an unavailable root.
+	if service != "" && blockedCode == "" && r.parkReason != "" {
+		if r.mediaType == "movie" {
 			movieDelivery, err = s.prepareMovieDeliveryDestination(id, r)
-		default:
+		} else {
 			tvDelivery, err = s.retryTVDestination(id, r)
 		}
 		if err != nil {
@@ -378,11 +373,6 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 		}
 		if !unchanged {
 			return nil, errDestinationChanged
-		}
-		if destReview != nil {
-			if err := destReview.check(tx, id, r.userID); err != nil {
-				return nil, err
-			}
 		}
 		if movieDelivery != nil {
 			if err := movieDelivery.check(tx, id, r.userID); err != nil {

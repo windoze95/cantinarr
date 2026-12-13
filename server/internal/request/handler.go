@@ -35,7 +35,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		BookEdition json.RawMessage `json:"book_edition"`
 		ChoiceKey   json.RawMessage `json:"key"`
 	}
-	if err := DecodeDestinationBody(http.MaxBytesReader(w, r.Body, 64<<10), &req, true, false); err != nil {
+	if err := DecodeMediaRequestBody(http.MaxBytesReader(w, r.Body, 64<<10), &req); err != nil {
 		if writeDestinationError(w, err) {
 			return
 		}

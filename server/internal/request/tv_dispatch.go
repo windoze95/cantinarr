@@ -552,13 +552,6 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 			if plan.existing != nil || add.RootFolderPath != plan.saved.Effective.Path || add.TvdbID != target.Match.TVDBID {
 				return errDestinationChanged
 			}
-			roots, err := readTVRoots(liveClient)
-			if err != nil {
-				return err
-			}
-			if err := plan.config.checkRoot(*plan.saved, roots); err != nil {
-				return err
-			}
 			addProfile = add.QualityProfileID
 		}
 		current, err := sonarrProfilePolicies.read(s.db, r.userID, r.instanceID)
@@ -575,6 +568,13 @@ func (s *Service) dispatchTV(ctx context.Context, id int64, token string, r *res
 		if add != nil {
 			if native != nil {
 				return errDestinationChanged
+			}
+			roots, err := readTVRoots(liveClient)
+			if err != nil {
+				return err
+			}
+			if err := plan.config.checkRoot(*plan.saved, roots); err != nil {
+				return err
 			}
 		} else if plan.existing == nil || seriesID != plan.existing.ID || !plan.existing.SameLocation(native) {
 			return errDestinationChanged

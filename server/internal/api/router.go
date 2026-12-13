@@ -1083,6 +1083,8 @@ func configHandler(cfg *config.Config, store configInstanceStore, creds *credent
 			"metadata_language_tags":             true,
 			"request_quotas":                     true,
 			"requester_tagging":                  true,
+			"radarr_request_destinations":        true,
+			"sonarr_request_destinations":        true,
 			"instance_assignments":               true,
 			"initial_instance_setup":             initialInstanceSetup,
 			"tv_match_corrections":               true,

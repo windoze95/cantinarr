@@ -179,6 +179,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(adapter.destinationReads, hasLength(1));
     expect(adapter.posts.single, isNot(contains('destination_revision')));
+    expect(adapter.posts.single, containsPair('existing_title_revision', 'native-title'));
     expect(find.text('Destination'), findsNothing);
   });
 
@@ -307,6 +308,7 @@ class _StatusAdapter implements HttpClientAdapter {
           'destination_instance_id': id,
           if (!existingTitle)
             'destination_revision': '$id-${destinationReads.length}',
+          if (existingTitle) 'existing_title_revision': 'native-title',
           'default_destination_key': '$id-family',
           'destinations': [
             if (chooseDestination && !existingTitle) ...[

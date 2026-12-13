@@ -64,6 +64,7 @@ func TestSonarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
 			var failRoots atomic.Bool
 			var writes atomic.Int32
 			var afterRoots atomic.Pointer[func()]
+			var afterSeries atomic.Pointer[func()]
 			var existing atomic.Value
 			existing.Store(`[]`)
 			var lostResponse atomic.Bool
@@ -77,6 +78,9 @@ func TestSonarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
 					fmt.Fprint(w, `[{"id":1,"name":"Default"},{"id":7,"name":"Allowed"}]`)
 				case "GET /api/v3/series":
 					fmt.Fprint(w, existing.Load())
+					if hook := afterSeries.Swap(nil); hook != nil {
+						(*hook)()
+					}
 				case "GET /api/v3/episode":
 					fmt.Fprint(w, `[]`)
 				case "GET /api/v3/series/lookup":
@@ -154,7 +158,8 @@ func TestSonarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
 			aKey, bKey, cKey := key(policy, "family"), key(policy, "archive"), key(policy, "private")
 			call("PUT", policyPath, h.adminToken, fmt.Sprintf(`{"policy_revision":%q,"destination_scope":"restricted","allow_choice":true,"allowed_destination_keys":[%q,%q]}`, policy.Revision, aKey, bKey), 204)
 			call("PUT", "/api/admin/request-settings", h.adminToken, `{"require_approval":true,"allow_quality_choice":true,"allow_season_choice":true}`, 200)
-			call("PUT", strings.TrimSuffix(policyPath, "destinations")+"profiles", h.adminToken, `{"allowed_profile_ids":[7]}`, 204)
+			profilePath := strings.TrimSuffix(policyPath, "destinations") + "profiles"
+			call("PUT", profilePath, h.adminToken, `{"allowed_profile_ids":[7]}`, 204)
 			picker := read("/api/requests/options?media_type=tv&tmdb_id=550&instance_id="+library.ID, h.requesterToken)
 			if len(picker.Choices) != 2 || !picker.Applicable || !picker.Choose || picker.Choices[0].Path != "" {
 				t.Fatalf("unexpected picker: %+v", picker)
@@ -162,6 +167,21 @@ func TestSonarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
 			call("GET", "/api/requests/options?media_type=tv&tmdb_id=550&instance_id="+library.ID, h.adminToken, "", 403)
 			call("POST", "/api/requests/tv-library", h.requesterToken, fmt.Sprintf(`{"instance_id":%q,"series_id":42,"revision":"fixture","destination_key":%q}`, library.ID, aKey), 400)
 			if tc.name == "ordinary" {
+				failRoots.Store(true)
+				const native = `{"id":42,"tvdbId":659123,"path":"/fixture/family/Fixture Series","qualityProfileId":7}`
+				existing.Store("[" + native + "]")
+				var existingOptions request.DestinationOptions
+				optionsBody := call("GET", "/api/requests/options?media_type=tv&tmdb_id=550&instance_id="+library.ID, h.requesterToken, "", 200)
+				if err := json.Unmarshal([]byte(optionsBody), &existingOptions); err != nil || existingOptions.Applicable || existingOptions.ExistingTitleRevision == "" {
+					t.Fatalf("existing series options: %s (%v)", optionsBody, err)
+				}
+				requireExisting := fmt.Sprintf(`{"media_type":"tv","tmdb_id":550,"instance_id":%q,"existing_title_revision":%q}`, library.ID, existingOptions.ExistingTitleRevision)
+				call("POST", "/api/requests/preview", h.requesterToken, requireExisting, 200)
+				existing.Store("[" + strings.Replace(native, `"id":42`, `"id":43`, 1) + "]")
+				call("POST", "/api/requests", h.requesterToken, requireExisting, 409)
+				existing.Store(`[]`)
+				call("POST", "/api/requests", h.requesterToken, requireExisting, 409)
+				failRoots.Store(false)
 				var siblingRoots atomic.Value
 				siblingRoots.Store(`[{"id":7,"path":"/sibling/different"}]`)
 				var siblingWrites atomic.Int32
@@ -239,8 +259,21 @@ func TestSonarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
 			if err := json.Unmarshal([]byte(created), &saved); err != nil || saved.ID == 0 {
 				t.Fatalf("save: %+v (%v)", saved, err)
 			}
-			roots.Store("[" + strings.Join([]string{d, b, c}, ",") + "]")
 			path := fmt.Sprintf("/api/admin/requests/%d", saved.ID)
+			if tc.name == "missing" {
+				call("PUT", profilePath, h.adminToken, `{"allowed_profile_ids":[1]}`, 204)
+				if blocked := call("POST", path+"/approve", h.adminToken, "{}", 200); !strings.Contains(blocked, `"state":"attention"`) {
+					t.Fatalf("profile block did not enter attention: %s", blocked)
+				}
+			}
+			roots.Store("[" + strings.Join([]string{d, b, c}, ",") + "]")
+			if tc.name == "missing" {
+				call("PUT", profilePath, h.adminToken, `{"allowed_profile_ids":[7]}`, 204)
+				retry := fmt.Sprintf("/api/requests/%d/delivery", saved.ID)
+				if pending := call("POST", retry, h.requesterToken, `{"action":"retry"}`, 200); !strings.Contains(pending, `"state":"approval"`) {
+					t.Fatalf("fixed profile could not return to approval: %s", pending)
+				}
+			}
 			call("GET", path+"/destinations", h.requesterToken, "", 403)
 			review := read(path+"/destinations", h.adminToken)
 			if review.Original == nil || review.Original.Label != "family" || review.Original.Available == nil || *review.Original.Available || len(review.Choices) != 1 || review.Choices[0].Key != bKey {
@@ -325,17 +358,19 @@ func TestSonarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
 			}
 			if tc.name == "explicit seasons" {
 				replace := func() {
-					if afterRoots.Swap(nil) != nil {
-						roots.Store("[" + strings.Join([]string{d, c, `{"id":18,"path":"/fixture/archive"}`}, ",") + "]")
-					}
+					roots.Store("[" + strings.Join([]string{d, c, `{"id":18,"path":"/fixture/archive"}`}, ",") + "]")
 				}
-				afterRoots.Store(&replace)
+				arm := func() {
+					afterRoots.Store(nil)
+					afterSeries.Store(&replace)
+				}
+				afterRoots.Store(&arm)
 				restart().SweepDispatch(context.Background())
 				var code, phase string
 				var started int64
 				if err := h.database.QueryRow(`SELECT d.code,d.delivery_started_at,t.phase FROM request_dispatch d JOIN request_tv_targets t USING(request_id)
 					WHERE d.request_id=?`, saved.ID).Scan(&code, &started, &phase); err != nil || code != "destination_unavailable" || started != 0 || phase != "queued" || writes.Load() != 0 {
-					t.Fatalf("root changed after preliminary read: code=%s started=%d phase=%s writes=%d (%v)", code, started, phase, writes.Load(), err)
+					t.Fatalf("root changed during final series read: code=%s started=%d phase=%s writes=%d (%v)", code, started, phase, writes.Load(), err)
 				}
 				roots.Store("[" + strings.Join([]string{d, b, c}, ",") + "]")
 				call("POST", retry, h.requesterToken, `{"action":"retry"}`, 200)

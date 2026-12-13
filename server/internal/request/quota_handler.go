@@ -28,7 +28,7 @@ func (h *Handler) Preview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req CreateRequest
-	if err := DecodeDestinationBody(http.MaxBytesReader(w, r.Body, 65536), &req, true, false); err != nil {
+	if err := DecodeMediaRequestBody(http.MaxBytesReader(w, r.Body, 65536), &req); err != nil {
 		if writeDestinationError(w, err) {
 			return
 		}
