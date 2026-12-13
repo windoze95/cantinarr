@@ -157,6 +157,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(adapter.posts.single, containsPair('destination_key', 'radarr-4k-archive'));
     expect(adapter.posts.single, containsPair('destination_revision', 'radarr-4k-1'));
+    expect(find.textContaining('TV matching'), findsNothing);
     await captureDestinationEvidence(tester, '10-stale-request-response');
     await tester.tap(find.text('Reload options'));
     await tester.pumpAndSettle();

@@ -254,7 +254,8 @@ class RequestNotifier extends ChangeNotifier {
       state = state.copyWith(
         isRequesting: false,
         isCheckingStatus: false,
-        error: _service.lastRequestQuotaExceeded
+        error: _service.lastRequestQuotaExceeded ||
+                _service.lastDestinationError != null
             ? null
             : _service.lastRequestError ?? 'Request failed. Please try again.',
         quotaMessage: _service.lastRequestQuotaExceeded ? _service.lastRequestError : null,
