@@ -131,6 +131,9 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
   /// per-season picker.
   final GlobalKey _seasonsKey = GlobalKey();
   RequestOptionsResult? _lastRequestOptions;
+  int _requestContextVersion = 0;
+  int _optionsReadVersion = 0;
+  bool _openingRequest = false;
 
   /// The request option set the server allows this user (season/quality
   /// choice). Loaded once for TV so the season picker can hide its request
@@ -187,8 +190,9 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
     _checkStatus();
     if (widget.mediaType == MediaType.tv) {
       final library = _effectiveLibraryId;
+      final version = ++_optionsReadVersion;
       _requestNotifier.fetchOptions(libraryId: library).then((opts) {
-        if (mounted && library == _effectiveLibraryId) {
+        if (mounted && version == _optionsReadVersion && library == _effectiveLibraryId) {
           setState(() => _requestOptions = opts);
         }
       });
@@ -355,9 +359,11 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
   /// refreshes what depends on it.
   void _selectLibrary(String? libraryId) {
     if (_selectedLibraryId == libraryId) return;
+    _requestContextVersion++;
     setState(() {
       _selectedLibraryId = libraryId;
       _requestOptions = null;
+      _lastRequestOptions = null;
     });
     _requestNotifier.instanceId = libraryId;
     _loadRequestState();
@@ -1148,7 +1154,25 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
   /// Handle a request tap: if the user may choose options (season scope /
   /// quality), present the picker first; otherwise submit immediately to keep
   /// the one-tap experience.
-  Future<void> _onRequest({bool libraryCopy = false}) async {
+  bool get _usesDestinations => _librarySeries == null &&
+      ref.read(authProvider).valueOrNull?.connection
+              ?.supportsDestinations(_serviceType) ==
+          true;
+
+  Future<RequestOptions?> _readRequestOptions(String id) =>
+      _requestNotifier.fetchOptions(libraryId: id, withDestination: _usesDestinations);
+
+  Future<void> _onRequest({bool libraryCopy = false, bool review = false}) async {
+    if (_openingRequest) return;
+    _openingRequest = true;
+    try {
+      await _submitRequest(libraryCopy: libraryCopy, review: review);
+    } finally {
+      _openingRequest = false;
+    }
+  }
+
+  Future<void> _submitRequest({required bool libraryCopy, required bool review}) async {
     if (_needsSetup) return;
     if (widget.mediaType == MediaType.tv &&
         (!_requestNotifier.state.hasStatus || !_canRequestLibrarySeasons)) {
@@ -1161,31 +1185,30 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
       await confirmRequestLibrary(context, libraries: libraries);
       return;
     }
+    final version = _requestContextVersion;
+    bool current() => mounted && version == _requestContextVersion;
     final preferredLibrary = _librarySeries?.libraryId ??
-        (libraryCopy && widget.mediaType == MediaType.tv
-            ? _selectedLibraryId
-            : null) ??
+        libraries.where((library) => library.id == _selectedLibraryId).firstOrNull?.id ??
         defaultRequestLibrary(
-            ref.read(authProvider).valueOrNull?.connection, _serviceType);
-    final options =
-        await _requestNotifier.fetchOptions(libraryId: preferredLibrary);
-    if (!mounted) return;
+            ref.read(authProvider).valueOrNull?.connection, _serviceType) ??
+        libraries.first.id;
+    final options = await _readRequestOptions(preferredLibrary);
+    if (!current()) return;
     if (options != null && preferredLibrary == _effectiveLibraryId) {
       setState(() => _requestOptions = options);
     }
-    final optionsByLibrary = {preferredLibrary: options};
 
     // A partially-available show: "Request More" drops the user into the
     // per-season picker below rather than the coarse season-scope sheet, so
     // they can choose exactly which missing seasons to add. Users who may not
     // choose seasons fall through to the coarse flow instead (the server
     // applies their default season scope to the missing seasons).
-    if (!libraryCopy &&
+    if (!review && !libraryCopy &&
         widget.mediaType == MediaType.tv &&
         (_requestNotifier.state.displayStatus == RequestStatus.partial ||
             _librarySeries != null) &&
         s.seasons.isNotEmpty &&
-        _canChooseSeasons) {
+        options?.canChooseSeason == true) {
       _scrollToSeasons();
       return;
     }
@@ -1195,73 +1218,50 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
 
     // A multi-library user gets the sheet even with season/quality choice
     // off: the library IS a choice.
-    final hasChoices = libraryCopy ||
-        (options != null && options.hasChoices) ||
+    final hasChoices = review || libraryCopy || options == null ||
+        options.destinations?.blocker != null ||
+        options.hasChoices ||
         libraries.length > 1 ||
         _confirmBoundLibrary;
 
-    String? seasonScope;
-    int? qualityProfileId;
+    var selection = RequestOptionsResult(
+      instanceId: preferredLibrary,
+      destination: options?.automaticDestination,
+      resolvedOptions: options,
+    );
     if (hasChoices) {
       if (!mounted) return;
-      final result = await showAppSheet<RequestOptionsResult>(
+      final result = await reviewRequestOptions(
         context,
-        builder: (_) => RequestOptionsSheet(
-          initialSelection: (_lastRequestOptions?.instanceId == null ||
-                  _lastRequestOptions?.instanceId == preferredLibrary)
-              ? _lastRequestOptions
-              : null,
-          options: options ??
-              const RequestOptions(
-                canChooseSeason: false,
-                canChooseQuality: false,
-                defaultSeasonScope: SeasonScope.all,
-                qualityProfiles: [],
-              ),
-          libraries: libraries,
-          selectedLibraryId: preferredLibrary,
-          showLibrary: libraryCopy || _confirmBoundLibrary,
-          libraryNote: _boundLibraryNote,
-          onLibraryOptions: (libraryId) async {
-            final selected =
-                await _requestNotifier.fetchOptions(libraryId: libraryId);
-            optionsByLibrary[libraryId] = selected;
-            return selected;
-          },
-        ),
+        initialSelection: (_lastRequestOptions?.instanceId == null ||
+                _lastRequestOptions?.instanceId == preferredLibrary)
+            ? _lastRequestOptions
+            : null,
+        options: options,
+        libraries: libraries,
+        libraryId: preferredLibrary,
+        showLibrary: libraryCopy || _confirmBoundLibrary,
+        libraryNote: _boundLibraryNote,
+        load: _readRequestOptions,
       );
-      if (!mounted || result == null) return; // cancelled
+      if (!current() || result == null) return;
       _lastRequestOptions = result;
-      seasonScope = result.seasonScope;
-      qualityProfileId = result.qualityProfileId;
-      final target = result.instanceId ?? libraries.singleOrNull?.id;
-      setState(() => _requestOptions = optionsByLibrary[target]);
-      if (target != null && target != _selectedLibraryId) {
-        // Adopt the selection without an immediate status refetch — the
-        // submit below produces the authoritative status, and a racing
-        // pre-request read could land after it and overwrite it.
-        setState(() => _selectedLibraryId = target);
-        _requestNotifier.instanceId = target;
-        _loadMyOpenReport();
-        if (widget.mediaType == MediaType.tv) {
-          await _requestNotifier.checkStatus();
-          if (!mounted || !_requestNotifier.state.hasStatus) return;
-        }
-        _resolveArrLink();
-      }
+      selection = result;
     }
 
-    if (!hasChoices && libraries.single.id != _selectedLibraryId) {
-      setState(() {
-        _selectedLibraryId = libraries.single.id;
-        _requestOptions = options;
-      });
-      _requestNotifier.instanceId = _selectedLibraryId;
+    final target = selection.instanceId ?? preferredLibrary;
+    _optionsReadVersion++;
+    setState(() {
+      _selectedLibraryId = target;
+      _requestOptions = selection.resolvedOptions;
+    });
+    if (_requestNotifier.instanceId != target) {
+      _requestNotifier.instanceId = target;
       _resolveArrLink();
       _loadMyOpenReport();
       if (widget.mediaType == MediaType.tv) {
         await _requestNotifier.checkStatus();
-        if (!mounted || !_requestNotifier.state.hasStatus) return;
+        if (!current() || !_requestNotifier.state.hasStatus) return;
       }
     }
     final usesMediaAvailability = ref
@@ -1273,8 +1273,9 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
     final accepted = await _requestNotifier.request(
       title: title,
       tvdbId: tvdbId,
-      seasonScope: seasonScope,
-      qualityProfileId: qualityProfileId,
+      seasonScope: selection.seasonScope,
+      qualityProfileId: selection.qualityProfileId,
+      destination: selection.destination,
       requestMode: libraryCopy
           ? 'library_copy'
           : (usesMediaAvailability ? 'missing' : null),
@@ -1283,6 +1284,14 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
     final quotaMessage = _requestNotifier.state.quotaMessage;
     if (accepted) {
       _onRequestSucceeded();
+    } else if (_requestNotifier.lastDestinationError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(context.l10n.destinationChanged),
+        action: SnackBarAction(
+          label: context.l10n.destinationRefresh,
+          onPressed: () => _onRequest(libraryCopy: libraryCopy, review: true),
+        ),
+      ));
     } else if (quotaMessage != null) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(browseLabel(context, quotaMessage))),
@@ -1291,23 +1300,29 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
   }
 
   Future<void> _followSeasons() async {
-    final options = await _confirmSeasonDestination();
-    if (options == null || !mounted) return;
+    final version = _requestContextVersion;
     final seasons = await showDialog<List<int>>(
         context: context,
         builder: (_) =>
             FollowSeasonsDialog(seasons: _detailNotifier.state.seasons));
-    if (seasons == null || seasons.isEmpty || !mounted) return;
-    final selection = await _pickSeasonRequestQuality(options);
+    if (seasons == null || seasons.isEmpty || !mounted ||
+        version != _requestContextVersion) return;
+    final selection = await _confirmSeasonRequest();
     if (selection == null || !mounted) return;
     final accepted = await _requestNotifier.request(
         title: _detailNotifier.state.sourceTitle,
         tvdbId: _detailNotifier.state.tvDetail?.externalIds?.tvdbId,
         seasons: seasons,
         qualityProfileId: selection.qualityProfileId,
+        destination: selection.destination,
         requestMode: 'missing');
     if (!mounted) return;
     if (accepted) _onRequestSucceeded();
+    if (!accepted && _requestNotifier.lastDestinationError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(context.l10n.destinationChanged)),
+      );
+    }
     final message = _requestNotifier.state.quotaMessage;
     if (message != null)
       ScaffoldMessenger.of(context)
@@ -1315,59 +1330,72 @@ class _MediaDetailScreenState extends ConsumerState<MediaDetailScreen>
   }
 
   Future<RequestOptionsResult?> _confirmSeasonRequest() async {
-    final options = await _confirmSeasonDestination();
-    if (options == null || !mounted) return null;
-    return _pickSeasonRequestQuality(options);
-  }
-
-  Future<RequestOptions?> _confirmSeasonDestination() async {
     final connection = ref.read(authProvider).valueOrNull?.connection;
-    final target = await confirmRequestLibrary(context,
-        libraries: _requestLibraryChoices,
-        defaultLibraryId: _librarySeries?.libraryId ??
-            defaultRequestLibrary(connection, 'sonarr'),
-        // Native season numbers cannot be carried to another instance. Still
-        // confirm their bound destination when the user has multiple libraries.
-        confirmSingle: _confirmBoundLibrary,
-        libraryNote: _boundLibraryNote);
-    if (!mounted || target == null) return null;
-    final options = await _requestNotifier.fetchOptions(libraryId: target);
-    if (!mounted) return null;
-    setState(() => _requestOptions = options);
+    final libraries = _requestLibraryChoices;
+    if (libraries.isEmpty) {
+      await confirmRequestLibrary(context, libraries: libraries);
+      return null;
+    }
+    final version = _requestContextVersion;
+    bool current() => mounted && version == _requestContextVersion;
+    final preferred = libraries
+            .where((library) => library.id == _selectedLibraryId)
+            .firstOrNull
+            ?.id ??
+        defaultRequestLibrary(connection, 'sonarr') ??
+        libraries.first.id;
+    // Native season numbers cannot be carried to a sibling library.
+    final initialLibrary = _librarySeries?.libraryId ?? preferred;
+    final options = await _readRequestOptions(initialLibrary);
+    if (!current()) return null;
+    final chooseQuality = _librarySeries == null &&
+        connection?.mediaLibraryAvailability == true &&
+        options?.tvProfileRestricted == true &&
+        options!.canChooseQuality &&
+        options.qualityProfiles.isNotEmpty;
+    final RequestOptionsResult selection;
+    if (libraries.length > 1 || _confirmBoundLibrary ||
+        options == null || !options.canChooseSeason ||
+        options.destinations?.blocker != null ||
+        options.destinations?.canChoose == true || chooseQuality) {
+      final reviewed = await reviewRequestOptions(
+        context,
+        options: options,
+        libraries: libraries,
+        libraryId: initialLibrary,
+        showLibrary: _confirmBoundLibrary,
+        libraryNote: _boundLibraryNote,
+        showSeasonScope: false,
+        restrictedQualityOnly: true,
+        requireSeasonChoice: true,
+        load: _readRequestOptions,
+      );
+      if (!current() || reviewed == null) return null;
+      selection = reviewed;
+    } else {
+      selection = RequestOptionsResult(
+        destination: options.automaticDestination,
+        resolvedOptions: options,
+      );
+    }
+    final target = selection.instanceId ?? initialLibrary;
+    _optionsReadVersion++;
+    setState(() {
+      _selectedLibraryId = target;
+      _requestOptions = selection.resolvedOptions;
+    });
     if (_requestNotifier.instanceId != target) {
-      setState(() => _selectedLibraryId = target);
       _requestNotifier.instanceId = target;
       await _requestNotifier.checkStatus();
-      if (!mounted || !_requestNotifier.state.hasStatus) return null;
+      if (!current() || !_requestNotifier.state.hasStatus) return null;
       _resolveArrLink();
       _loadMyOpenReport();
     }
-    if (options == null || !options.canChooseSeason) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(context.l10n
-              .browseSeasonSelectionIsUnavailableForThisLibraryUseTheMainRequestButton)));
-      return null;
-    }
-    return options;
-  }
-
-  Future<RequestOptionsResult?> _pickSeasonRequestQuality(
-      RequestOptions options) async {
-    final connection = ref.read(authProvider).valueOrNull?.connection;
-    if (_librarySeries == null &&
-        connection?.mediaLibraryAvailability == true &&
-        options.tvProfileRestricted &&
-        options.canChooseQuality &&
-        options.qualityProfiles.isNotEmpty) {
-      return showAppSheet<RequestOptionsResult>(
-        context,
-        builder: (_) => RequestOptionsSheet(
-          options: options,
-          showSeasonScope: false,
-        ),
-      );
-    }
-    return const RequestOptionsResult();
+    return RequestOptionsResult(
+      instanceId: target,
+      qualityProfileId: selection.qualityProfileId,
+      destination: selection.destination,
+    );
   }
 
   Future<void> _correctTVMatch() async {

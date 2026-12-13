@@ -5,13 +5,27 @@ sidebar:
   order: 4
 ---
 
-Use **Settings > Request Settings** for defaults, then the user's request settings for exceptions. Check both layers when one person sees a different request flow.
+Use **Settings > Request Defaults** for defaults, then the user's request settings for exceptions. Check both layers when one person sees a different request flow.
 
 ## Approval rules
 
 You can require approval for new requests globally or per user. Pending approvals appear in the administrator's approval queue. The request is already saved while awaiting a decision.
 
 Review the exact title, target library, seasons or book formats, and selected quality before approving. A delivery outage is separate from approval. Approved requests can wait for service recovery without re-entering the approval queue.
+
+## Destinations for new movies and series
+
+In **Settings > Request Defaults > Destinations**, open a Radarr or Sonarr library. Choose a folder as its default or leave it **Automatic** to use the first eligible folder from that library.
+
+In **Settings > Users**, save the person's library assignment first. In their request settings, open **Destinations** for that library:
+
+- **Default only** uses the library default and requires no setup.
+- **All folders** includes every live folder, including folders you add later.
+- **Selected folders** limits requests to the folders you check. Save at least one available folder. If the healthy library default is outside this list, Cantinarr uses a permitted default.
+
+Turn off **Let the requester choose a folder** to keep automatic routing within the selected scope. Administrators can still choose an eligible replacement at approval. If a configured default disappears, restore it or pick a new live default before relying on automatic routing. Folder settings do not grant access to a library or move existing titles.
+
+Open a pending request to see **Requested destination** and **Deliver to**. **Keep requested** retains the saved folder. If it is unavailable, choose a replacement explicitly, even if only one is offered, then approve. The options belong to the original requester and the saved library. A grant removed from the requester blocks approval.
 
 ## Request history
 
@@ -20,6 +34,8 @@ Open **Approvals > History** to see saved requests from everyone on the server, 
 Search by title or filter by requester, media type, and decision. The list starts with the newest saved request; **Load older requests** reads the next page. Shared book requests also appear when filtering by a subscriber.
 
 Select a row to see the target library, requested seasons or book formats, recorded reviewer and decision date, and any denial reason. Older or automatic requests can have no reviewer or decision date recorded. A missing value is shown explicitly.
+
+For requests with a saved folder, **Requested destination** records the original choice and **Deliver to** records the approved destination. These are historical records of the decision.
 
 An approval records a decision, not proof that a file is available now. Choose **View title** to check current availability in the requested library. Historical books or albums without a usable identity or library have no title link. Removed files do not erase decisions, but this screen cannot recover request records already deleted from the server.
 

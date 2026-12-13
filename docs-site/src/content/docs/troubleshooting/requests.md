@@ -13,6 +13,8 @@ Read the status and explanation. Record its target library, exact title, and req
 
 An administrator needs to approve or deny it. Check the approval queue and applicable per-user policy. A push notification is only a reminder; missing push delivery does not remove the request from that queue.
 
+If **Requested destination** is unavailable, open the approval dialog and explicitly select an eligible replacement under **Deliver to**, then approve. **Keep requested** leaves it pending. If the choices cannot be verified, reload them after checking the original requester's library assignment and folder policy. A replacement is always within the original library.
+
 ## Requested with a delivery warning
 
 The request is saved but delivery to its original library is waiting. Check the instance connection, API credentials, upstream availability, and identity error described in the message.
@@ -20,6 +22,8 @@ The request is saved but delivery to its original library is waiting. Check the 
 Temporary failures retry automatically and survive restarts. For book and music delivery, retries back off from one minute up to six hours, honor longer upstream retry guidance, and can eventually stop for attention after repeated failures.
 
 Fix the cause before using Retry. Resubmitting the same title or changing the global default does not move this saved request to a different library.
+
+If an approved destination is no longer available or allowed, check **History** for the recorded destination. Delivery stops until the approved folder can be verified. Changing the default or creating another folder with the same path does not retarget the saved request.
 
 ## Requested, already present in the library manager
 

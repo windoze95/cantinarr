@@ -21,8 +21,95 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../support/destination_evidence.dart';
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('unavailable A requires explicit B, even with one alternative',
+      (tester) async {
+    if (destinationEvidenceEnabled) {
+      tester.view.physicalSize = const Size(440, 820);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+    }
+    final adapter = _ApprovalsAdapter(pending: const [
+      {
+        'id': 7,
+        'username': 'Alex',
+        'media_type': 'movie',
+        'title': 'Fixture Movie',
+        'instance_id': 'radarr-hd',
+        'instance_name': 'Movies HD',
+        'original_destination': {'label': 'Family', 'path': '/fixture/family'},
+      },
+    ], destinationReview: const {
+      'request_destinations': true,
+      'destination_applicable': true,
+      'destination_instance_id': 'radarr-hd',
+      'destination_revision': 'review-b',
+      'destination_blocker': 'The saved destination is unavailable.',
+      'original_destination': {'label': 'Family', 'available': false},
+      'destinations': [{'key': 'b', 'label': 'Archive'}],
+    });
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+      ..httpClientAdapter = adapter;
+    await loadDestinationEvidenceFont(tester);
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(_DestinationAuthNotifier.new),
+      backendClientProvider.overrideWithValue(dio),
+      realtimeEventsProvider.overrideWithValue(const Stream<WsEvent>.empty()),
+    ], child: destinationEvidenceFrame(MaterialApp(
+      theme: destinationEvidenceTheme(),
+      debugShowCheckedModeBanner: false,
+      home: const PendingRequestsScreen(),
+    ))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.check_circle_outline));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Family'), findsWidgets);
+    final approve = find.widgetWithText(ElevatedButton, 'Approve');
+    expect(tester.widget<ElevatedButton>(approve).onPressed, isNull);
+    expect(adapter.approvalBodies, isEmpty);
+    await captureDestinationEvidence(tester, '08-pending-unavailable-a');
+    await tester.tap(find.text('Keep requested'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Archive').last);
+    await tester.pumpAndSettle();
+    await captureDestinationEvidence(tester, '09-pending-explicit-b');
+    adapter.approvalStatusCode = 409;
+    adapter.approvalResponse = const {'code': 'destination_changed'};
+    await tester.tap(approve);
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.single, {
+      'destination_key': 'b',
+      'destination_revision': 'review-b',
+    });
+    adapter.destinationReview = {...adapter.destinationReview,
+      'destination_revision': 'review-b-refreshed'};
+    adapter.destinationReviewStatus = 403;
+    await tester.tap(find.text('Reload options'));
+    await tester.pumpAndSettle();
+    expect(find.text('Could not verify the destinations for the original requester.'),
+        findsOneWidget);
+    expect(tester.widget<ElevatedButton>(approve).onPressed, isNull);
+    expect(adapter.approvalBodies, hasLength(1));
+    adapter.destinationReviewStatus = 200;
+    await tester.tap(find.widgetWithText(TextButton, 'Reload options'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<ElevatedButton>(approve).onPressed, isNull);
+    await tester.tap(find.text('Keep requested'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Archive').last);
+    await tester.pumpAndSettle();
+    adapter.approvalStatusCode = 200;
+    await tester.tap(approve);
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.last, {
+      'destination_key': 'b',
+      'destination_revision': 'review-b-refreshed',
+    });
+  });
 
   testWidgets('History stays available when the approval queue is empty', (tester) async {
     final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
@@ -1080,13 +1167,28 @@ class _FakeAuthNotifier extends AuthNotifier {
       );
 }
 
+class _DestinationAuthNotifier extends _FakeAuthNotifier {
+  @override
+  Future<AuthState> build() async => const AuthState(
+        connection: BackendConnection(
+          serverUrl: 'http://localhost',
+          accessToken: 'access',
+          refreshToken: 'refresh',
+          radarrRequestDestinations: true,
+        ),
+        user: UserProfile(id: 1, username: 'admin', role: 'admin'),
+      );
+}
+
 class _ApprovalsAdapter implements HttpClientAdapter {
   final int deliveryStatusCode;
   final List<Map<String, dynamic>> pending;
   final List<Map<String, dynamic>> delivery;
   Map<String, dynamic> approvalResponse;
-  final int approvalStatusCode;
+  int approvalStatusCode;
   final List<Map<String, dynamic>> approvalBodies = [];
+  Map<String, dynamic> destinationReview;
+  int destinationReviewStatus = 200;
   final List<Map<String, dynamic>> deliveryActions = [];
 
   /// Rows the server is retrying itself, and the status it answers the waiting
@@ -1104,6 +1206,7 @@ class _ApprovalsAdapter implements HttpClientAdapter {
     this.delivery = const [],
     this.approvalResponse = const {},
     this.approvalStatusCode = 200,
+    this.destinationReview = const {},
     this.waiting = const [],
     this.waitingStatusCode = 200,
   });
@@ -1151,6 +1254,7 @@ class _ApprovalsAdapter implements HttpClientAdapter {
       '/api/admin/requests/waiting' =>
         waitingStatusCode == 200 ? waiting : const <String, dynamic>{},
       '/api/admin/requests/7/approve' => approvalResponse,
+      '/api/admin/requests/7/destinations' => destinationReview,
       '/api/admin/request-settings' => {
           'settings': const <String, dynamic>{},
           'radarr_profiles': const <dynamic>[],
@@ -1161,6 +1265,7 @@ class _ApprovalsAdapter implements HttpClientAdapter {
     final statusCode = switch (options.uri.path) {
       '/api/requests/delivery-status' => deliveryStatusCode,
       '/api/admin/requests/7/approve' => approvalStatusCode,
+      '/api/admin/requests/7/destinations' => destinationReviewStatus,
       '/api/admin/requests/waiting' => waitingStatusCode,
       _ => 200,
     };

@@ -1,3 +1,5 @@
-Send request and problem-report updates to Telegram or a webhook. Choose events and set an availability grouping time for each destination, including Discord.
+Send selected request and report updates to Telegram or a webhook. Set an availability grouping time per destination.
 
-Limit movie and TV quality profiles per requester and Radarr or Sonarr library, including Missing TV. Requests flag a profile that is no longer allowed instead of switching to another.
+Limit movie and TV quality profiles per requester and library, including Missing TV.
+
+Choose permitted folders for new movies and series. If a requested folder disappears, choose an eligible replacement in the same library before approving.

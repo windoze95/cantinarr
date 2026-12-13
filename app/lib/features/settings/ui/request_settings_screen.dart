@@ -11,6 +11,8 @@ import '../../../core/widgets/unsaved_changes_guard.dart';
 import '../../../core/widgets/settings_save_action.dart';
 import '../data/request_settings_service.dart';
 import '../settings_anchors.dart';
+import '../../auth/logic/auth_provider.dart';
+import 'destination_settings_dialog.dart';
 import '../../request/data/request_service.dart';
 import '../../request/data/tv_match_service.dart';
 import 'package:go_router/go_router.dart';
@@ -153,6 +155,11 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
 
   Widget _buildBody(
       AdminRequestSettings admin, GlobalRequestSettings edited, Widget save) {
+    final connection = ref.watch(authProvider).valueOrNull?.connection;
+    final instances = connection?.instances
+            .where((instance) => connection.supportsDestinations(instance.serviceType))
+            .toList() ??
+        [];
     return ListView(
       // Build every child while a settings-search highlight needs to find
       // its anchor (see SettingsHighlight).
@@ -286,6 +293,19 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
                 () => _edited = edited.copyWith(defaultQualitySonarr: v)),
           ),
         ),
+        if (instances.isNotEmpty)
+          SettingsHighlight(
+            anchorId: SettingsAnchors.requestsDestinations,
+            highlightId: widget.highlightId,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _SectionLabel(context.l10n.requestDestinations),
+                for (final instance in instances)
+                  DestinationSettingsTile(instance: instance, service: _service),
+              ],
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 24, 16, 16),
           child: SizedBox(

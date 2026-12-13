@@ -111,6 +111,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       videoServersVisible: videoServersVisible,
       appleTvRemote: connection?.appleTvRemote ?? false,
       requestQuotas: connection?.requestQuotas ?? false,
+      requestDestinations: connection?.instances.any(
+              (instance) => connection.supportsDestinations(instance.serviceType)) ??
+          false,
     );
     final searching = _query.trim().isNotEmpty;
 

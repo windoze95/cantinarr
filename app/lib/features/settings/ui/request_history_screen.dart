@@ -576,6 +576,10 @@ class _HistoryDetailState extends ConsumerState<_HistoryDetail> {
                 : item.instanceName)),
         _field(context, context.l10n.settingsMedia,
             settingsModelLabel(context, item.mediaLabel)),
+        if (item.originalDestination case final root?)
+          _field(context, context.l10n.destinationRequested, root.displayName),
+        if (item.effectiveDestination case final root?)
+          _field(context, context.l10n.destinationDeliverTo, root.displayName),
         if (browseLabel(context, item.scopeLabel).isNotEmpty)
           _field(context, context.l10n.settingsRequestedScope,
               browseLabel(context, item.scopeLabel)),

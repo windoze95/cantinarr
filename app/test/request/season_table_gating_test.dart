@@ -12,6 +12,7 @@ import 'package:cantinarr/features/media_detail/ui/season_table.dart';
 import 'package:cantinarr/features/request/data/request_service.dart'
     hide RequestOptions;
 import 'package:cantinarr/features/request/logic/request_provider.dart';
+import 'package:cantinarr/features/request/data/request_destination.dart';
 import 'package:cantinarr/features/request/ui/request_options_sheet.dart';
 
 /// The season picker must be request-capable only for users the server allows
@@ -98,13 +99,19 @@ void main() {
         n.state = const RequestState(hasStatus: true);
       }
       confirmation.complete(
-        confirm ? const RequestOptionsResult(qualityProfileId: 7) : null,
+        confirm ? const RequestOptionsResult(
+          instanceId: 'confirmed-library',
+          qualityProfileId: 7,
+          destination: DestinationSelection('season-revision', key: 'season-root'),
+        ) : null,
       );
       await tester.pumpAndSettle();
       if (confirm) {
         expect(adapter.posts.single['instance_id'], 'confirmed-library');
         expect(adapter.posts.single['seasons'], [1, 2]);
         expect(adapter.posts.single['quality_profile_id'], 7);
+        expect(adapter.posts.single['destination_key'], 'season-root');
+        expect(adapter.posts.single['destination_revision'], 'season-revision');
       } else {
         expect(adapter.posts, isEmpty);
       }
