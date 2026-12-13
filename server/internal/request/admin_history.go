@@ -199,7 +199,7 @@ func (s *Service) adminHistory(ctx context.Context, f adminHistoryFilter) (*Admi
 		item := &page.Requests[i]
 		item.RequestMode, item.SourceSeasons = savedMediaIntent(tx, item.ID)
 		item.RequestScope = savedTVScope(tx, item.ID)
-		if item.MediaType == "movie" {
+		if destinationService(item.MediaType) != "" {
 			saved, err := loadDestination(tx, item.ID)
 			if err != nil && !errors.Is(err, errDestinationMissing) {
 				return nil, err

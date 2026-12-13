@@ -6,9 +6,10 @@ import (
 	"testing"
 
 	"github.com/windoze95/cantinarr-server/internal/radarr"
+	"github.com/windoze95/cantinarr-server/internal/sonarr"
 )
 
-func TestReadMovieRootsRejectsUnverifiedCatalogs(t *testing.T) {
+func TestReadDestinationRootsRejectsUnverifiedCatalogs(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		code int
@@ -30,6 +31,9 @@ func TestReadMovieRootsRejectsUnverifiedCatalogs(t *testing.T) {
 			t.Cleanup(server.Close)
 			if roots, err := readMovieRoots(radarr.NewClient(server.URL, "fixture")); roots != nil || err != errDestinationUnreadable {
 				t.Fatalf("accepted unverified catalog: %v (%v)", roots, err)
+			}
+			if roots, err := readTVRoots(sonarr.NewClient(server.URL, "fixture")); roots != nil || err != errDestinationUnreadable {
+				t.Fatalf("accepted unverified Sonarr catalog: %v (%v)", roots, err)
 			}
 		})
 	}

@@ -17,6 +17,16 @@ import (
 )
 
 func TestRadarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
+	t.Run("original becomes default again", func(t *testing.T) {
+		testRadarrDestinationOverrideAfterOriginalDisappears(t, true)
+	})
+	t.Run("original stays absent through retry", func(t *testing.T) {
+		testRadarrDestinationOverrideAfterOriginalDisappears(t, false)
+	})
+}
+
+func testRadarrDestinationOverrideAfterOriginalDisappears(t *testing.T, restoreOriginal bool) {
+	t.Helper()
 	h := newRBACRouterHarness(t, false)
 	var roots atomic.Value
 	const d = `{"id":1,"path":"/fixture/default"}`
@@ -169,11 +179,25 @@ func TestRadarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
 			t.Fatalf("missing %s in %s", field, history)
 		}
 	}
-	// A returns and becomes the live, permitted default. Delivery would now
-	// use A if it recomputed the default or replayed the original selection.
-	roots.Store("[" + strings.Join([]string{d, a, b, c}, ",") + "]")
+	base := []string{d, c}
+	newDefault := cKey
+	if restoreOriginal {
+		// Delivery would now use A if it recomputed the default or replayed
+		// the original selection.
+		base = append(base, a)
+		newDefault = aKey
+	} else {
+		// A remains absent. Make C eligible so recomputing the default
+		// would choose C rather than coincidentally choose B again.
+		editor = viewOf(call("GET", policy, h.adminToken, "", 200))
+		call("PUT", policy, h.adminToken, fmt.Sprintf(`{"destination_scope":"restricted","allow_choice":true,"allowed_destination_keys":[%q,%q],"policy_revision":%q}`, bKey, cKey, editor.Revision), 204)
+	}
+	setRoots := func(others ...string) {
+		roots.Store("[" + strings.Join(append(base[:len(base):len(base)], others...), ",") + "]")
+	}
+	setRoots(b)
 	defaultEditor = viewOf(call("GET", defaultPath, h.adminToken, "", 200))
-	call("PUT", defaultPath, h.adminToken, fmt.Sprintf(`{"default_destination_key":%q,"policy_revision":%q}`, aKey, defaultEditor.Revision), 204)
+	call("PUT", defaultPath, h.adminToken, fmt.Sprintf(`{"default_destination_key":%q,"policy_revision":%q}`, newDefault, defaultEditor.Revision), 204)
 	if _, err := h.database.Exec(`DELETE FROM request_dispatch_locks WHERE instance_id=? AND lease_token='fixture'`, movies.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -192,11 +216,11 @@ func TestRadarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
 	failAdd.Store(true)
 	worker.SweepDispatch(context.Background())
 	checkAdd()
-	roots.Store("[" + strings.Join([]string{d, a, c}, ",") + "]")
+	setRoots()
 	retry := fmt.Sprintf("/api/requests/%d/delivery", saved.ID)
 	call("POST", retry, h.requesterToken, `{"action":"retry"}`, 409)
 	// Even a background retry must reject a replacement with the same path.
-	roots.Store("[" + strings.Join([]string{d, a, c, `{"id":18,"path":"/fixture/archive"}`}, ",") + "]")
+	setRoots(`{"id":18,"path":"/fixture/archive"}`)
 	if _, err := h.database.Exec(`UPDATE request_dispatch SET next_attempt_at=0 WHERE request_id=?`, saved.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +229,7 @@ func TestRadarrDestinationOverrideAfterOriginalDisappears(t *testing.T) {
 	if err := h.database.QueryRow(`SELECT state,code FROM request_dispatch WHERE request_id=?`, saved.ID).Scan(&state, &code); err != nil || state != "attention" || code != "destination_unavailable" || writes.Load() != 1 {
 		t.Fatalf("stale B: %s/%s, writes=%d (%v)", state, code, writes.Load(), err)
 	}
-	roots.Store("[" + strings.Join([]string{d, a, b, c}, ",") + "]")
+	setRoots(b)
 	call("POST", retry, h.requesterToken, `{"action":"retry"}`, 200)
 	failAdd.Store(false)
 	request.NewService(h.database, instance.NewRegistry(store), nil, nil).SweepDispatch(context.Background())

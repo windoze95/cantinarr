@@ -214,6 +214,16 @@ func (r *Registry) FreshRadarrClient(instanceID string) (*radarr.Client, error) 
 	return radarr.NewClient(inst.URL, inst.APIKey), nil
 }
 
+// FreshSonarrClient pairs a store read with the caller's destination-generation
+// guard, independently of when connection edits invalidate the client cache.
+func (r *Registry) FreshSonarrClient(instanceID string) (*sonarr.Client, error) {
+	inst, err := r.getInstanceOfType(instanceID, "sonarr")
+	if err != nil {
+		return nil, err
+	}
+	return sonarr.NewClient(inst.URL, inst.APIKey), nil
+}
+
 // GetSonarrClient returns a cached or new Sonarr client for the given instance ID.
 func (r *Registry) GetSonarrClient(instanceID string) (*sonarr.Client, error) {
 	r.mu.RLock()

@@ -32,7 +32,7 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 		return nil, err
 	}
 	var review *tvApproval
-	var movieReview *movieDestinationReview
+	var destReview *destinationReview
 	var approvedDestination *savedDestination
 	var policy qualityProfilePolicy
 	var profileID int
@@ -40,16 +40,19 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 	if override != nil {
 		profileID = override.QualityProfileID
 	}
-	if r.mediaType == "movie" {
+	service := destinationService(r.mediaType)
+	if service != "" {
 		if r.parkReason != "" {
 			return nil, errDestinationChanged
 		}
-		if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "movie", r.tmdbID); err != nil {
+		if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), r.mediaType, r.tmdbID); err != nil {
 			return nil, err
 		}
-		if err := checkDestinationAssignment(s.db, r.userID, r.instanceID, movieDestinationService); err != nil {
+		if err := checkDestinationAssignment(s.db, r.userID, r.instanceID, service); err != nil {
 			return nil, err
 		}
+	}
+	if r.mediaType == "movie" {
 		client, instanceID, e := s.resolveRadarr(adminID, r.instanceID)
 		if e != nil {
 			return nil, e
@@ -70,20 +73,6 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 		if blocked {
 			blockedCode = movieProfileAttention
 		}
-		if blockedCode == "" {
-			movieReview, err = s.reviewMovieDestination(id, r)
-			if err != nil {
-				return nil, err
-			}
-			var selection destinationSelection
-			if override != nil {
-				selection = override.destinationSelection
-			}
-			approvedDestination, err = movieReview.decision(selection)
-			if err != nil {
-				return nil, err
-			}
-		}
 	}
 	if r.mediaType == "tv" {
 		policy, blockedCode, err = s.readTVProfileDecision(r, profileID)
@@ -96,8 +85,30 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 			}
 		}
 	}
+	if service != "" && blockedCode == "" {
+		if review != nil {
+			destReview, err = s.reviewTVDestination(id, r, review.previous)
+		} else {
+			destReview, err = s.reviewMovieDestination(id, r)
+		}
+		if err != nil {
+			return nil, err
+		}
+		var selection destinationSelection
+		if override != nil {
+			selection = override.destinationSelection
+		}
+		approvedDestination, err = destReview.decision(selection)
+		if err != nil {
+			return nil, err
+		}
+		if review != nil && review.previous != review.next &&
+			(review.next.destinationConfig.Generation != destReview.config.Generation || review.next.nativeID != approvedDestination.NativeID) {
+			return nil, errDestinationChanged
+		}
+	}
 	tx, err := s.beginRequest(r.userID, r.authority)
-	if r.mediaType == "movie" && errors.Is(err, errRequestAuthorityChanged) {
+	if service != "" && errors.Is(err, errRequestAuthorityChanged) {
 		return nil, errDestinationChanged
 	}
 	if err != nil {
@@ -111,11 +122,11 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 	if role != "admin" {
 		return nil, ErrTVMatchAdmin
 	}
-	if movieReview != nil {
-		if err := checkPendingMovieDecision(tx, id, r); err != nil {
+	if destReview != nil {
+		if err := checkPendingDestinationDecision(tx, id, r); err != nil {
 			return nil, err
 		}
-		if err := movieReview.check(tx, id, r.userID); err != nil {
+		if err := destReview.check(tx, id, r.userID); err != nil {
 			return nil, err
 		}
 		if err := storeDestination(tx, id, approvedDestination); err != nil {
@@ -175,7 +186,7 @@ func (s *Service) approveDelivery(adminID, id int64, override *DecisionOverride)
 	if err != nil {
 		return nil, err
 	}
-	if r.mediaType == "movie" {
+	if service != "" {
 		count, err := queued.RowsAffected()
 		if err != nil {
 			return nil, err
@@ -281,17 +292,21 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 	}
 	var policy qualityProfilePolicy
 	var blockedCode string
-	var movieReview *movieDestinationReview
+	var destReview *destinationReview
 	var movieDelivery *movieDeliveryDestination
+	var tvDelivery *tvDeliveryDestination
 	var authority string
-	if r.mediaType == "movie" {
+	service := destinationService(r.mediaType)
+	if service != "" {
 		authority, err = requestAuthority(s.db, r.userID)
 		if err != nil {
 			return nil, err
 		}
-		if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "movie", r.tmdbID); err != nil {
+		if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), r.mediaType, r.tmdbID); err != nil {
 			return nil, err
 		}
+	}
+	if r.mediaType == "movie" {
 		policy, err = radarrProfilePolicies.read(s.db, r.userID, r.instanceID)
 		if err != nil {
 			return nil, err
@@ -309,25 +324,28 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 				blockedCode = movieProfileAttention
 			}
 		}
-		if blockedCode == "" {
-			if r.parkReason == "" {
-				movieReview, err = s.reviewMovieDestination(id, r)
-				if err == nil {
-					err = movieReview.blocked
-				}
-			} else {
-				movieDelivery, err = s.prepareMovieDeliveryDestination(id, r)
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
 	}
 	if r.mediaType == "tv" {
 		if _, err = s.deliveryInstance(r.userID, r.mediaType, r.instanceID); err != nil {
 			return nil, err
 		}
 		policy, blockedCode, err = s.readTVProfileDecision(r, 0)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if service != "" && blockedCode == "" {
+		switch {
+		case r.parkReason == "":
+			destReview, err = s.reviewPendingDestination(id, r)
+			if err == nil {
+				err = destReview.blocked
+			}
+		case r.mediaType == "movie":
+			movieDelivery, err = s.prepareMovieDeliveryDestination(id, r)
+		default:
+			tvDelivery, err = s.retryTVDestination(id, r)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -344,13 +362,13 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 	if processing > 0 {
 		return nil, fmt.Errorf("delivery is in progress; refresh before changing this request")
 	}
-	if r.mediaType == "movie" {
+	if service != "" {
 		if userID != r.userID {
 			if err := destinationAdmin(tx, userID); err != nil {
 				return nil, err
 			}
 		}
-		if err := checkMovieDestinationAuthority(tx, r, authority); err != nil {
+		if err := checkDestinationAuthority(tx, r, authority, service); err != nil {
 			return nil, err
 		}
 		var unchanged bool
@@ -361,8 +379,8 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 		if !unchanged {
 			return nil, errDestinationChanged
 		}
-		if movieReview != nil {
-			if err := movieReview.check(tx, id, r.userID); err != nil {
+		if destReview != nil {
+			if err := destReview.check(tx, id, r.userID); err != nil {
 				return nil, err
 			}
 		}
@@ -372,6 +390,16 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 			}
 			if movieDelivery.before == nil {
 				if err := storeDestination(tx, id, movieDelivery.saved); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if tvDelivery != nil {
+			if err := tvDelivery.check(tx, id, r.userID); err != nil {
+				return nil, err
+			}
+			if tvDelivery.before == nil {
+				if err := storeDestination(tx, id, tvDelivery.saved); err != nil {
 					return nil, err
 				}
 			}

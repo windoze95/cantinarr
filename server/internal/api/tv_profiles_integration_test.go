@@ -404,7 +404,7 @@ func TestMissingTVProfileRestrictionsThroughRoutes(t *testing.T) {
 	call("POST", retry, h.requesterToken, `{"action":"retry"}`, 200, `"state":"queued"`)
 	h.requestService.SweepDispatch(context.Background())
 	expectAdd(8)
-	f.existing.Store(`{"id":42,"title":"Fixture Series","tvdbId":659123,"qualityProfileId":1,"monitored":true,"seasons":[{"seasonNumber":1}]}`)
+	f.existing.Store(`{"id":42,"title":"Fixture Series","tvdbId":659123,"rootFolderPath":"/series","qualityProfileId":1,"monitored":true,"seasons":[{"seasonNumber":1}]}`)
 	call("POST", retry, h.requesterToken, `{"action":"retry"}`, 200, `"state":"queued"`)
 	h.requestService.SweepDispatch(context.Background())
 	call("GET", "/api/admin/requests/waiting", h.adminToken, "", 200, `"code":"tv_profile_unavailable"`)
@@ -412,7 +412,7 @@ func TestMissingTVProfileRestrictionsThroughRoutes(t *testing.T) {
 		t.Fatal("monitored or searched an existing series with a disallowed profile")
 	}
 
-	f.existing.Store(`{"id":42,"title":"Fixture Series","tvdbId":659123,"qualityProfileId":8,"monitored":true,"seasons":[{"seasonNumber":1}]}`)
+	f.existing.Store(`{"id":42,"title":"Fixture Series","tvdbId":659123,"rootFolderPath":"/series","qualityProfileId":8,"monitored":true,"seasons":[{"seasonNumber":1}]}`)
 	f.removeProfileAtQueue.Store(true)
 	call("POST", retry, h.requesterToken, `{"action":"retry"}`, 200, `"state":"queued"`)
 	h.requestService.SweepDispatch(context.Background())

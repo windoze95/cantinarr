@@ -695,7 +695,8 @@ func (h *Handler) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 		RadarrProfileRestrictions bool `json:"radarr_profile_restrictions"`
 		SonarrProfileRestrictions bool `json:"sonarr_profile_restrictions"`
 		RadarrRequestDestinations bool `json:"radarr_request_destinations"`
-	}{dto, true, true, true})
+		SonarrRequestDestinations bool `json:"sonarr_request_destinations"`
+	}{dto, true, true, true, true})
 }
 
 func (h *Handler) GetMovieProfileSettings(w http.ResponseWriter, r *http.Request) {

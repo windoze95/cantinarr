@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/requestquota"
 )
@@ -54,6 +55,17 @@ const (
 	destinationAll         = "all"
 	destinationRestricted  = "restricted"
 )
+
+func destinationService(mediaType string) string {
+	switch mediaType {
+	case "movie":
+		return movieDestinationService
+	case "tv":
+		return tvDestinationService
+	default:
+		return ""
+	}
+}
 
 type destinationRoot struct {
 	ID   int    `json:"id"`
@@ -313,6 +325,22 @@ func checkSavedDestination(q requestquota.Queryer, id int64, expected *savedDest
 		return err
 	}
 	if (current == nil) != (expected == nil) || (current != nil && *current != *expected) {
+		return errDestinationChanged
+	}
+	return nil
+}
+
+func checkDestinationDeliveryLease(q requestquota.Queryer, id int64, token string) error {
+	var held bool
+	now := time.Now().Unix()
+	if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_dispatch d JOIN request_log r ON r.id=d.request_id
+		JOIN request_dispatch_locks l ON l.instance_id=r.instance_id
+		WHERE d.request_id=? AND r.status='pending' AND r.park_reason='delivery' AND d.format=''
+		AND d.state='processing' AND d.lease_token=? AND l.lease_token=? AND d.lease_until>? AND l.lease_until>?)`,
+		id, token, token, now, now).Scan(&held); err != nil {
+		return err
+	}
+	if !held {
 		return errDestinationChanged
 	}
 	return nil

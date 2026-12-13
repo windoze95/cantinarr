@@ -106,7 +106,7 @@ func (s *Service) createMovieRequest(r *resolvedRequest, approval bool, explicit
 		if err != nil {
 			return nil, err
 		}
-		r.movieDestination, err = cfg.chooseMovieDestination(r, selection, roots, "automatic")
+		r.movieDestination, err = cfg.chooseDestination(r, selection, roots, "automatic", "")
 		if err != nil {
 			return nil, err
 		}
@@ -151,7 +151,7 @@ func (s *Service) createMovieRequest(r *resolvedRequest, approval bool, explicit
 		// A completed add can now be observed as existing work. A repeat
 		// without a destination must keep its original history and charge.
 		completedRevisit := free && !selection.supplied() && previousStatus != StatusPending
-		if !completedRevisit && !sameMovieSubmission(saved, r.movieDestination, selection) {
+		if !completedRevisit && !sameDestinationSubmission(saved, r.movieDestination, selection) {
 			return nil, errDestinationChanged
 		}
 		// Pre-upgrade intent is already accepted; no historical backfill.

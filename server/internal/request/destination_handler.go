@@ -114,38 +114,34 @@ func (h *Handler) DestinationSettings(w http.ResponseWriter, r *http.Request) {
 		userID = id
 	}
 	service, instanceID := chi.URLParam(r, "service"), chi.URLParam(r, "instanceID")
-	if service != movieDestinationService || instanceID == "" {
+	if (service != movieDestinationService && service != tvDestinationService) || instanceID == "" {
 		writeDestinationError(w, errInvalidDestination)
 		return
 	}
-	if err := h.destinationSettings(w, r, claims.UserID, userID, instanceID); err != nil && !writeDestinationError(w, err) {
+	if err := h.destinationSettings(w, r, claims.UserID, userID, instanceID, service); err != nil && !writeDestinationError(w, err) {
 		writeJSON(w, requestErrorStatus(err), map[string]string{"error": "Could not read or save destination settings for this library."})
 	}
 }
 
-func (h *Handler) destinationSettings(w http.ResponseWriter, r *http.Request, actorID, userID int64, instanceID string) error {
+func (h *Handler) destinationSettings(w http.ResponseWriter, r *http.Request, actorID, userID int64, instanceID, service string) error {
 	s := h.service
 	check := func(q requestquota.Queryer) error {
 		if err := destinationAdmin(q, actorID); err != nil {
 			return err
 		}
 		if userID != 0 {
-			return checkDestinationAssignment(q, userID, instanceID, movieDestinationService)
+			return checkDestinationAssignment(q, userID, instanceID, service)
 		}
 		return nil
 	}
 	if err := check(s.db); err != nil {
 		return err
 	}
-	cfg, err := readDestinationConfig(s.db, userID, instanceID, movieDestinationService)
+	cfg, err := readDestinationConfig(s.db, userID, instanceID, service)
 	if err != nil {
 		return err
 	}
-	client, err := s.movieDestinationClient(cfg)
-	if err != nil {
-		return err
-	}
-	roots, err := readMovieRoots(client)
+	roots, err := s.destinationRoots(cfg)
 	if err != nil {
 		return err
 	}
@@ -304,7 +300,7 @@ func (h *Handler) ReviewDestinations(w http.ResponseWriter, r *http.Request) {
 		writeDestinationError(w, errInvalidDestination)
 		return
 	}
-	view, err := h.service.pendingMovieDestinations(claims.UserID, id)
+	view, err := h.service.pendingDestinations(claims.UserID, id)
 	if err != nil {
 		if !writeDestinationError(w, err) {
 			writeJSON(w, requestErrorStatus(err), map[string]string{"error": err.Error()})
@@ -314,7 +310,7 @@ func (h *Handler) ReviewDestinations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, view)
 }
 
-func (s *Service) pendingMovieDestinations(actorID, id int64) (*DestinationOptions, error) {
+func (s *Service) pendingDestinations(actorID, id int64) (*DestinationOptions, error) {
 	if err := destinationAdmin(s.db, actorID); err != nil {
 		return nil, err
 	}
@@ -322,17 +318,18 @@ func (s *Service) pendingMovieDestinations(actorID, id int64) (*DestinationOptio
 	if err != nil {
 		return nil, err
 	}
-	if r.mediaType != "movie" || status != StatusPending || r.parkReason != "" {
+	service := destinationService(r.mediaType)
+	if service == "" || status != StatusPending || r.parkReason != "" {
 		return nil, errDestinationChanged
 	}
 	authority, err := requestAuthority(s.db, r.userID)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "movie", r.tmdbID); err != nil {
+	if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), r.mediaType, r.tmdbID); err != nil {
 		return nil, err
 	}
-	review, err := s.reviewMovieDestination(id, r)
+	review, err := s.reviewPendingDestination(id, r)
 	if err != nil {
 		return nil, err
 	}
@@ -344,19 +341,34 @@ func (s *Service) pendingMovieDestinations(actorID, id int64) (*DestinationOptio
 	if err := destinationAdmin(tx, actorID); err != nil {
 		return nil, err
 	}
-	if err := checkMovieDestinationAuthority(tx, r, authority); err != nil {
+	if err := checkDestinationAuthority(tx, r, authority, service); err != nil {
 		return nil, err
 	}
 	if err := review.check(tx, id, r.userID); err != nil {
 		return nil, err
 	}
-	if err := checkPendingMovieDecision(tx, id, r); err != nil {
+	if err := checkPendingDestinationDecision(tx, id, r); err != nil {
 		return nil, err
 	}
 	return &review.view, nil
 }
 
-func checkPendingMovieDecision(q requestquota.Queryer, id int64, r *resolvedRequest) error {
+func (s *Service) reviewPendingDestination(id int64, r *resolvedRequest) (*destinationReview, error) {
+	if r.mediaType == "movie" {
+		return s.reviewMovieDestination(id, r)
+	}
+	target, _, _, err := s.loadTVTarget(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Review is read-only, even for rows predating durable TV targets.
+		target, err = s.prepareTVTarget(r)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.reviewTVDestination(id, r, target)
+}
+
+func checkPendingDestinationDecision(q requestquota.Queryer, id int64, r *resolvedRequest) error {
 	var pending bool
 	if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_log WHERE id=? AND user_id=? AND instance_id=?
 		AND status='pending' AND park_reason IS NULL)`, id, r.userID, r.instanceID).Scan(&pending); err != nil {

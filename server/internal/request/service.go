@@ -916,6 +916,7 @@ type AdminSettingsView struct {
 	RadarrProfiles            []QualityProfile `json:"radarr_profiles"`
 	SonarrProfiles            []QualityProfile `json:"sonarr_profiles"`
 	RadarrRequestDestinations bool             `json:"radarr_request_destinations"`
+	SonarrRequestDestinations bool             `json:"sonarr_request_destinations"`
 }
 
 // effective is the resolved option set for one user: global default, then the
@@ -932,6 +933,8 @@ type effective struct {
 // resolvedRequest is a request whose options have all been resolved server-side.
 type resolvedRequest struct {
 	movieDestination      *savedDestination
+	tvDestination         *savedDestination
+	tvPreviousDestination *savedDestination
 	narration             *narrationChoice
 	requestMode           string
 	mediaCoverageRequired bool
@@ -1172,7 +1175,7 @@ func (s *Service) effectiveSettings(userID int64, isAdmin bool) (effective, erro
 
 func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateResponse, error) {
 	destination := destinationSelection{req.DestinationKey, req.DestinationRevision}
-	if !destination.valid() || (destination.supplied() && (req.MediaType != "movie" || strings.TrimSpace(req.InstanceID) == "")) {
+	if !destination.valid() || (destination.supplied() && ((req.MediaType != "movie" && req.MediaType != "tv") || strings.TrimSpace(req.InstanceID) == "")) {
 		return nil, errInvalidDestination
 	}
 	if req.RequestMode != "" && req.RequestMode != RequestModeMissing && req.RequestMode != RequestModeLibraryCopy {
@@ -1248,20 +1251,17 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 		// stamp (or silently dropping the history row on its foreign key).
 		explicit := resolved.instanceID != ""
 		serviceType := "radarr"
-		var instanceID string
-		if resolved.mediaType == "movie" {
-			instanceID, err = s.destinationMovieInstance(userID, resolved.instanceID)
-		} else {
+		if resolved.mediaType == "tv" {
 			serviceType = "sonarr"
-			_, instanceID, err = s.resolveSonarr(userID, resolved.instanceID)
 		}
+		instanceID, err := s.destinationLibrary(userID, resolved.instanceID, serviceType)
 		if err != nil {
 			return nil, err
 		}
 		resolved.instanceID = instanceID
 		resolved.instanceIsUserDefault = !explicit
 		if explicit && s.registry != nil {
-			if defaultID, derr := s.registry.EffectiveDefaultInstanceID(userID, serviceType); derr == nil {
+			if defaultID, derr := s.registry.AssignedDefaultInstanceID(userID, serviceType); derr == nil {
 				resolved.instanceIsUserDefault = instanceID == defaultID
 			}
 		}
@@ -1312,7 +1312,7 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 			resolved.seasonScope = encodeSeasonNumbers(req.Seasons)
 		}
 		resolved.explicitMissingTV = req.RequestMode == RequestModeMissing
-		return s.createTVRequest(resolved, eff.RequiresApproval, req.QualityProfileID, eff.AllowQualityChoice)
+		return s.createTVRequest(resolved, eff.RequiresApproval, req.QualityProfileID, eff.AllowQualityChoice, destination)
 	}
 
 	return s.createMovieRequest(resolved, eff.RequiresApproval, req.QualityProfileID, eff.AllowQualityChoice, destination)
@@ -4016,7 +4016,7 @@ func (s *Service) scanPending(parked bool) ([]PendingRequest, error) {
 	for i := range out {
 		out[i].RequestMode, out[i].SourceSeasons = savedMediaIntent(s.db, out[i].ID)
 		out[i].RequestScope = savedTVScope(s.db, out[i].ID)
-		if out[i].MediaType == "movie" {
+		if out[i].MediaType == "movie" || out[i].MediaType == "tv" {
 			saved, err := loadDestination(s.db, out[i].ID)
 			if err != nil && !errors.Is(err, errDestinationMissing) {
 				return nil, err
@@ -4095,7 +4095,7 @@ func (s *Service) ApproveRequest(adminID, requestID int64, override *DecisionOve
 	if err != nil {
 		return nil, err
 	}
-	if override != nil && (!override.destinationSelection.valid() || (override.destinationSelection.supplied() && r.mediaType != "movie")) {
+	if override != nil && (!override.destinationSelection.valid() || (override.destinationSelection.supplied() && r.mediaType != "movie" && r.mediaType != "tv")) {
 		return nil, errInvalidDestination
 	}
 	if status == StatusPending {
@@ -4112,6 +4112,9 @@ func (s *Service) ApproveRequest(adminID, requestID int64, override *DecisionOve
 		}
 	}
 	if r.mediaType == "tv" && status == StatusPending && !s.hasDispatch(requestID) {
+		if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "tv", r.tmdbID); err != nil {
+			return nil, err
+		}
 		if err := s.migrateTVApproval(requestID, r); err != nil {
 			return nil, err
 		}
@@ -5116,15 +5119,21 @@ func (s *Service) GetRequestOptions(userID int64, isAdmin bool, mediaType, insta
 	if err != nil {
 		return nil, err
 	}
-	if mediaType == "tv" {
-		return opts, s.fillTVRequestOptions(opts, userID, instanceID)
-	}
-	withDestination := mediaType == "movie" && len(titleID) > 0 && titleID[0] > 0
+	withDestination := (mediaType == "movie" || mediaType == "tv") && len(titleID) > 0 && titleID[0] > 0
 	if withDestination {
-		instanceID, err = s.destinationMovieInstance(userID, instanceID)
+		instanceID, err = s.destinationLibrary(userID, instanceID, destinationService(mediaType))
 		if err != nil {
 			return nil, err
 		}
+	}
+	if mediaType == "tv" {
+		if err := s.fillTVRequestOptions(opts, userID, instanceID); err != nil {
+			return nil, err
+		}
+		if withDestination {
+			opts.DestinationOptions, err = s.tvRequestOptions(userID, instanceID, titleID[0])
+		}
+		return opts, err
 	}
 	if opts.CanChooseQuality {
 		profiles, err := s.movieProfilesForInstance(userID, instanceID)
@@ -5204,6 +5213,7 @@ func (s *Service) GetAdminSettings() *AdminSettingsView {
 		RadarrProfiles:            s.globalQualityProfiles("movie"),
 		SonarrProfiles:            s.globalQualityProfiles("tv"),
 		RadarrRequestDestinations: true,
+		SonarrRequestDestinations: true,
 	}
 }
 

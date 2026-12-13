@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
-	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/radarr"
 	"github.com/windoze95/cantinarr-server/internal/requestquota"
@@ -13,7 +12,7 @@ import (
 
 const movieDestinationService = "radarr"
 
-func sameMovieSubmission(saved, next *savedDestination, selection destinationSelection) bool {
+func sameDestinationSubmission(saved, next *savedDestination, selection destinationSelection) bool {
 	if saved == nil {
 		return !selection.supplied()
 	}
@@ -61,19 +60,25 @@ func readDestinationMovie(client *radarr.Client, tmdbID int) (*radarr.MovieLocat
 }
 
 func (s *Service) movieDestinationInstance(r *resolvedRequest) (destinationConfig, *radarr.Client, error) {
-	if err := checkDestinationAssignment(s.db, r.userID, r.instanceID, movieDestinationService); err != nil {
-		return destinationConfig{}, nil, err
-	}
-	cfg := destinationConfig{InstanceID: r.instanceID, Service: movieDestinationService}
-	if err := s.db.QueryRow(`SELECT destination_generation FROM service_instances WHERE id=? AND service_type=?`,
-		cfg.InstanceID, cfg.Service).Scan(&cfg.Generation); err != nil {
+	cfg, err := s.destinationInstance(r, movieDestinationService)
+	if err != nil {
 		return cfg, nil, err
 	}
 	client, err := s.movieDestinationClient(cfg)
 	return cfg, client, err
 }
 
-func (c destinationConfig) movieIntakeOptions(r *resolvedRequest, roots []destinationRoot) (DestinationOptions, destinationRoot, error) {
+func (s *Service) destinationInstance(r *resolvedRequest, service string) (destinationConfig, error) {
+	cfg := destinationConfig{InstanceID: r.instanceID, Service: service}
+	if err := checkDestinationAssignment(s.db, r.userID, r.instanceID, service); err != nil {
+		return cfg, err
+	}
+	err := s.db.QueryRow(`SELECT destination_generation FROM service_instances WHERE id=? AND service_type=?`,
+		cfg.InstanceID, cfg.Service).Scan(&cfg.Generation)
+	return cfg, err
+}
+
+func (c destinationConfig) intakeOptions(r *resolvedRequest, roots []destinationRoot, binding string) (DestinationOptions, destinationRoot, error) {
 	view := DestinationOptions{Supported: true, Applicable: true, Choose: c.Policy.Choose, InstanceID: c.InstanceID, Choices: []DestinationOption{}}
 	allowed := c.eligible(roots)
 	if c.Policy.Choose {
@@ -85,12 +90,12 @@ func (c destinationConfig) movieIntakeOptions(r *resolvedRequest, roots []destin
 	} else {
 		view.DefaultKey = c.key(automatic)
 	}
-	view.Revision = destinationDigest("intake", r.userID, r.tmdbID, c, allowed, view.DefaultKey)
+	view.Revision = destinationDigest("intake", r.userID, r.tmdbID, c, allowed, view.DefaultKey, binding)
 	return view, automatic, err
 }
 
-func (c destinationConfig) chooseMovieDestination(r *resolvedRequest, selection destinationSelection, roots []destinationRoot, source string) (*savedDestination, error) {
-	view, root, automaticErr := c.movieIntakeOptions(r, roots)
+func (c destinationConfig) chooseDestination(r *resolvedRequest, selection destinationSelection, roots []destinationRoot, source, binding string) (*savedDestination, error) {
+	view, root, automaticErr := c.intakeOptions(r, roots, binding)
 	if selection.DestinationKey != "" && !c.Policy.Choose {
 		return nil, errDestinationChoice
 	}
@@ -118,7 +123,7 @@ func (s *Service) movieRequestOptions(userID int64, instanceID string, tmdbID in
 	if err := s.checkContentPolicy(userID, s.userIsAdmin(userID), "movie", tmdbID); err != nil {
 		return nil, err
 	}
-	instanceID, err = s.destinationMovieInstance(userID, instanceID)
+	instanceID, err = s.destinationLibrary(userID, instanceID, movieDestinationService)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +148,7 @@ func (s *Service) movieRequestOptions(userID int64, instanceID string, tmdbID in
 		}
 		// Keep the options usable for explicit choice even if the configured
 		// automatic destination is stale. The blocker describes automatic use.
-		view, _, _ = cfg.movieIntakeOptions(r, roots)
+		view, _, _ = cfg.intakeOptions(r, roots, "")
 	}
 	if err := s.checkDestinationRead(r, authority, cfg); err != nil {
 		return nil, err
@@ -151,19 +156,19 @@ func (s *Service) movieRequestOptions(userID int64, instanceID string, tmdbID in
 	return &view, nil
 }
 
-func (s *Service) destinationMovieInstance(userID int64, instanceID string) (string, error) {
+func (s *Service) destinationLibrary(userID int64, instanceID, service string) (string, error) {
 	if instanceID == "" && s.registry != nil {
 		var err error
-		instanceID, err = s.registry.AssignedDefaultInstanceID(userID, movieDestinationService)
+		instanceID, err = s.registry.AssignedDefaultInstanceID(userID, service)
 		if err != nil {
 			return "", err
 		}
 	}
 	if instanceID != "" {
-		return instanceID, checkDestinationAssignment(s.db, userID, instanceID, movieDestinationService)
+		return instanceID, checkDestinationAssignment(s.db, userID, instanceID, service)
 	}
 	var configured bool
-	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM service_instances WHERE service_type='radarr')`).Scan(&configured); err != nil {
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM service_instances WHERE service_type=?)`, service).Scan(&configured); err != nil {
 		return "", err
 	}
 	if configured {
@@ -193,7 +198,7 @@ func (s *Service) checkDestinationRead(r *resolvedRequest, authority string, cfg
 
 // The original is audit evidence. Keeping it validates it as the effective
 // root; an explicit replacement validates the replacement independently.
-type movieDestinationReview struct {
+type destinationReview struct {
 	config    destinationConfig
 	saved     *savedDestination
 	candidate *savedDestination
@@ -202,11 +207,23 @@ type movieDestinationReview struct {
 	blocked   error
 }
 
-func (s *Service) reviewMovieDestination(id int64, r *resolvedRequest) (*movieDestinationReview, error) {
+func (s *Service) reviewMovieDestination(id int64, r *resolvedRequest) (*destinationReview, error) {
 	cfg, client, err := s.movieDestinationInstance(r)
 	if err != nil {
 		return nil, err
 	}
+	movie, err := readDestinationMovie(client, r.tmdbID)
+	if err != nil {
+		return nil, err
+	}
+	var nativeID int
+	if movie != nil {
+		nativeID = movie.ID
+	}
+	return s.reviewDestination(id, r, cfg, nativeID, "", func() ([]destinationRoot, error) { return readMovieRoots(client) })
+}
+
+func (s *Service) reviewDestination(id int64, r *resolvedRequest, cfg destinationConfig, nativeID int, binding string, loadRoots func() ([]destinationRoot, error)) (*destinationReview, error) {
 	saved, err := loadDestination(s.db, id)
 	if err != nil {
 		return nil, err
@@ -217,22 +234,13 @@ func (s *Service) reviewMovieDestination(id int64, r *resolvedRequest) (*movieDe
 	if saved != nil && (saved.Generation != cfg.Generation || saved.InstanceID != cfg.InstanceID) {
 		return nil, errDestinationChanged
 	}
-	movie, err := readDestinationMovie(client, r.tmdbID)
-	if err != nil {
-		return nil, err
-	}
-	out := &movieDestinationReview{config: cfg, saved: saved, candidate: saved}
+	out := &destinationReview{config: cfg, saved: saved, candidate: saved}
 	out.view = DestinationOptions{Supported: true, InstanceID: cfg.InstanceID, Choices: []DestinationOption{}}
-	if saved != nil {
-		switch {
-		case saved.NativeID == 0 && movie != nil:
-			return nil, errDestinationChanged
-		case saved.NativeID != 0 && (movie == nil || movie.ID != saved.NativeID):
-			return nil, errDestinationChanged
-		}
+	if saved != nil && saved.NativeID != nativeID {
+		return nil, errDestinationChanged
 	}
-	if movie != nil {
-		out.candidate = &savedDestination{InstanceID: cfg.InstanceID, Generation: cfg.Generation, NativeID: movie.ID}
+	if nativeID != 0 {
+		out.candidate = &savedDestination{InstanceID: cfg.InstanceID, Generation: cfg.Generation, NativeID: nativeID}
 		return out, nil
 	}
 	cfg, err = cfg.loadPolicy(s.db, r.userID)
@@ -240,12 +248,12 @@ func (s *Service) reviewMovieDestination(id int64, r *resolvedRequest) (*movieDe
 		return nil, err
 	}
 	out.config = cfg
-	roots, err := readMovieRoots(client)
+	roots, err := loadRoots()
 	if err != nil {
 		return nil, err
 	}
 	if saved == nil {
-		out.candidate, out.blocked = cfg.chooseMovieDestination(r, destinationSelection{}, roots, "legacy")
+		out.candidate, out.blocked = cfg.chooseDestination(r, destinationSelection{}, roots, "legacy", binding)
 	} else {
 		out.blocked = cfg.checkRoot(*saved, roots)
 		out.view.Original, out.view.Effective = destinationSummaries(saved)
@@ -264,11 +272,11 @@ func (s *Service) reviewMovieDestination(id int64, r *resolvedRequest) (*movieDe
 	out.view.Applicable = true
 	out.view.Choices = cfg.options(out.choices, true)
 	out.view.Choose = len(out.choices) > 0
-	out.view.Revision = destinationDigest("review", id, cfg, saved, out.choices, out.view.Blocker)
+	out.view.Revision = destinationDigest("review", id, cfg, saved, out.choices, out.view.Blocker, binding)
 	return out, nil
 }
 
-func (r *movieDestinationReview) decision(selection destinationSelection) (*savedDestination, error) {
+func (r *destinationReview) decision(selection destinationSelection) (*savedDestination, error) {
 	if selection.supplied() && selection.DestinationKey == "" {
 		return nil, errInvalidDestination
 	}
@@ -294,7 +302,7 @@ func (r *movieDestinationReview) decision(selection destinationSelection) (*save
 	return &next, nil
 }
 
-func (r *movieDestinationReview) check(tx *sql.Tx, id, userID int64) error {
+func (r *destinationReview) check(tx *sql.Tx, id, userID int64) error {
 	if err := checkSavedDestination(tx, id, r.saved); err != nil {
 		return err
 	}
@@ -322,23 +330,31 @@ func destinationDeliveryState(err error) (state, code string) {
 // A native record after an ambiguous POST is only evidence of delivery when
 // it identifies the exact movie and location. Never adopt a different root.
 func movieAtRoot(movie *radarr.MovieLocation, root destinationRoot) bool {
-	if movie.RootFolderPath != "" && movie.RootFolderPath != root.Path {
+	return titleAtRoot(movie.Path, movie.RootFolderPath, root)
+}
+
+func titleAtRoot(path, reportedRoot string, root destinationRoot) bool {
+	if reportedRoot != "" && reportedRoot != root.Path {
 		return false
 	}
-	if movie.Path == "" {
-		return movie.RootFolderPath == root.Path
+	if path == "" {
+		return reportedRoot == root.Path
 	}
 	delimiters := "/"
 	if strings.Contains(root.Path, `\`) && !strings.HasPrefix(root.Path, "/") {
 		delimiters = `/\`
 	}
-	path := strings.TrimRight(movie.Path, delimiters)
+	path = strings.TrimRight(path, delimiters)
 	separator := strings.LastIndexAny(path, delimiters)
 	return separator >= 0 && strings.TrimRight(path[:separator+1], delimiters) == strings.TrimRight(root.Path, delimiters)
 }
 
 func checkMovieDestinationAuthority(q requestquota.Queryer, r *resolvedRequest, expected string) error {
-	if err := checkDestinationAssignment(q, r.userID, r.instanceID, movieDestinationService); err != nil {
+	return checkDestinationAuthority(q, r, expected, movieDestinationService)
+}
+
+func checkDestinationAuthority(q requestquota.Queryer, r *resolvedRequest, expected, service string) error {
+	if err := checkDestinationAssignment(q, r.userID, r.instanceID, service); err != nil {
 		return err
 	}
 	current, err := requestAuthority(q, r.userID)
@@ -407,7 +423,7 @@ func (s *Service) prepareMovieDeliveryDestination(id int64, r *resolvedRequest) 
 		return nil, err
 	}
 	if saved == nil {
-		plan.saved, err = cfg.chooseMovieDestination(r, destinationSelection{}, roots, "legacy")
+		plan.saved, err = cfg.chooseDestination(r, destinationSelection{}, roots, "legacy", "")
 		return plan, err
 	}
 	if err := cfg.checkRoot(*saved, roots); err != nil {
@@ -423,23 +439,27 @@ func (s *Service) prepareMovieDeliveryDestination(id int64, r *resolvedRequest) 
 }
 
 func (p *movieDeliveryDestination) check(q requestquota.Queryer, id, userID int64) error {
-	if err := checkSavedDestination(q, id, p.before); err != nil {
+	return checkDeliveryDestination(q, id, userID, p.config, p.before, p.saved, p.saved.NativeID > 0)
+}
+
+func checkDeliveryDestination(q requestquota.Queryer, id, userID int64, cfg destinationConfig, before, saved *savedDestination, existing bool) error {
+	if err := checkSavedDestination(q, id, before); err != nil {
 		return err
 	}
-	if p.saved.NativeID > 0 {
-		return p.config.checkGeneration(q)
+	if existing {
+		return cfg.checkGeneration(q)
 	}
-	current, err := p.config.loadPolicy(q, userID)
+	current, err := cfg.loadPolicy(q, userID)
 	if err != nil {
 		return err
 	}
-	if destinationDigest(current.Policy) != destinationDigest(p.config.Policy) {
+	if destinationDigest(current.Policy) != destinationDigest(cfg.Policy) {
 		return errDestinationChanged
 	}
 	// When policy has been explicitly reduced to Default only, the saved
 	// destination may still need to match that policy's current default.
-	if p.before == nil || (p.config.Policy.Scope == destinationDefaultOnly && (p.saved.Scope != destinationDefaultOnly || p.saved.Override)) {
-		return p.config.check(q, userID)
+	if before == nil || (cfg.Policy.Scope == destinationDefaultOnly && (saved.Scope != destinationDefaultOnly || saved.Override)) {
+		return cfg.check(q, userID)
 	}
 	return nil
 }
@@ -465,17 +485,8 @@ func (s *Service) pinMovieDeliveryDestination(ctx context.Context, id int64, tok
 	if plan.before != nil {
 		return nil
 	}
-	var held bool
-	now := time.Now().Unix()
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_dispatch d
-		JOIN request_log r ON r.id=d.request_id JOIN request_dispatch_locks l ON l.instance_id=r.instance_id
-		WHERE d.request_id=? AND r.status='pending' AND r.park_reason='delivery' AND d.format=''
-		    AND d.state='processing' AND d.lease_token=? AND l.lease_token=? AND d.lease_until>? AND l.lease_until>?)`,
-		id, token, token, now, now).Scan(&held); err != nil {
+	if err := checkDestinationDeliveryLease(tx, id, token); err != nil {
 		return err
-	}
-	if !held {
-		return errDestinationChanged
 	}
 	if err := storeDestination(tx, id, plan.saved); err != nil {
 		return err

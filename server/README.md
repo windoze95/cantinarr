@@ -484,7 +484,8 @@ GET    /api/admin/requests/history         # admin: all saved requests, newest I
 POST   /api/admin/requests/{requestID}/tags/retry # admin + requests:manage: requeue an eligible failed/retrying
                                            #   requester tag job; never resubmits media or backfills history.
 GET    /api/requests/options               # user: what this user may choose (seasons, quality);
-                                           #   optional instance_id scopes quality profiles to that library
+                                           #   optional instance_id scopes quality profiles to that library;
+                                           #   tmdb_id adds destination options for a movie or series
 GET    /api/requests/tv-library            # user: required instance_id and native series_id;
                                            #   ordinary series return tmdb_id for the unchanged catalog page.
                                            #   Corrected or zero-catalog-ID parents return detail, matches,
@@ -551,12 +552,15 @@ GET    /api/admin/requests/waiting         # admin: pending rows the SERVER owns
                                            #   last_attempt_at and delivery. Recovery actions use /requests/{id}/delivery;
                                            #   never counted by the badge or request_pending push
 POST   /api/admin/requests/{id}/approve    # admin: approve all media for durable delivery; TV scope additions charge the original requester atomically
+GET    /api/admin/requests/{id}/destinations # admin: review the saved destination and eligible replacements for a pending movie or TV request
 POST   /api/admin/requests/{id}/deny       # admin: deny with optional reason
 POST   /api/admin/requests/{id}/wait       # admin: "try again" on an ended author-import wait — replay the add and resume the watch
 GET|PUT /api/admin/request-settings        # admin: global policy (require_approval,
                                            #   allow_season_choice, default scope/quality...)
                                            #   quality-profile lists use each service's global default instance
 GET|PUT /api/admin/users/{userID}/request-settings  # admin: per-user overrides
+GET|PUT /api/admin/request-settings/{service}/{instanceID}/destinations # admin: live root catalog and instance default (radarr or sonarr)
+GET|PUT /api/admin/users/{userID}/request-settings/{service}/{instanceID}/destinations # admin: destination policy for one assigned library
 GET|PUT /api/admin/users/{userID}/request-settings/radarr/{instanceID}/profiles
                                                     # admin: live profiles and allowed_profile_ids for one assigned Radarr
 GET|PUT /api/admin/users/{userID}/request-settings/sonarr/{instanceID}/profiles
@@ -833,6 +837,10 @@ Automation instance create/update accepts `auto_add_users`. Omitted creates defa
 `GET /api/instances/{instanceID}/assignments` returns `{user_id, assigned, preferred_instance_id, effective_default_id}` rows. `PATCH` accepts `{"action":"add","user_ids":[2,3]}` or `remove`. Both require `instances:manage`. All selected users must exist and be regular or administrator accounts; unknown users, unsupported instances, and empty selections return 400. Administrator grants select personal request destinations without changing their management access. `effective_default_id` resolves only among actual assignments, including for administrators. Only selected pairs change, atomically; duplicate IDs are harmless and retries are idempotent. Removal clears preferences naming that instance. The legacy `/users` and `/default-instances` endpoints change preferences only and reject unassigned targets.
 
 A one-time transactional migration records old Radarr/Sonarr inherited access and valid personal pins as grants, preserves other grants, records the old implicit video defaults, and binds resolvable legacy pending requests. Existing instances start with `auto_add_users=false`. A settings marker prevents restarts from replaying assignments. Pending requests keep their saved destination and require current requester access again at approval and dispatch; unresolved legacy destinations stop for administrator attention.
+
+`GET /api/config` advertises `radarr_request_destinations` and `sonarr_request_destinations`. For a new movie or series, title-specific request options return opaque destination keys scoped to the assigned instance and the requester's policy (`default_only`, `all`, or `restricted`). Choosing a root requires picker permission and supplying `instance_id`, `destination_key`, and `destination_revision` from those options. An omitted choice uses the permitted default at submission. Existing movies and series keep their native location and do not accept a destination choice.
+
+If the saved root is unavailable, plain approval leaves the request pending. An administrator can use the pending request's destination review to submit a replacement `destination_key` and `destination_revision` with approval. The same instance and original requester's eligibility still apply. Delivery and retries verify the approved root and never recompute the default. The original and effective destinations are recorded in `request_destinations` and are available in protected administrator history. `instance_request_destinations` stores instance defaults and `user_request_destinations` stores per-user destination policy.
 
 Radarr, Sonarr, Chaptarr, and Lidarr create/update payloads may include `media_path_mappings`, an ordered array of `{ "arr_path": "...", "cantinarr_path": "..." }` objects. Each row translates an absolute path prefix reported by that one instance into a server-visible directory beneath `CANTINARR_MEDIA_ROOTS`; source prefixes may use POSIX, Windows drive, or UNC syntax independently of the server OS. An empty array disables completed-media downloads for that instance. The admin-only `media-roots` endpoint supplies the approved target roots used by the editor. Mapping paths are admin-only instance configuration and never appear in the requester `/api/config` payload.
 

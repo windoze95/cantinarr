@@ -213,7 +213,7 @@ var toolDefinitions = []Tool{
 		InputSchema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"tmdb_id": map[string]interface{}{"type": "integer", "minimum": 1, "description": "New movie destination options for this TMDB title and selected library."},
+				"tmdb_id": map[string]interface{}{"type": "integer", "minimum": 1, "description": "New movie or series destination options for this TMDB title and selected library."},
 				"preview": map[string]interface{}{"type": "object", "description": "Optional selected request to price without reservation. Uses this call's media_type and default instance_id.", "properties": map[string]interface{}{
 					"destination_key":      map[string]interface{}{"type": "string"},
 					"destination_revision": map[string]interface{}{"type": "string"},
@@ -283,7 +283,7 @@ var toolDefinitions = []Tool{
 					"minimum":     1,
 					"description": "Optional Radarr/Sonarr quality profile ID (movie/tv only). Honored only when the requester is allowed to choose quality; otherwise their configured default is used.",
 				},
-				"destination_key":      map[string]interface{}{"type": "string", "description": "New movie only. Use the key the user chose from get_request_options for this title and instance. Omit for the permitted default."},
+				"destination_key":      map[string]interface{}{"type": "string", "description": "New movie or series only. Use the key the user chose from get_request_options for this title and instance. Omit for the permitted default."},
 				"destination_revision": map[string]interface{}{"type": "string", "description": "The revision from get_request_options. Required with a destination key; use the same instance_id."},
 				"instance_id": map[string]interface{}{
 					"type":        "string",
