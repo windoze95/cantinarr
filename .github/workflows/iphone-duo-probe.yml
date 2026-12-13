@@ -1,0 +1,148 @@
+name: iPhone Duo simulator probe
+
+on:
+  push:
+    branches: [feat/iphone-duo-701]
+    paths: [.github/workflows/iphone-duo-probe.yml]
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - name: Inspect installed tools and boot a clean Duo
+        shell: bash
+        run: |
+          python3 -u - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+
+          def run(*args, required=True, show=True, timeout=30):
+              result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, timeout=timeout)
+              print(f"$ {' '.join(args)} [exit {result.returncode}]")
+              if show or result.returncode:
+                  print(result.stdout)
+              if required:
+                  result.check_returncode()
+              return result.stdout.strip()
+
+          def sim(*args, **kwargs):
+              return run("xcrun", "simctl", *args, **kwargs)
+
+          print(f"ref={os.environ['GITHUB_REF']} sha={os.environ['GITHUB_SHA']}")
+          run("sw_vers")
+          run("uname", "-m")
+          active = Path(run("xcode-select", "-p", required=False))
+          installed = set(Path("/Applications").glob("Xcode*.app/Contents/Developer"))
+          if active.is_dir() and active.parent.parent.suffix == ".app":
+              installed.add(active)
+          candidates = []
+          for developer in sorted(installed):
+              version = run("env", f"DEVELOPER_DIR={developer}", "xcodebuild",
+                            "-version", required=False)
+              match = re.search(r"^Xcode (\d+)\.(\d+)(?:\.(\d+))?$", version, re.M)
+              if match:
+                  number = tuple(int(part or 0) for part in match.groups())
+                  if number >= (27, 1, 0) and "Build version " in version:
+                      candidates.append((number, version.split("Build version ")[-1], developer, version))
+          if not candidates:
+              raise SystemExit("No installed Xcode >= 27.1 reports a version and build.")
+          _, _, developer, version = max(candidates)
+          os.environ["DEVELOPER_DIR"] = str(developer)
+          print(f"Selected {developer}\n{version}")
+          run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version")
+          run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-build-version")
+          sdk = Path(run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"))
+
+          platform = developer / "Platforms/iPhoneSimulator.platform"
+          roots = (platform / "Developer/Library", developer / "Library",
+                   sdk / "Developer/Library", sdk / "System/Library")
+          headers = sorted({header for root in roots
+                            for framework in ("XCUIAutomation", "XCTest")
+                            for header in (root / f"Frameworks/{framework}.framework/Headers").glob("*.h")})
+          print(f"Selected public header files found: {len(headers)}")
+          declarations = re.compile(r"\bXCUIHinge\w*|\bhinge\b|orientation|rotation|rotate", re.I)
+          for header in headers:
+              lines = header.read_text(errors="replace").splitlines()
+              matches = [i for i, line in enumerate(lines) if declarations.search(line)]
+              if matches:
+                  print(f"{header}:")
+                  for i in sorted({j for n in matches for j in range(max(0, n-1), min(len(lines), n+3))}):
+                      print(f"  {i+1}: {lines[i]}")
+          if not any("XCUIHinge" in h.read_text(errors="replace") for h in headers):
+              print("XCUIHinge was not found in the selected public headers (27.3 API to verify).")
+
+          print("GUI evidence (presence and session only):")
+          run("stat", "-f", "%Su", "/dev/console", required=False)
+          run("launchctl", "print", f"gui/{os.getuid()}", required=False, show=False)
+          apps = [developer / "Applications/Simulator.app"]
+          apps.extend(developer.parent.rglob("*Device*Hub*.app"))
+          for app in sorted(set(apps)):
+              print(f"{app}: {'present' if app.is_dir() else 'absent'}")
+          gui_apps = run("lsappinfo", "list", required=False, show=False)
+          print("\n".join(line for line in gui_apps.splitlines()
+                          if re.search(r"Simulator|Device\s*Hub|DeviceHub", line, re.I))
+                or "Simulator/Device Hub not observed in the GUI application list.")
+
+          help_text = sim("help")
+          extra_controls = re.compile(r"\b(hinge|fold|unfold|rotate|rotation|display|posture|device hub)\b", re.I)
+          controls = {"io", "ui"}
+          for line in help_text.splitlines():
+              match = re.match(r"^\s{2,}([a-z][a-z0-9_-]*)\s{2,}(.+)$", line)
+              if match and extra_controls.search(line):
+                  controls.add(match[1])
+          control_help = [sim("help", control, required=False) for control in sorted(controls)]
+          motion = re.compile(r"\b(hinge|fold|unfold|rotate|rotation|posture)\b", re.I)
+          hints = [line.strip() for text in control_help for line in text.splitlines()
+                   if motion.search(line)]
+          print(f"simctl help mentions of posture/rotation controls: {hints or 'none'}")
+
+          types = json.loads(sim("list", "devicetypes", "--json", show=False))["devicetypes"]
+          duo = [device for device in types if device["name"] == "iPhone Duo"]
+          if len(duo) != 1:
+              raise SystemExit(f"Expected one exact iPhone Duo device type; found {duo}")
+          device_type = duo[0]["identifier"]
+          print(f"Device type: {duo[0]['name']} ({device_type})")
+          runtimes = json.loads(sim("list", "runtimes", "--json", show=False))["runtimes"]
+          available = [runtime for runtime in runtimes if runtime.get("isAvailable")
+                       and runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-")]
+          for runtime in available:
+              print(f"Available: {runtime['identifier']} {runtime['version']} ({runtime['buildversion']})")
+          compatible = [runtime for runtime in available if any(
+              device["identifier"] == device_type for device in runtime.get("supportedDeviceTypes", []))]
+          if not compatible:
+              raise SystemExit("No available iOS runtime advertises the exact Duo device type.")
+          runtime = max(compatible, key=lambda item: tuple(map(int, item["version"].split("."))))
+          print(f"Selected runtime: {runtime['identifier']} {runtime['version']} ({runtime['buildversion']})")
+          device = sim("create", f"Duo probe {os.environ['GITHUB_RUN_ID']}",
+                       device_type, runtime["identifier"])
+          try:
+              sim("bootstatus", device, "-b", timeout=240)
+              launched = sim("launch", device, "com.apple.Preferences")
+              pid = re.search(r"com\.apple\.Preferences:\s*(\d+)", launched)
+              if not pid:
+                  raise SystemExit("Settings launch did not report its PID.")
+              sim("io", device, "enumerate", required=False)
+              with tempfile.TemporaryDirectory() as temp:
+                  image = str(Path(temp) / "display.png")
+                  sim("io", device, "screenshot", image)
+                  run("sips", "-g", "pixelWidth", "-g", "pixelHeight", image)
+              processes = sim("spawn", device, "launchctl", "list", show=False)
+              if not re.search(rf"^{pid[1]}\s+.*com\.apple\.Preferences(?:\s|\[|$)", processes, re.M):
+                  raise SystemExit(f"Settings PID {pid[1]} was not confirmed after capture.")
+              print(f"Settings PID {pid[1]} survived the baseline capture.")
+              print("Transition sequence unverified: this probe needs a documented unattended "
+                    "control for outer/inner posture and portrait/landscape rotation. "
+                    "See simctl help and public XCUIAutomation declarations above; "
+                    "an XCUI API needs a test host, and GUI presence alone does not drive it.")
+          finally:
+              sim("shutdown", device, required=False)
+              sim("delete", device, required=False)
+          PY
