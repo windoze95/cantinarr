@@ -31,9 +31,9 @@ Cantinarr lets your household and friends browse and request movies, TV shows, e
 ## Preview
 
 <p align="center">
-  <a href="app/ios/fastlane/screenshots/en-US/iphone69_01_discover.png"><img src="app/ios/fastlane/screenshots/en-US/iphone69_01_discover.png" alt="Discover movies and see what is available or requested" width="24%"></a>
-  <a href="app/ios/fastlane/screenshots/en-US/iphone69_06_seasons.png"><img src="app/ios/fastlane/screenshots/en-US/iphone69_06_seasons.png" alt="Choose TV seasons to request and follow their availability" width="24%"></a>
-  <a href="app/ios/fastlane/screenshots/en-US/iphone69_02_books.png"><img src="app/ios/fastlane/screenshots/en-US/iphone69_02_books.png" alt="Browse ebooks and audiobooks by title, author, or series" width="24%"></a>
+  <a href="docs/images/readme-discover.jpg"><img src="docs/images/readme-discover.jpg" alt="Discover movies and see what is available or requested" width="24%"></a>
+  <a href="docs/images/readme-seasons.jpg"><img src="docs/images/readme-seasons.jpg" alt="Choose TV seasons to request and follow their availability" width="24%"></a>
+  <a href="docs/images/readme-books.jpg"><img src="docs/images/readme-books.jpg" alt="Browse ebooks and audiobooks by title, author, or series" width="24%"></a>
   <a href="docs/images/music.jpg"><img src="docs/images/music.jpg" alt="Discover albums and genres with Music enabled in the navigation" width="24%"></a>
 </p>
 
