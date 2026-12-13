@@ -561,11 +561,21 @@ func (h *Handler) decide(w http.ResponseWriter, r *http.Request) {
 	who := actorFrom(r.Context())
 	approve := strings.HasSuffix(r.URL.Path, "/approve")
 	if approve {
+		if err := request.DecodeDestinationBody(http.MaxBytesReader(w, r.Body, 64<<10), &struct{}{}, false, true); err != nil {
+			writeMessage(w, http.StatusBadRequest, "Approve the saved destination. To change it, review the request in Cantinarr.")
+			return
+		}
 		_, err = h.requests.ApproveRequest(who.id, id, &request.DecisionOverride{})
 	} else {
 		err = h.requests.DenyRequest(who.id, id, "")
 	}
 	if err != nil {
+		if approve {
+			if status, ok := request.DestinationErrorStatus(err); ok {
+				writeMessage(w, status, err.Error())
+				return
+			}
+		}
 		log.Printf("seerr-api: %s decide request %d (approve=%t): %v", who.username, id, approve, secrets.RedactError(err))
 		writeMessage(w, http.StatusBadRequest, secrets.RedactError(err).Error())
 		return

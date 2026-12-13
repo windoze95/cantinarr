@@ -569,8 +569,10 @@ func (s *Service) resolveSonarr(userID int64, instanceID string) (*sonarr.Client
 }
 
 type CreateRequest struct {
-	narration   *narrationChoice // populated only by the native narration endpoint
-	RequestMode string           `json:"request_mode,omitempty"`
+	DestinationKey      string           `json:"destination_key,omitempty"`
+	DestinationRevision string           `json:"destination_revision,omitempty"`
+	narration           *narrationChoice // populated only by the native narration endpoint
+	RequestMode         string           `json:"request_mode,omitempty"`
 	// Only the library-series intake can set this proof. Public catalog
 	// requests cannot bypass season-choice policy or supply native IDs.
 	tvLibraryScope *tvLibraryScope
@@ -807,16 +809,18 @@ type RequestLog struct {
 
 // PendingRequest is one row of the admin approval queue.
 type PendingRequest struct {
-	RequestScope  *TVEpisodeScope `json:"request_scope,omitempty"`
-	RequestMode   string          `json:"request_mode,omitempty"`
-	SourceSeasons []int           `json:"source_seasons,omitempty"`
-	CatalogRef    *CatalogRef     `json:"catalog_ref,omitempty"`
-	Delivery      []DeliveryState `json:"delivery,omitempty"`
-	ID            int64           `json:"id"`
-	UserID        int64           `json:"user_id"`
-	Username      string          `json:"username"`
-	TmdbID        int             `json:"tmdb_id"`
-	TvdbID        int             `json:"tvdb_id"`
+	OriginalDestination  *DestinationSummary `json:"original_destination,omitempty"`
+	EffectiveDestination *DestinationSummary `json:"effective_destination,omitempty"`
+	RequestScope         *TVEpisodeScope     `json:"request_scope,omitempty"`
+	RequestMode          string              `json:"request_mode,omitempty"`
+	SourceSeasons        []int               `json:"source_seasons,omitempty"`
+	CatalogRef           *CatalogRef         `json:"catalog_ref,omitempty"`
+	Delivery             []DeliveryState     `json:"delivery,omitempty"`
+	ID                   int64               `json:"id"`
+	UserID               int64               `json:"user_id"`
+	Username             string              `json:"username"`
+	TmdbID               int                 `json:"tmdb_id"`
+	TvdbID               int                 `json:"tvdb_id"`
 	// ForeignID is the Chaptarr identity a book row is addressed by; movie and
 	// TV rows are addressed by TmdbID and leave it empty.
 	ForeignID string `json:"foreign_id,omitempty"`
@@ -855,6 +859,7 @@ type QualityProfile struct {
 
 // RequestOptions tells the client what the current user may choose for a request.
 type RequestOptions struct {
+	*DestinationOptions
 	Quotas              *requestquota.View `json:"request_quotas,omitempty"`
 	CanChooseSeason     bool               `json:"can_choose_season"`
 	CanChooseQuality    bool               `json:"can_choose_quality"`
@@ -867,6 +872,7 @@ type RequestOptions struct {
 // approving. BookFormat remains in the wire shape for compatibility but is
 // immutable: a non-empty different value is rejected.
 type DecisionOverride struct {
+	destinationSelection
 	Seasons          []int  `json:"seasons,omitempty"`
 	SeasonScope      string `json:"season_scope"`
 	QualityProfileID int    `json:"quality_profile_id"`
@@ -906,9 +912,10 @@ type UserSettingsDTO struct {
 // AdminSettingsView is the global-settings editor payload: the current
 // defaults plus the arr quality profiles an admin chooses among.
 type AdminSettingsView struct {
-	Settings       GlobalSettings   `json:"settings"`
-	RadarrProfiles []QualityProfile `json:"radarr_profiles"`
-	SonarrProfiles []QualityProfile `json:"sonarr_profiles"`
+	Settings                  GlobalSettings   `json:"settings"`
+	RadarrProfiles            []QualityProfile `json:"radarr_profiles"`
+	SonarrProfiles            []QualityProfile `json:"sonarr_profiles"`
+	RadarrRequestDestinations bool             `json:"radarr_request_destinations"`
 }
 
 // effective is the resolved option set for one user: global default, then the
@@ -924,6 +931,7 @@ type effective struct {
 
 // resolvedRequest is a request whose options have all been resolved server-side.
 type resolvedRequest struct {
+	movieDestination      *savedDestination
 	narration             *narrationChoice
 	requestMode           string
 	mediaCoverageRequired bool
@@ -933,7 +941,7 @@ type resolvedRequest struct {
 	previewOnly           bool
 	authority             string
 	beforeMutation        func() error
-	beforeMovieMutation   func(prepare func() error, checkProfile func(qualityProfilePolicy) error) error
+	beforeMovieMutation   func(path string, prepare func() error, checkProfile func(qualityProfilePolicy) error) error
 	newSubmission         bool // public intake only; approval replays never emit creation
 	newWork               bool // a new arr record or genuinely revived monitoring
 	userID                int64
@@ -1163,6 +1171,10 @@ func (s *Service) effectiveSettings(userID int64, isAdmin bool) (effective, erro
 }
 
 func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateResponse, error) {
+	destination := destinationSelection{req.DestinationKey, req.DestinationRevision}
+	if !destination.valid() || (destination.supplied() && (req.MediaType != "movie" || strings.TrimSpace(req.InstanceID) == "")) {
+		return nil, errInvalidDestination
+	}
 	if req.RequestMode != "" && req.RequestMode != RequestModeMissing && req.RequestMode != RequestModeLibraryCopy {
 		return nil, errors.New("request_mode must be missing or library_copy")
 	}
@@ -1238,7 +1250,7 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 		serviceType := "radarr"
 		var instanceID string
 		if resolved.mediaType == "movie" {
-			_, instanceID, err = s.resolveRadarr(userID, resolved.instanceID)
+			instanceID, err = s.destinationMovieInstance(userID, resolved.instanceID)
 		} else {
 			serviceType = "sonarr"
 			_, instanceID, err = s.resolveSonarr(userID, resolved.instanceID)
@@ -1303,7 +1315,7 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 		return s.createTVRequest(resolved, eff.RequiresApproval, req.QualityProfileID, eff.AllowQualityChoice)
 	}
 
-	return s.createMovieRequest(resolved, eff.RequiresApproval, req.QualityProfileID, eff.AllowQualityChoice)
+	return s.createMovieRequest(resolved, eff.RequiresApproval, req.QualityProfileID, eff.AllowQualityChoice, destination)
 }
 
 // createPending records a request awaiting admin approval without touching the
@@ -1509,7 +1521,7 @@ func (zeroRowsResult) RowsAffected() (int64, error) { return 0, nil }
 func (s *Service) addToArr(r *resolvedRequest) (status string, title string, err error) {
 	switch r.mediaType {
 	case "movie":
-		status, title, err = s.addMovie(r)
+		return "", "", errors.New("movie delivery requires a saved dispatch")
 	case "tv":
 		status, title, err = s.addSeries(r)
 	case "book":
@@ -2232,28 +2244,9 @@ func (s *Service) addChaptarrBookRecord(client *chaptarr.Client, match *chaptarr
 	return book, nil
 }
 
-func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
-	// A stored/selected library resolves under the acting authority (the
-	// approving admin on replay), so a later requester-grant change cannot
-	// reroute or strand it. A row with no stamped instance (legacy pending)
-	// resolves the requester's own effective default — exactly what its
-	// approval would have done when the row was written.
-	resolveAs := r.userID
-	if r.instanceID != "" && r.actorID != 0 {
-		resolveAs = r.actorID
-	}
-	radarrClient, instanceID, err := s.resolveRadarr(resolveAs, r.instanceID)
-	if err != nil {
-		return "", "", err
-	}
-	if radarrClient == nil {
-		return "", "", fmt.Errorf("radarr is not configured")
-	}
-	r.instanceID = instanceID
-
-	existing, err := radarrClient.GetMovieByTMDB(r.tmdbID)
-	if err != nil {
-		return "", "", fmt.Errorf("check existing movie state: %w", err)
+func (s *Service) addMovie(r *resolvedRequest, radarrClient *radarr.Client, existing *radarr.MovieLocation) (string, string, error) {
+	if r.beforeMovieMutation == nil || r.movieDestination == nil {
+		return "", "", errDestinationMissing
 	}
 	if existing != nil && existing.HasFile {
 		return StatusAvailable, existing.Title, nil
@@ -2262,7 +2255,7 @@ func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
 		return StatusRequested, existing.Title, nil
 	}
 	if existing != nil {
-		return s.reviveMovie(r, radarrClient, existing)
+		return s.reviveMovie(r, radarrClient, &existing.Movie)
 	}
 
 	policy, err := radarrProfilePolicies.read(s.db, r.userID, r.instanceID)
@@ -2288,60 +2281,48 @@ func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
 		}
 		profileID = profiles[0].ID
 	}
-	var guardErr error
-	if r.beforeMovieMutation != nil {
-		liveClient := radarrClient
-		radarrClient = radarrClient.WithMutationGuard(func() error {
-			guardErr = r.beforeMovieMutation(func() error {
-				if !strict {
-					return nil
-				}
-				profiles, err := readLiveMovieProfiles(liveClient)
-				if err != nil {
-					return err
-				}
-				if policy.validate(profiles, r.qualityProfileID) != nil {
-					return errProfileNotAllowed
-				}
-				return policy.validate(profiles, profileID)
-			}, func(current qualityProfilePolicy) error {
-				if !current.allows(profileID) || !current.allows(r.qualityProfileID) {
-					return errProfileNotAllowed
-				}
-				if len(current) != 0 && len(policy) == 0 {
-					// This attempt didn't validate the saved ID against live Radarr.
-					return errProfilePolicyChanged
-				}
-				return nil
-			})
-			return guardErr
-		})
-	}
-
 	lookup, err := radarrClient.LookupByTMDB(r.tmdbID)
-	if err != nil {
-		return "", "", fmt.Errorf("movie lookup failed: %w", err)
+	if err != nil || lookup.TmdbID != r.tmdbID {
+		return "", "", errDestinationUnreadable
 	}
-
-	folders, err := radarrClient.GetRootFolders()
-	if err != nil {
-		return "", "", fmt.Errorf("load root folders: %w", err)
-	}
-	if len(folders) == 0 {
-		return "", "", fmt.Errorf("no root folders available")
-	}
-
 	addReq := &radarr.AddMovieRequest{
 		Title:            lookup.Title,
 		TmdbID:           lookup.TmdbID,
 		Year:             lookup.Year,
 		QualityProfileID: profileID,
-		RootFolderPath:   folders[0].Path,
+		RootFolderPath:   r.movieDestination.Effective.Path,
 		Monitored:        true,
 	}
 	addReq.AddOptions.SearchForMovie = true
 
-	if err := radarrClient.AddMovie(addReq); err != nil {
+	var guardErr error
+	guarded := radarrClient.WithMutationGuard(func() error {
+		guardErr = r.beforeMovieMutation(addReq.RootFolderPath, func() error {
+			if !strict {
+				return nil
+			}
+			profiles, err := readLiveMovieProfiles(radarrClient)
+			if err != nil {
+				return err
+			}
+			if policy.validate(profiles, r.qualityProfileID) != nil {
+				return errProfileNotAllowed
+			}
+			return policy.validate(profiles, profileID)
+		}, func(current qualityProfilePolicy) error {
+			if !current.allows(profileID) || !current.allows(r.qualityProfileID) {
+				return errProfileNotAllowed
+			}
+			if len(current) != 0 && len(policy) == 0 {
+				// This attempt didn't validate the saved ID against live Radarr.
+				return errProfilePolicyChanged
+			}
+			return nil
+		})
+		return guardErr
+	})
+
+	if err := guarded.AddMovie(addReq); err != nil {
 		if guardErr != nil {
 			return "", "", guardErr
 		}
@@ -4035,6 +4016,13 @@ func (s *Service) scanPending(parked bool) ([]PendingRequest, error) {
 	for i := range out {
 		out[i].RequestMode, out[i].SourceSeasons = savedMediaIntent(s.db, out[i].ID)
 		out[i].RequestScope = savedTVScope(s.db, out[i].ID)
+		if out[i].MediaType == "movie" {
+			saved, err := loadDestination(s.db, out[i].ID)
+			if err != nil && !errors.Is(err, errDestinationMissing) {
+				return nil, err
+			}
+			out[i].OriginalDestination, out[i].EffectiveDestination = destinationSummaries(saved)
+		}
 		if !parked && (out[i].MediaType == "movie" || out[i].MediaType == "tv") {
 			s.attachPendingDelivery(&out[i])
 		}
@@ -4106,6 +4094,9 @@ func (s *Service) ApproveRequest(adminID, requestID int64, override *DecisionOve
 	r, status, err := s.loadRequest(requestID)
 	if err != nil {
 		return nil, err
+	}
+	if override != nil && (!override.destinationSelection.valid() || (override.destinationSelection.supplied() && r.mediaType != "movie")) {
+		return nil, errInvalidDestination
 	}
 	if status == StatusPending {
 		if r.instanceID == "" {
@@ -5105,7 +5096,7 @@ func (s *Service) DenyRequest(adminID, requestID int64, reason string) error {
 // explicit instanceID scopes the profiles to that library (profiles live
 // inside an instance, so a selection on one library must never offer a
 // sibling's profile ids); empty resolves the user's effective default.
-func (s *Service) GetRequestOptions(userID int64, isAdmin bool, mediaType, instanceID string) (*RequestOptions, error) {
+func (s *Service) GetRequestOptions(userID int64, isAdmin bool, mediaType, instanceID string, titleID ...int) (*RequestOptions, error) {
 	role, err := requestquota.Role(s.db, userID)
 	if err != nil {
 		return nil, err
@@ -5128,12 +5119,25 @@ func (s *Service) GetRequestOptions(userID int64, isAdmin bool, mediaType, insta
 	if mediaType == "tv" {
 		return opts, s.fillTVRequestOptions(opts, userID, instanceID)
 	}
+	withDestination := mediaType == "movie" && len(titleID) > 0 && titleID[0] > 0
+	if withDestination {
+		instanceID, err = s.destinationMovieInstance(userID, instanceID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if opts.CanChooseQuality {
 		profiles, err := s.movieProfilesForInstance(userID, instanceID)
 		if err != nil {
 			return nil, err
 		}
 		opts.QualityProfiles = profiles
+	}
+	if withDestination {
+		opts.DestinationOptions, err = s.movieRequestOptions(userID, instanceID, titleID[0])
+		if err != nil {
+			return nil, err
+		}
 	}
 	return opts, nil
 }
@@ -5196,9 +5200,10 @@ func (s *Service) movieProfilesForInstance(userID int64, instanceID string) ([]Q
 // for the admin settings editor.
 func (s *Service) GetAdminSettings() *AdminSettingsView {
 	return &AdminSettingsView{
-		Settings:       s.GetGlobalSettings(),
-		RadarrProfiles: s.globalQualityProfiles("movie"),
-		SonarrProfiles: s.globalQualityProfiles("tv"),
+		Settings:                  s.GetGlobalSettings(),
+		RadarrProfiles:            s.globalQualityProfiles("movie"),
+		SonarrProfiles:            s.globalQualityProfiles("tv"),
+		RadarrRequestDestinations: true,
 	}
 }
 

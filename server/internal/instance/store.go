@@ -423,6 +423,11 @@ func (s *Store) Update(inst *Instance) error {
 	// membership: the same record ids mean different media there, so the next
 	// poll must re-seed rather than diff against the old server's queue.
 	if oldURL != inst.URL {
+		if inst.ServiceType == "radarr" || inst.ServiceType == "sonarr" {
+			if _, err := tx.Exec(`UPDATE service_instances SET destination_generation=destination_generation+1 WHERE id=?`, inst.ID); err != nil {
+				return fmt.Errorf("invalidate request destinations: %w", err)
+			}
+		}
 		if _, err := tx.Exec("DELETE FROM arr_queue_witness WHERE instance_id = ?", inst.ID); err != nil {
 			return fmt.Errorf("clear instance queue witness: %w", err)
 		}

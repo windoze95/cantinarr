@@ -312,18 +312,9 @@ func (c *Client) DeleteMovieFile(id int) error {
 }
 
 func (c *Client) GetMovieByTMDB(tmdbID int) (*Movie, error) {
-	resp, err := c.doRequest("GET", fmt.Sprintf("/api/v3/movie?tmdbId=%d", tmdbID))
-	if err != nil {
-		return nil, fmt.Errorf("radarr get movie: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("radarr GET /api/v3/movie returned status %d", resp.StatusCode)
-	}
-
 	var movies []Movie
-	if err := decodeResponse(resp, &movies); err != nil {
-		return nil, fmt.Errorf("decode radarr movie: %w", err)
+	if err := c.moviesByTMDB(tmdbID, &movies); err != nil {
+		return nil, err
 	}
 	for _, movie := range movies {
 		if movie.TmdbID == tmdbID {
@@ -331,6 +322,45 @@ func (c *Client) GetMovieByTMDB(tmdbID int) (*Movie, error) {
 		}
 	}
 	return nil, nil
+}
+
+// MovieLocation is the server-side projection used to reconcile a possible
+// add. Keep the filesystem path out of the general movie projection.
+type MovieLocation struct {
+	Movie
+	Path string `json:"path"`
+}
+
+// GetVerifiedMovieByTMDB distinguishes verified absence from an ambiguous
+// response before a request can add or monitor a movie.
+func (c *Client) GetVerifiedMovieByTMDB(tmdbID int) (*MovieLocation, error) {
+	var movies []MovieLocation
+	if err := c.moviesByTMDB(tmdbID, &movies); err != nil {
+		return nil, err
+	}
+	if movies == nil || len(movies) > 1 || (len(movies) == 1 && (movies[0].TmdbID != tmdbID || movies[0].ID <= 0)) {
+		return nil, fmt.Errorf("library returned an unverified movie identity")
+	}
+	if len(movies) == 0 {
+		return nil, nil
+	}
+	return &movies[0], nil
+}
+
+func (c *Client) moviesByTMDB(tmdbID int, out any) error {
+	resp, err := c.doRequest("GET", fmt.Sprintf("/api/v3/movie?tmdbId=%d", tmdbID))
+	if err != nil {
+		return fmt.Errorf("radarr get movie: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("radarr GET /api/v3/movie returned status %d", resp.StatusCode)
+	}
+
+	if err := decodeResponse(resp, out); err != nil {
+		return fmt.Errorf("decode radarr movie: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) GetQualityProfiles() ([]QualityProfile, error) {
@@ -460,9 +490,24 @@ func (c *Client) GetRootFolders() ([]RootFolder, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("radarr GET /api/v3/rootfolder returned status %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxJSONResponseBytes {
+		return nil, errResponseTooLarge
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: maxJSONResponseBytes + 1}
+	decoder := json.NewDecoder(limited)
 	var folders []RootFolder
-	if err := decodeResponse(resp, &folders); err != nil {
+	if err := decoder.Decode(&folders); err != nil {
 		return nil, fmt.Errorf("decode root folders: %w", err)
+	}
+	err = decoder.Decode(new(json.RawMessage))
+	if limited.N == 0 {
+		return nil, errResponseTooLarge
+	}
+	if err != io.EOF {
+		return nil, fmt.Errorf("invalid trailing data in root folders")
 	}
 	return folders, nil
 }

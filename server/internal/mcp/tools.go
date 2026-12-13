@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -212,16 +213,19 @@ var toolDefinitions = []Tool{
 		InputSchema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
+				"tmdb_id": map[string]interface{}{"type": "integer", "minimum": 1, "description": "New movie destination options for this TMDB title and selected library."},
 				"preview": map[string]interface{}{"type": "object", "description": "Optional selected request to price without reservation. Uses this call's media_type and default instance_id.", "properties": map[string]interface{}{
-					"tmdb_id":      map[string]interface{}{"type": "integer"},
-					"title":        map[string]interface{}{"type": "string"},
-					"foreign_id":   map[string]interface{}{"type": "string"},
-					"book_format":  map[string]interface{}{"type": "string", "enum": []string{"ebook", "audiobook", "both"}},
-					"season_scope": map[string]interface{}{"type": "string", "enum": []string{"all", "first", "latest", "pilot"}},
-					"seasons":      map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "integer", "minimum": 1}},
-					"instance_id":  map[string]interface{}{"type": "string"},
-					"search_term":  map[string]interface{}{"type": "string"},
-					"catalog_ref":  map[string]interface{}{"type": "object", "properties": map[string]interface{}{"provider": map[string]interface{}{"type": "string", "enum": []string{"musicbrainz", "musicbrainz_release"}}, "id": map[string]interface{}{"type": "string"}}, "required": []string{"provider", "id"}},
+					"destination_key":      map[string]interface{}{"type": "string"},
+					"destination_revision": map[string]interface{}{"type": "string"},
+					"tmdb_id":              map[string]interface{}{"type": "integer"},
+					"title":                map[string]interface{}{"type": "string"},
+					"foreign_id":           map[string]interface{}{"type": "string"},
+					"book_format":          map[string]interface{}{"type": "string", "enum": []string{"ebook", "audiobook", "both"}},
+					"season_scope":         map[string]interface{}{"type": "string", "enum": []string{"all", "first", "latest", "pilot"}},
+					"seasons":              map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "integer", "minimum": 1}},
+					"instance_id":          map[string]interface{}{"type": "string"},
+					"search_term":          map[string]interface{}{"type": "string"},
+					"catalog_ref":          map[string]interface{}{"type": "object", "properties": map[string]interface{}{"provider": map[string]interface{}{"type": "string", "enum": []string{"musicbrainz", "musicbrainz_release"}}, "id": map[string]interface{}{"type": "string"}}, "required": []string{"provider", "id"}},
 				}},
 				"media_type": map[string]interface{}{
 					"type":        "string",
@@ -279,6 +283,8 @@ var toolDefinitions = []Tool{
 					"minimum":     1,
 					"description": "Optional Radarr/Sonarr quality profile ID (movie/tv only). Honored only when the requester is allowed to choose quality; otherwise their configured default is used.",
 				},
+				"destination_key":      map[string]interface{}{"type": "string", "description": "New movie only. Use the key the user chose from get_request_options for this title and instance. Omit for the permitted default."},
+				"destination_revision": map[string]interface{}{"type": "string", "description": "The revision from get_request_options. Required with a destination key; use the same instance_id."},
 				"instance_id": map[string]interface{}{
 					"type":        "string",
 					"description": "Optional library instance to request on, from get_request_options' libraries — e.g. an HD vs 4K split. Only libraries granted to the user are accepted. Omit for their default library.",
@@ -950,27 +956,32 @@ func (s *ToolServer) checkRequestStatus(input json.RawMessage, userID int64) (*T
 
 func (s *ToolServer) getRequestOptions(input json.RawMessage, userID int64, role string) (*ToolResult, error) {
 	var params struct {
-		MediaType  string                 `json:"media_type"`
-		InstanceID string                 `json:"instance_id"`
-		Preview    *request.CreateRequest `json:"preview"`
+		MediaType  string          `json:"media_type"`
+		InstanceID string          `json:"instance_id"`
+		TmdbID     int             `json:"tmdb_id"`
+		Preview    json.RawMessage `json:"preview"`
 	}
-	if err := json.Unmarshal(input, &params); err != nil {
+	if err := request.DecodeDestinationBody(bytes.NewReader(input), &params, false, false); err != nil {
 		return nil, fmt.Errorf("parse input: %w", err)
 	}
 	if params.MediaType != "movie" && params.MediaType != "tv" && params.MediaType != "book" && params.MediaType != "music" {
 		return &ToolResult{Text: "Request options require media_type movie, tv, book, or music."}, nil
 	}
-	opts, err := s.request.GetRequestOptions(userID, auth.HasPermission(role, auth.PermissionAdmin), params.MediaType, params.InstanceID)
+	opts, err := s.request.GetRequestOptions(userID, auth.HasPermission(role, auth.PermissionAdmin), params.MediaType, params.InstanceID, params.TmdbID)
 	if err != nil {
 		return nil, err
 	}
 	var preview *requestquota.Preview
-	if params.Preview != nil {
-		params.Preview.MediaType = params.MediaType
-		if params.Preview.InstanceID == "" {
-			params.Preview.InstanceID = params.InstanceID
+	if params.Preview != nil && !bytes.Equal(params.Preview, []byte("null")) {
+		var selection request.CreateRequest
+		if err := request.DecodeDestinationBody(bytes.NewReader(params.Preview), &selection, true, false); err != nil {
+			return nil, fmt.Errorf("parse preview: %w", err)
 		}
-		preview, err = s.request.PreviewRequest(userID, params.Preview)
+		selection.MediaType = params.MediaType
+		if selection.InstanceID == "" {
+			selection.InstanceID = params.InstanceID
+		}
+		preview, err = s.request.PreviewRequest(userID, &selection)
 		if err != nil {
 			return nil, err
 		}
@@ -1047,23 +1058,28 @@ func (s *ToolServer) visibleLibraries(userID int64, mediaType string) []toolLibr
 
 func (s *ToolServer) requestMedia(input json.RawMessage, userID int64) (*ToolResult, error) {
 	var params struct {
-		RequestMode      string              `json:"request_mode"`
-		SeasonScope      string              `json:"season_scope"`
-		Seasons          []int               `json:"seasons"`
-		CatalogRef       *request.CatalogRef `json:"catalog_ref"`
-		RequestID        int64               `json:"request_id"`
-		Action           string              `json:"action"`
-		TmdbID           int                 `json:"tmdb_id"`
-		MediaType        string              `json:"media_type"`
-		ForeignID        string              `json:"foreign_id"`
-		BookFormat       string              `json:"book_format"`
-		Title            string              `json:"title"`
-		SearchTerm       string              `json:"search_term"`
-		QualityProfileID int                 `json:"quality_profile_id"`
-		InstanceID       string              `json:"instance_id"`
+		RequestMode         string              `json:"request_mode"`
+		SeasonScope         string              `json:"season_scope"`
+		Seasons             []int               `json:"seasons"`
+		CatalogRef          *request.CatalogRef `json:"catalog_ref"`
+		RequestID           int64               `json:"request_id"`
+		Action              string              `json:"action"`
+		TmdbID              int                 `json:"tmdb_id"`
+		MediaType           string              `json:"media_type"`
+		ForeignID           string              `json:"foreign_id"`
+		BookFormat          string              `json:"book_format"`
+		Title               string              `json:"title"`
+		SearchTerm          string              `json:"search_term"`
+		QualityProfileID    int                 `json:"quality_profile_id"`
+		InstanceID          string              `json:"instance_id"`
+		DestinationKey      string              `json:"destination_key"`
+		DestinationRevision string              `json:"destination_revision"`
 	}
-	if err := json.Unmarshal(input, &params); err != nil {
+	if err := request.DecodeDestinationBody(bytes.NewReader(input), &params, true, false); err != nil {
 		return nil, fmt.Errorf("parse input: %w", err)
+	}
+	if params.Action != "" && (params.DestinationKey != "" || params.DestinationRevision != "") {
+		return nil, errors.New("a saved delivery action cannot change its destination")
 	}
 	if params.Action == "confirm" || (params.Action == "" && params.MediaType == "book" && params.CatalogRef != nil) {
 		return retiredBookCatalogResult(), nil
@@ -1099,18 +1115,20 @@ func (s *ToolServer) requestMedia(input json.RawMessage, userID int64) (*ToolRes
 	// The request service authorizes the selection; a library outside the
 	// user's granted set comes back as the benign "Request failed" text.
 	resp, err := s.request.CreateMediaRequest(userID, &request.CreateRequest{
-		RequestMode:      params.RequestMode,
-		SeasonScope:      params.SeasonScope,
-		Seasons:          params.Seasons,
-		CatalogRef:       params.CatalogRef,
-		TmdbID:           params.TmdbID,
-		MediaType:        params.MediaType,
-		ForeignID:        params.ForeignID,
-		BookFormat:       params.BookFormat,
-		Title:            params.Title,
-		SearchTerm:       params.SearchTerm,
-		QualityProfileID: params.QualityProfileID,
-		InstanceID:       params.InstanceID,
+		RequestMode:         params.RequestMode,
+		SeasonScope:         params.SeasonScope,
+		Seasons:             params.Seasons,
+		CatalogRef:          params.CatalogRef,
+		TmdbID:              params.TmdbID,
+		MediaType:           params.MediaType,
+		ForeignID:           params.ForeignID,
+		BookFormat:          params.BookFormat,
+		Title:               params.Title,
+		SearchTerm:          params.SearchTerm,
+		QualityProfileID:    params.QualityProfileID,
+		InstanceID:          params.InstanceID,
+		DestinationKey:      params.DestinationKey,
+		DestinationRevision: params.DestinationRevision,
 	})
 	if err != nil {
 		var exceeded *requestquota.Exceeded

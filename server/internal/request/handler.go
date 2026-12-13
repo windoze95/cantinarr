@@ -35,7 +35,10 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		BookEdition json.RawMessage `json:"book_edition"`
 		ChoiceKey   json.RawMessage `json:"key"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+	if err := DecodeDestinationBody(http.MaxBytesReader(w, r.Body, 64<<10), &req, true, false); err != nil {
+		if writeDestinationError(w, err) {
+			return
+		}
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
@@ -100,7 +103,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := h.service.CreateMediaRequest(claims.UserID, &req.CreateRequest)
 	if err != nil {
-		if writeQuotaError(w, err) {
+		if writeQuotaError(w, err) || writeDestinationError(w, err) {
 			return
 		}
 		// Service errors are host-free by construction, so the one line that
@@ -443,6 +446,10 @@ func (h *Handler) GetMusicArtist(w http.ResponseWriter, r *http.Request) {
 }
 
 func requestErrorStatus(err error) int {
+	var dest *destinationError
+	if errors.As(err, &dest) {
+		return dest.status
+	}
 	var tvError *tvMatchError
 	if errors.As(err, &tvError) {
 		if tvError.code == "tv_metadata_unavailable" {
@@ -513,8 +520,20 @@ func (h *Handler) Options(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isAdmin := auth.HasPermission(claims.Role, auth.PermissionAdmin)
-	opts, err := h.service.GetRequestOptions(claims.UserID, isAdmin, mediaType, r.URL.Query().Get("instance_id"))
+	var titleID int
+	if raw := r.URL.Query().Get("tmdb_id"); raw != "" {
+		var err error
+		titleID, err = strconv.Atoi(raw)
+		if err != nil || titleID < 1 {
+			writeDestinationError(w, errInvalidDestination)
+			return
+		}
+	}
+	opts, err := h.service.GetRequestOptions(claims.UserID, isAdmin, mediaType, r.URL.Query().Get("instance_id"), titleID)
 	if err != nil {
+		if writeDestinationError(w, err) {
+			return
+		}
 		writeJSON(w, requestErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
@@ -563,13 +582,16 @@ func (h *Handler) Approve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var override DecisionOverride
-	if err := decodeOptional(r, &override); err != nil {
+	if err := DecodeDestinationBody(http.MaxBytesReader(w, r.Body, 64<<10), &override, true, true); err != nil {
+		if writeDestinationError(w, err) {
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
 	resp, err := h.service.ApproveRequest(claims.UserID, id, &override)
 	if err != nil {
-		if writeQuotaError(w, err) {
+		if writeQuotaError(w, err) || writeDestinationError(w, err) {
 			return
 		}
 		if errors.Is(err, bookdiscovery.ErrRetired) {
@@ -577,7 +599,11 @@ func (h *Handler) Approve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("request: approve request %d failed: %v", id, err)
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrArrInstanceForbidden) || errors.Is(err, ErrTVMatchAdmin) || errors.Is(err, ErrTitleNotAvailable) || errors.Is(err, ErrContentPolicyUnavailable) {
+			status = requestErrorStatus(err)
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -668,7 +694,8 @@ func (h *Handler) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 		UserSettingsDTO
 		RadarrProfileRestrictions bool `json:"radarr_profile_restrictions"`
 		SonarrProfileRestrictions bool `json:"sonarr_profile_restrictions"`
-	}{dto, true, true})
+		RadarrRequestDestinations bool `json:"radarr_request_destinations"`
+	}{dto, true, true, true})
 }
 
 func (h *Handler) GetMovieProfileSettings(w http.ResponseWriter, r *http.Request) {
@@ -817,7 +844,10 @@ func (h *Handler) UpdateDelivery(w http.ResponseWriter, r *http.Request) {
 		Format    string `json:"book_format"`
 		ForeignID string `json:"foreign_id"`
 	}
-	if json.NewDecoder(r.Body).Decode(&body) != nil {
+	if err := DecodeDestinationBody(http.MaxBytesReader(w, r.Body, 64<<10), &body, false, false); err != nil {
+		if writeDestinationError(w, err) {
+			return
+		}
 		writeJSON(w, 400, map[string]string{"error": "invalid delivery action"})
 		return
 	}
@@ -827,6 +857,13 @@ func (h *Handler) UpdateDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if writeDestinationError(w, err) {
+			return
+		}
+		if errors.Is(err, ErrArrInstanceForbidden) || errors.Is(err, ErrTVMatchAdmin) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}

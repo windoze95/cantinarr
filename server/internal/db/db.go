@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS request_log (
     quality_profile_id INTEGER,
     movie_profile_pinned INTEGER NOT NULL DEFAULT 0,
     tv_profile_pinned INTEGER NOT NULL DEFAULT 0,
+    destination_pinned INTEGER NOT NULL DEFAULT 0,
     book_format TEXT,
     book_record_id INTEGER,
     search_term TEXT,
@@ -345,6 +346,7 @@ CREATE TABLE IF NOT EXISTS service_instances (
     service_type TEXT NOT NULL,
     name TEXT NOT NULL,
     url TEXT NOT NULL,
+    destination_generation INTEGER NOT NULL DEFAULT 0,
     api_key TEXT NOT NULL,
     username TEXT NOT NULL DEFAULT '',
     password TEXT NOT NULL DEFAULT '',
@@ -1167,6 +1169,30 @@ CREATE TABLE IF NOT EXISTS user_sonarr_request_profiles (
 );
 `
 
+const requestDestinationSQL = `
+CREATE TABLE IF NOT EXISTS instance_request_destinations (
+    instance_id TEXT PRIMARY KEY REFERENCES service_instances(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    root TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_request_destinations (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    destination_scope TEXT NOT NULL CHECK(destination_scope IN ('default_only','all','restricted')),
+    allow_choice INTEGER NOT NULL CHECK(allow_choice IN (0,1)),
+    allowed_roots TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY(user_id, instance_id)
+);
+
+CREATE TABLE IF NOT EXISTS request_destinations (
+    request_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
+    snapshot TEXT NOT NULL
+);
+`
+
 type schemaMigration struct {
 	alter    string
 	backfill []string
@@ -1448,6 +1474,8 @@ func Open(dbPath string) (*sql.DB, error) {
 		// Fresh request_log already has these; older databases still need them.
 		{alter: "ALTER TABLE request_log ADD COLUMN movie_profile_pinned INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE request_log ADD COLUMN tv_profile_pinned INTEGER NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE request_log ADD COLUMN destination_pinned INTEGER NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE service_instances ADD COLUMN destination_generation INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		if err := applySchemaMigration(db, m); err != nil {
@@ -1458,6 +1486,10 @@ func Open(dbPath string) (*sql.DB, error) {
 	if _, err := db.Exec(requestProfilePolicySQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create request profile policy tables: %w", err)
+	}
+	if _, err := db.Exec(requestDestinationSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create request destination tables: %w", err)
 	}
 	// Repairs awaiting an end-user verdict now belong to the admin queue.
 	// Reassign legacy open waits without closing them or replaying a push.

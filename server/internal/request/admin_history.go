@@ -3,6 +3,7 @@ package request
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -36,27 +37,29 @@ type HistoryRequester struct {
 }
 
 type AdminHistoryItem struct {
-	RequestScope     *TVEpisodeScope     `json:"request_scope,omitempty"`
-	RequestMode      string              `json:"request_mode,omitempty"`
-	SourceSeasons    []int               `json:"source_seasons,omitempty"`
-	ID               int64               `json:"id"`
-	TmdbID           int                 `json:"tmdb_id"`
-	ForeignID        string              `json:"foreign_id,omitempty"`
-	CatalogProvider  string              `json:"catalog_provider,omitempty"`
-	MediaType        string              `json:"media_type"`
-	Title            string              `json:"title"`
-	PosterPath       string              `json:"poster_path,omitempty"`
-	InstanceID       string              `json:"instance_id,omitempty"`
-	InstanceName     string              `json:"instance_name,omitempty"`
-	SeasonScope      string              `json:"season_scope,omitempty"`
-	BookFormat       string              `json:"book_format,omitempty"`
-	Decision         string              `json:"decision"`
-	DecidedBy        string              `json:"decided_by,omitempty"`
-	DecidedAt        *time.Time          `json:"decided_at,omitempty"`
-	DenyReason       string              `json:"deny_reason,omitempty"`
-	RequestedAt      time.Time           `json:"requested_at"`
-	Requesters       []HistoryRequester  `json:"requesters"`
-	RequesterTagging *RequesterTagStatus `json:"requester_tagging,omitempty"`
+	OriginalDestination  *DestinationSummary `json:"original_destination,omitempty"`
+	EffectiveDestination *DestinationSummary `json:"effective_destination,omitempty"`
+	RequestScope         *TVEpisodeScope     `json:"request_scope,omitempty"`
+	RequestMode          string              `json:"request_mode,omitempty"`
+	SourceSeasons        []int               `json:"source_seasons,omitempty"`
+	ID                   int64               `json:"id"`
+	TmdbID               int                 `json:"tmdb_id"`
+	ForeignID            string              `json:"foreign_id,omitempty"`
+	CatalogProvider      string              `json:"catalog_provider,omitempty"`
+	MediaType            string              `json:"media_type"`
+	Title                string              `json:"title"`
+	PosterPath           string              `json:"poster_path,omitempty"`
+	InstanceID           string              `json:"instance_id,omitempty"`
+	InstanceName         string              `json:"instance_name,omitempty"`
+	SeasonScope          string              `json:"season_scope,omitempty"`
+	BookFormat           string              `json:"book_format,omitempty"`
+	Decision             string              `json:"decision"`
+	DecidedBy            string              `json:"decided_by,omitempty"`
+	DecidedAt            *time.Time          `json:"decided_at,omitempty"`
+	DenyReason           string              `json:"deny_reason,omitempty"`
+	RequestedAt          time.Time           `json:"requested_at"`
+	Requesters           []HistoryRequester  `json:"requesters"`
+	RequesterTagging     *RequesterTagStatus `json:"requester_tagging,omitempty"`
 }
 
 type AdminHistoryPage struct {
@@ -196,6 +199,13 @@ func (s *Service) adminHistory(ctx context.Context, f adminHistoryFilter) (*Admi
 		item := &page.Requests[i]
 		item.RequestMode, item.SourceSeasons = savedMediaIntent(tx, item.ID)
 		item.RequestScope = savedTVScope(tx, item.ID)
+		if item.MediaType == "movie" {
+			saved, err := loadDestination(tx, item.ID)
+			if err != nil && !errors.Is(err, errDestinationMissing) {
+				return nil, err
+			}
+			item.OriginalDestination, item.EffectiveDestination = destinationSummaries(saved)
+		}
 		item.RequesterTagging, err = loadRequesterTagStatus(ctx, tx, item.ID)
 		if err != nil {
 			return nil, err

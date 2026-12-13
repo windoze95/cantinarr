@@ -428,6 +428,7 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/requests/history", requestHandler.ListHistory)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/requests/{requestID}/tags/retry", requestHandler.RetryRequesterTag)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/requests/{id}/approve", requestHandler.Approve)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/requests/{id}/destinations", requestHandler.ReviewDestinations)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/requests/{id}/deny", requestHandler.Deny)
 			// "Try again" on a demoted author-import book request: resume the
 			// watch instead of deciding it.
@@ -439,6 +440,8 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-quotas", requestHandler.AdminQuotas)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/users/{userID}/request-quotas/reset", requestHandler.ResetQuotas)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/request-settings", requestHandler.UpdateSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/request-settings/{service}/{instanceID}/destinations", requestHandler.DestinationSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/request-settings/{service}/{instanceID}/destinations", requestHandler.DestinationSettings)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/tv-matches", requestHandler.ListTVMatches)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/tv-matches/candidates", requestHandler.TVMatchCandidates)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/tv-matches/{tmdb_id}", requestHandler.GetTVMatch)
@@ -452,6 +455,8 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings/radarr/{instanceID}/profiles", requestHandler.UpdateMovieProfileSettings)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings/sonarr/{instanceID}/profiles", requestHandler.GetTVProfileSettings)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings/sonarr/{instanceID}/profiles", requestHandler.UpdateTVProfileSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings/{service}/{instanceID}/destinations", requestHandler.DestinationSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings/{service}/{instanceID}/destinations", requestHandler.DestinationSettings)
 
 			// AI remediation: issue queue + dismissal + global settings (Wave 1).
 			r.With(auth.RequirePermission(auth.PermissionRemediationManage)).Get("/issues", remediationHandler.ListAdmin)
