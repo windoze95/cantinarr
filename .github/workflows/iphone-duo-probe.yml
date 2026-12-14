@@ -22,16 +22,23 @@ jobs:
           import re
           import subprocess
           import tempfile
+          import time
 
           def run(*args, required=True, show=True, timeout=30):
-              result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, timeout=timeout)
+              try:
+                  result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, timeout=timeout)
+              except subprocess.TimeoutExpired as error:
+                  print(f"$ {' '.join(args)} [timed out after {timeout}s]\n{error.stdout or ''}")
+                  if required:
+                      raise
+                  return ""
               print(f"$ {' '.join(args)} [exit {result.returncode}]")
               if show or result.returncode:
                   print(result.stdout)
               if required:
                   result.check_returncode()
-              return result.stdout.strip()
+              return result.stdout.strip() if result.returncode == 0 else ""
 
           def sim(*args, **kwargs):
               return run("xcrun", "simctl", *args, **kwargs)
@@ -79,17 +86,107 @@ jobs:
           if not any("XCUIHinge" in h.read_text(errors="replace") for h in headers):
               print("XCUIHinge was not found in the selected public headers (27.3 API to verify).")
 
-          print("GUI evidence (presence and session only):")
+          print("Device Hub GUI evidence:")
           run("stat", "-f", "%Su", "/dev/console", required=False)
           run("launchctl", "print", f"gui/{os.getuid()}", required=False, show=False)
-          apps = [developer / "Applications/Simulator.app"]
-          apps.extend(developer.parent.rglob("*Device*Hub*.app"))
-          for app in sorted(set(apps)):
-              print(f"{app}: {'present' if app.is_dir() else 'absent'}")
-          gui_apps = run("lsappinfo", "list", required=False, show=False)
-          print("\n".join(line for line in gui_apps.splitlines()
-                          if re.search(r"Simulator|Device\s*Hub|DeviceHub", line, re.I))
-                or "Simulator/Device Hub not observed in the GUI application list.")
+          workspace = tempfile.TemporaryDirectory()
+          scratch = Path(workspace.name)
+          hub = developer.parent / "Applications/DeviceHub.app"
+          ax_probe = scratch / "device-hub-ax"
+
+          def probe_hub(action="inspect"):
+              if not ax_probe.is_file():
+                  return ""
+              return run(str(ax_probe), str(hub), action, required=False, timeout=15)
+
+          if hub.is_dir():
+              run("open", "-a", str(hub), required=False)
+              source = scratch / "main.swift"
+              source.write_text(r'''
+          import AppKit
+          import ApplicationServices
+
+          let bundle = Bundle(path: CommandLine.arguments[1])
+          let command = CommandLine.arguments[2]
+          let trusted = AXIsProcessTrusted()
+          print("AXIsProcessTrusted=\(trusted) (no prompt requested)")
+          var app: NSRunningApplication?
+          for _ in 0..<20 {
+              if let id = bundle?.bundleIdentifier {
+                  app = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+                      .first(where: { $0.bundleURL?.resolvingSymlinksInPath() == bundle?.bundleURL.resolvingSymlinksInPath() })
+              }
+              if app != nil { break }
+              Thread.sleep(forTimeInterval: 0.25)
+          }
+          guard let app else { print("Selected Device Hub did not launch"); exit(0) }
+          print("Device Hub PID=\(app.processIdentifier)")
+          let root = AXUIElementCreateApplication(app.processIdentifier)
+          AXUIElementSetMessagingTimeout(root, 1)
+          func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
+              var value: CFTypeRef?
+              guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success
+              else { return nil }
+              return value as? T
+          }
+          var value: CFTypeRef?
+          let access = AXUIElementCopyAttributeValue(root, kAXWindowsAttribute as CFString, &value)
+          let windows = value as? [AXUIElement] ?? []
+          print("Device Hub AXWindows result=\(access.rawValue), count=\(windows.count)")
+          guard trusted, access == .success else { exit(0) }
+
+          let titles = ["unfold": ["Unfold", "Unfold Device", "Open Hinge"],
+                        "rotate": ["Rotate Left", "Rotate Right"],
+                        "fold": ["Fold", "Fold Device", "Close Hinge"]]
+          func controls(_ tree: AXUIElement) -> [(AXUIElement, String, [String])] {
+              var pending = [tree]
+              var result: [(AXUIElement, String, [String])] = []
+              while let node = pending.popLast(), result.count < 200 {
+                  let role: String = attribute(node, kAXRoleAttribute) ?? ""
+                  let title: String = attribute(node, kAXTitleAttribute) ?? ""
+                  let description: String = attribute(node, kAXDescriptionAttribute) ?? ""
+                  let label: String = attribute(node, kAXHelpAttribute) ?? ""
+                  result.append((node, role, [title, description, label]))
+                  pending.append(contentsOf: attribute(node, kAXChildrenAttribute) ?? [])
+              }
+              return result
+          }
+          let duo = windows.filter { (attribute($0, kAXTitleAttribute) as String?) == "iPhone Duo" }
+          let focus: AXUIElement? = attribute(root, kAXFocusedWindowAttribute)
+          let menu: AXUIElement? = attribute(root, kAXMenuBarAttribute)
+          let windowControls = (command == "inspect" ? windows : duo).flatMap(controls)
+          let menuControls = menu.map(controls) ?? []
+          for (_, role, labels) in windowControls + menuControls where
+              ["AXWindow", "AXButton", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXPopUpButton"].contains(role) {
+              print("AX \(role): \(labels.filter { !$0.isEmpty })")
+          }
+          guard let allowed = titles[command], duo.count == 1 else { exit(0) }
+          // Menu actions are only safe when they target the selected Duo window.
+          let menuTargetsDuo = focus.map { CFEqual($0, duo[0]) } ?? false
+          var matches = (windowControls + (menuTargetsDuo ? menuControls : [])).filter { node, role, labels in
+              guard ["AXButton", "AXMenuItem"].contains(role),
+                    labels.contains(where: allowed.contains),
+                    (attribute(node, kAXEnabledAttribute) as Bool?) == true else { return false }
+              var actions: CFArray?
+              return AXUIElementCopyActionNames(node, &actions) == .success
+                  && (actions as? [String])?.contains(kAXPressAction as String) == true
+          }
+          if command == "rotate", matches.contains(where: { $0.2.contains("Rotate Left") }) {
+              matches = matches.filter { $0.2.contains("Rotate Left") }
+          }
+          guard matches.count == 1 else {
+              print("No unique, enabled Duo \(command) control with AXPress: \(matches.count) matches")
+              exit(0)
+          }
+          let pressed = AXUIElementPerformAction(matches[0].0, kAXPressAction as CFString)
+          print("Duo \(command) AXPress result=\(pressed.rawValue)")
+          if pressed == .success { print("Duo action accepted: \(command)") }
+          ''')
+              run("xcrun", "--sdk", "macosx", "swiftc", str(source), "-o", str(ax_probe),
+                  required=False, timeout=60)
+              probe_hub()
+          else:
+              print(f"Missing {hub}")
 
           help_text = sim("help")
           extra_controls = re.compile(r"\b(hinge|fold|unfold|rotate|rotation|display|posture|device hub)\b", re.I)
@@ -121,28 +218,110 @@ jobs:
               raise SystemExit("No available iOS runtime advertises the exact Duo device type.")
           runtime = max(compatible, key=lambda item: tuple(map(int, item["version"].split("."))))
           print(f"Selected runtime: {runtime['identifier']} {runtime['version']} ({runtime['buildversion']})")
-          device = sim("create", f"Duo probe {os.environ['GITHUB_RUN_ID']}",
-                       device_type, runtime["identifier"])
+          def devices():
+              return json.loads(sim("list", "devices", "--json", show=False))["devices"]
+
+          provisioned = [item for item in devices().get(runtime["identifier"], [])
+                         if item.get("isAvailable") and item["name"] == "iPhone Duo"
+                         and item.get("deviceTypeIdentifier") == device_type
+                         and item["state"] in {"Shutdown", "Booted"}]
+          created = len(provisioned) != 1
+          device = (sim("create", f"Duo probe {os.environ['GITHUB_RUN_ID']}",
+                        device_type, runtime["identifier"])
+                    if created else provisioned[0]["udid"])
+          print(f"{'Created' if created else 'Using clean runner-provisioned'} Duo {device}")
+
+          def booted():
+              return [item["udid"] for group in devices().values()
+                      for item in group if item["state"] == "Booted"]
+
+          def jobs():
+              return sim("spawn", device, "launchctl", "list", show=False,
+                         required=False, timeout=8)
+
+          def ready():
+              try:
+                  status = sim("bootstatus", device, "-b", timeout=145)
+              except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                  return False
+              if re.search(r"Data Migration Failed", status, re.I):
+                  return False
+              for _ in range(5):
+                  if device in booted() and re.search(r"^\d+\s+.*\bcom\.apple\.SpringBoard\b", jobs(), re.M):
+                      return True
+                  time.sleep(2)
+              return False
+
+          settings = re.compile(r"^(\d+)\s+.*com\.apple\.Preferences(?:\s|\[|$)", re.M)
+
+          def capture(stage, pid):
+              if device not in booted() or settings.findall(jobs()) != [pid]:
+                  raise SystemExit(f"{stage}: Booted state or single Settings PID {pid} lost.")
+              print(f"{stage}: Booted, Settings PID={pid}")
+              screens = sim("io", device, "enumerate", required=False, timeout=15)
+              selectors = set(re.findall(r"\b(?:Internal|External)-\d+\b", screens))
+              selectors.update(re.findall(r"\b(?:Screen ID|screenID)\s*[:=]\s*(\d+)", screens, re.I))
+              selectors.update(re.findall(r"(?im)^\s*Screen\s+(\d+)\s*:", screens))
+              sizes = {}
+              for index, selector in enumerate(["default", *sorted(selectors)][:5]):
+                  image = scratch / f"screen-{index}.png"
+                  image.unlink(missing_ok=True)
+                  option = [] if selector == "default" else [f"--display={selector}"]
+                  sim("io", device, "screenshot", *option, str(image), required=False, timeout=12)
+                  if image.is_file():
+                      dimensions = run("sips", "-g", "pixelWidth", "-g", "pixelHeight", str(image),
+                                       required=False)
+                      pixels = tuple(map(int, re.findall(r"pixel(?:Width|Height):\s*(\d+)", dimensions)))
+                      if len(pixels) == 2:
+                          sizes[selector] = pixels
+              if settings.findall(jobs()) != [pid]:
+                  raise SystemExit(f"{stage}: Settings PID changed during display capture.")
+              print(f"{stage}: observed screenshot pixel sizes {sizes}")
+              if not sizes:
+                  raise SystemExit(f"{stage}: no display dimensions; see enumerate and screenshot diagnostics.")
+              # Multiple successful explicit captures do not identify the active display.
+              return sizes.get("default") or (next(iter(sizes.values())) if len(sizes) == 1 else None)
+
           try:
-              sim("bootstatus", device, "-b", timeout=240)
-              launched = sim("launch", device, "com.apple.Preferences")
+              if not ready():
+                  print("Duo not ready after bootstatus; retrying once with a shutdown/boot.")
+                  sim("shutdown", device, required=False, timeout=25)
+                  if not ready():
+                      raise SystemExit("Duo still not ready; Settings was not launched.")
+              print(f"Verified Booted and SpringBoard running: {device}")
+              if settings.findall(jobs()):
+                  raise SystemExit("Settings is already running; cannot establish a clean single launch.")
+              launched = sim("launch", device, "com.apple.Preferences", timeout=100)
               pid = re.search(r"com\.apple\.Preferences:\s*(\d+)", launched)
               if not pid:
                   raise SystemExit("Settings launch did not report its PID.")
-              sim("io", device, "enumerate", required=False)
-              with tempfile.TemporaryDirectory() as temp:
-                  image = str(Path(temp) / "display.png")
-                  sim("io", device, "screenshot", image)
-                  run("sips", "-g", "pixelWidth", "-g", "pixelHeight", image)
-              processes = sim("spawn", device, "launchctl", "list", show=False)
-              if not re.search(rf"^{pid[1]}\s+.*com\.apple\.Preferences(?:\s|\[|$)", processes, re.M):
-                  raise SystemExit(f"Settings PID {pid[1]} was not confirmed after capture.")
-              print(f"Settings PID {pid[1]} survived the baseline capture.")
-              print("Transition sequence unverified: this probe needs a documented unattended "
-                    "control for outer/inner posture and portrait/landscape rotation. "
-                    "See simctl help and public XCUIAutomation declarations above; "
-                    "an XCUI API needs a test host, and GUI presence alone does not drive it.")
+              outer = capture("Initial display", pid[1])
+              if booted() != [device] or not outer or len(outer) != 2 or outer[0] >= outer[1]:
+                  probe_hub()
+                  print("Transition unverified: need a single Booted Duo and unambiguous portrait baseline.")
+              else:
+                  dimensions = []
+                  for action, stage in [("unfold", "Inner portrait"), ("rotate", "Inner landscape"),
+                                        ("fold", "Outer return")]:
+                      if f"Duo action accepted: {action}" not in probe_hub(action):
+                          print(f"Transition unverified: no safe Device Hub {action} action completed.")
+                          break
+                      time.sleep(2)
+                      size = capture(stage, pid[1])
+                      if not size or len(size) != 2:
+                          print(f"Transition unverified: ambiguous display after {action}.")
+                          break
+                      dimensions.append(size)
+                      if ((action == "unfold" and (size == outer or size[0] >= size[1]))
+                              or (action == "rotate" and size != dimensions[0][::-1])
+                              or (action == "fold" and size != outer)):
+                          print(f"Transition unverified: unexpected display dimensions after {action}.")
+                          break
+                  else:
+                      print(f"Outer → inner portrait → inner landscape → outer observed with Settings PID {pid[1]}.")
           finally:
-              sim("shutdown", device, required=False)
-              sim("delete", device, required=False)
+              if created or provisioned[0]["state"] == "Shutdown":
+                  sim("shutdown", device, required=False)
+              if created:
+                  sim("delete", device, required=False)
           PY
