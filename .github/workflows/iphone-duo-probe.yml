@@ -1,4 +1,4 @@
-name: iPhone Duo simulator probe
+name: Xcode 27.1 iPhone Duo comparison
 
 on:
   push:
@@ -9,11 +9,14 @@ permissions: {}
 
 jobs:
   probe:
+    if: ${{ github.run_attempt == 1 && github.event.before == '9d7e175da2a2393c150684cf75a665b06e296009' && !github.event.forced }}
     runs-on: xcode-27
     timeout-minutes: 12
     steps:
-      - name: Inspect installed tools and boot a clean Duo
+      - name: Compare one ordinary iPhone and one iPhone Duo
         shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
         run: |
           python3 -u - <<'PY'
           import json
@@ -56,59 +59,47 @@ jobs:
           def sim(*args, **kwargs):
               return run("xcrun", "simctl", *args, **kwargs)
 
-          print(f"ref={os.environ['GITHUB_REF']} sha={os.environ['GITHUB_SHA']}")
-          run("sw_vers")
-          run("uname", "-m")
-          active = Path(run("xcode-select", "-p", required=False))
-          installed = set(Path("/Applications").glob("Xcode*.app/Contents/Developer"))
-          if active.is_dir() and active.parent.parent.suffix == ".app":
-              installed.add(active)
-          candidates = []
-          for developer in sorted(installed):
-              version = run("env", f"DEVELOPER_DIR={developer}", "xcodebuild",
-                            "-version", required=False)
-              match = re.search(r"^Xcode (\d+)\.(\d+)(?:\.(\d+))?$", version, re.M)
-              if match:
-                  number = tuple(int(part or 0) for part in match.groups())
-                  if number >= (27, 1, 0) and "Build version " in version:
-                      candidates.append((number, version.split("Build version ")[-1], developer, version))
-          if not candidates:
-              raise SystemExit("No installed Xcode >= 27.1 reports a version and build.")
-          _, _, developer, version = max(candidates)
-          os.environ["DEVELOPER_DIR"] = str(developer)
-          print(f"Selected {developer}\n{version}")
-          run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version")
-          run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-build-version")
-          sdk = Path(run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"))
-
-          platform = developer / "Platforms/iPhoneSimulator.platform"
-          roots = (platform / "Developer/Library", developer / "Library",
-                   sdk / "Developer/Library", sdk / "System/Library")
-          headers = sorted({header for root in roots
-                            for framework in ("XCUIAutomation", "XCTest")
-                            for header in (root / f"Frameworks/{framework}.framework/Headers").glob("*.h")})
-          print(f"Selected public header files found: {len(headers)}")
-          declarations = re.compile(r"\bXCUIHinge\w*|\bhinge\b|orientation|rotation|rotate", re.I)
-          for header in headers:
-              lines = header.read_text(errors="replace").splitlines()
-              matches = [i for i, line in enumerate(lines) if declarations.search(line)]
-              if matches:
-                  print(f"{header}:")
-                  for i in sorted({j for n in matches for j in range(max(0, n-1), min(len(lines), n+3))}):
-                      print(f"  {i+1}: {lines[i]}")
-          if not any("XCUIHinge" in h.read_text(errors="replace") for h in headers):
-              print("XCUIHinge was not found in the selected public headers (27.3 API to verify).")
-
-          deadline = time.monotonic() + 620
-          workspace = tempfile.TemporaryDirectory()
-          scratch = Path(workspace.name)
+          developer = Path("/Applications/Xcode_27.1.app/Contents/Developer")
           hub = developer.parent / "Applications/DeviceHub.app"
-          ax_probe = scratch / "device-hub-ax"
+          control = ("iPhone 17", "iPhone-17", "27.0", "24A434")
+          duo = ("iPhone Duo", "iPhone-Duo", "27.1", "24A94425")
+
+          def require_pair(pair, types, runtimes):
+              name, model, version, build = pair
+              type_id = f"com.apple.CoreSimulator.SimDeviceType.{model}"
+              runtime_id = f"com.apple.CoreSimulator.SimRuntime.iOS-{version.replace('.', '-')}"
+              matches = [runtime for runtime in runtimes if runtime.get("identifier") == runtime_id]
+              if len(matches) != 1:
+                  raise RuntimeError(f"Expected one live inventory entry for {runtime_id}; found {len(matches)}.")
+              runtime = matches[0]
+              print(f"{name}: {runtime_id} version={runtime.get('version')} "
+                    f"build={runtime.get('buildversion')} available={runtime.get('isAvailable')}")
+              if (runtime.get("isAvailable") is not True or runtime.get("version") != version
+                      or runtime.get("buildversion") != build):
+                  raise RuntimeError(f"Required available runtime {runtime_id} version {version} build {build}.")
+              if sum(item.get("identifier") == type_id and item.get("name") == name for item in types) != 1:
+                  raise RuntimeError(f"Missing exact device type {type_id} ({name}).")
+              if not any(item.get("identifier") == type_id for item in runtime.get("supportedDeviceTypes") or []):
+                  raise RuntimeError(f"{runtime_id} does not explicitly advertise {type_id}.")
+              print(f"Verified advertised pair: {type_id} / {runtime_id} ({build})")
+              return type_id, runtime_id
+
+          def preflight():
+              if os.environ.get("DEVELOPER_DIR") != str(developer) or not developer.is_dir():
+                  raise RuntimeError(f"Required installed developer directory: {developer}")
+              version = run("xcodebuild", "-version")
+              if version.splitlines() != ["Xcode 27.1", "Build version 27A9275"]:
+                  raise RuntimeError(f"Required Xcode 27.1 build 27A9275 at {developer}; got {version!r}.")
+              run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version")
+              run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-build-version")
+              types = json.loads(sim("list", "devicetypes", "--json", show=False))["devicetypes"]
+              runtimes = json.loads(sim("list", "runtimes", "--json", show=False))["runtimes"]
+              return require_pair(control, types, runtimes), require_pair(duo, types, runtimes)
 
           def host_processes():
               return run("ps", "-axww", "-o", "pid=,comm=", required=False, show=False, timeout=5).splitlines()
 
-          def probe_hub(action="inspect"):
+          def probe_hub(ax_probe, name, action="inspect"):
               if not ax_probe.is_file():
                   return ""
               executable = plistlib.loads((hub / "Contents/Info.plist").read_bytes())["CFBundleExecutable"]
@@ -122,16 +113,16 @@ jobs:
                           if command.name == executable and command.resolve() == expected:
                               pids.append(match[1])
                   if len(pids) == 1:
-                      return run(str(ax_probe), pids[0], action, required=False, timeout=18)
+                      return run(str(ax_probe), pids[0], action, name, required=False, timeout=15)
                   time.sleep(1)
               print(f"Device Hub AX inspection blocked: expected one live process for {expected}, got {pids}.")
               return ""
 
-          def inspect_hub():
-              print("Device Hub GUI evidence (after simulator boot/readiness attempt):")
+          def inspect_hub(scratch, name):
+              print("Device Hub GUI evidence (after successful Duo readiness):")
               if not hub.is_dir():
                   print(f"Missing {hub}")
-                  return
+                  return None
               run("stat", "-f", "%Su", "/dev/console", required=False, timeout=5)
               run("open", "-a", str(hub), required=False, timeout=12)
               source = scratch / "main.swift"
@@ -141,6 +132,7 @@ jobs:
           import Darwin
 
           let command = CommandLine.arguments[2]
+          let deviceName = CommandLine.arguments[3]
           let trusted = AXIsProcessTrusted()
           print("AXIsProcessTrusted=\(trusted) (no prompt requested)")
           guard let pid = Int32(CommandLine.arguments[1]), pid > 0, kill(pid, 0) == 0 else {
@@ -168,9 +160,9 @@ jobs:
           print("Device Hub AXWindows result=\(access.rawValue), count=\(windows.count)")
           guard trusted else { exit(0) }
 
-          let titles = ["unfold": ["Unfold", "Unfold Device", "Open Hinge"],
+          let titles = ["open": ["Unfold", "Unfold Device", "Open Hinge"],
                         "rotate": ["Rotate", "Rotate Left", "Rotate Right"],
-                        "fold": ["Fold", "Fold Device", "Close Hinge"]]
+                        "close": ["Fold", "Fold Device", "Close Hinge"]]
           func controls(_ tree: AXUIElement) -> [(AXUIElement, String, [String])] {
               var pending = [tree]
               var result: [(AXUIElement, String, [String])] = []
@@ -184,7 +176,7 @@ jobs:
               }
               return result
           }
-          let duo = windows.filter { (attribute($0, kAXTitleAttribute) as String?) == "iPhone Duo" }
+          let duo = windows.filter { (attribute($0, kAXTitleAttribute) as String?) == deviceName }
           let focus: AXUIElement? = attribute(root, kAXFocusedWindowAttribute)
           var menuValue: CFTypeRef?
           let menuAccess = AXUIElementCopyAttributeValue(root, kAXMenuBarAttribute as CFString, &menuValue)
@@ -196,11 +188,15 @@ jobs:
               ["AXWindow", "AXButton", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXPopUpButton"].contains(role) {
               print("AX \(role): \(labels.filter { !$0.isEmpty })")
           }
-          guard let allowed = titles[command], duo.count == 1 else { exit(0) }
+          guard let allowed = titles[command] else { exit(0) }
+          guard duo.count == 1 else {
+              print("Expected one Device Hub AX window titled \(deviceName); found \(duo.count)")
+              exit(0)
+          }
           // Menu actions are only safe when they target the selected Duo window.
           let menuTargetsDuo = focus.map { CFEqual($0, duo[0]) } ?? false
           var matches = (windowControls + (menuTargetsDuo ? menuControls : [])).filter { node, role, labels in
-              let postureLabel = command == "unfold" ? "Open" : "Close"
+              let postureLabel = command == "open" ? "Open" : "Close"
               let isPostureAction = command != "rotate" && labels.contains(postureLabel)
                   && labels.contains(where: { $0.range(of: "hinge|fold|posture", options: [.regularExpression, .caseInsensitive]) != nil })
               guard ["AXButton", "AXMenuItem"].contains(role),
@@ -221,63 +217,35 @@ jobs:
               print("No unique, enabled Duo \(command) control with AXPress: \(matches.count) matches")
               exit(0)
           }
+          print("Pressing Duo \(command) control: \(matches[0].2)")
           let pressed = AXUIElementPerformAction(matches[0].0, kAXPressAction as CFString)
           print("Duo \(command) AXPress result=\(pressed.rawValue)")
           if pressed == .success { print("Duo action accepted: \(command)") }
           ''')
+              ax_probe = scratch / "device-hub-ax"
               run("xcrun", "--sdk", "macosx", "swiftc", str(source), "-o", str(ax_probe),
-                  required=False, timeout=60)
-              result = probe_hub()
-              if "AXIsProcessTrusted=true" in result and not re.search(r"AXWindows result=0, count=[1-9]", result):
-                  probe_hub()
+                  required=False, timeout=45)
+              probe_hub(ax_probe, name)
+              return ax_probe if ax_probe.is_file() else None
 
-          help_text = sim("help")
-          extra_controls = re.compile(r"\b(hinge|fold|unfold|rotate|rotation|display|posture|device hub)\b", re.I)
-          controls = {"io", "ui"}
-          for line in help_text.splitlines():
-              match = re.match(r"^\s{2,}([a-z][a-z0-9_-]*)\s{2,}(.+)$", line)
-              if match and extra_controls.search(line):
-                  controls.add(match[1])
-          control_help = [sim("help", control, required=False) for control in sorted(controls)]
-          motion = re.compile(r"\b(hinge|fold|unfold|rotate|rotation|posture)\b", re.I)
-          hints = [line.strip() for text in control_help for line in text.splitlines()
-                   if motion.search(line)]
-          print(f"simctl help mentions of posture/rotation controls: {hints or 'none'}")
-
-          types = json.loads(sim("list", "devicetypes", "--json", show=False))["devicetypes"]
-          duo = [device for device in types if device["name"] == "iPhone Duo"]
-          if len(duo) != 1:
-              raise SystemExit(f"Expected one exact iPhone Duo device type; found {duo}")
-          device_type = duo[0]["identifier"]
-          print(f"Device type: {duo[0]['name']} ({device_type})")
-          runtimes = json.loads(sim("list", "runtimes", "--json", show=False))["runtimes"]
-          available = [runtime for runtime in runtimes if runtime.get("isAvailable")
-                       and runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-")]
-          for runtime in available:
-              print(f"Available: {runtime['identifier']} {runtime['version']} ({runtime['buildversion']})")
-          compatible = [runtime for runtime in available if any(
-              device["identifier"] == device_type for device in runtime.get("supportedDeviceTypes", []))]
-          if not compatible:
-              raise SystemExit("No available iOS runtime advertises the exact Duo device type.")
-          runtime = max(compatible, key=lambda item: tuple(map(int, item["version"].split("."))))
-          print(f"Selected runtime: {runtime['identifier']} {runtime['version']} ({runtime['buildversion']})")
-          def devices(*terms, required=False):
-              output = sim("list", "devices", *terms, "--json", show=False,
-                           required=required, timeout=12)
+          def devices(*terms):
+              output = sim("list", "devices", *terms, "--json", show=False, required=False, timeout=12)
               return json.loads(output)["devices"] if output else {}
 
-          def select_device():
-              exact = [item for item in devices(required=True).get(runtime["identifier"], [])
-                       if item.get("isAvailable") and item["name"] == "iPhone Duo"
-                       and item.get("deviceTypeIdentifier") == device_type
-                       and item["state"] in {"Shutdown", "Booted"}]
-              if len(exact) == 1:
-                  print(f"Using runner-provisioned Duo: {exact[0]['udid']}")
-                  return exact[0]["udid"]
-              return sim("create", f"Duo probe {os.environ['GITHUB_RUN_ID']}",
-                         device_type, runtime["identifier"])
+          def state_of(device, runtime_id):
+              matches = [item["state"] for item in devices(device).get(runtime_id, [])
+                         if item["udid"] == device]
+              state = matches[0] if len(matches) == 1 else None
+              print(f"{runtime_id} {device}: {state or 'state unavailable'}")
+              return state
 
-          def jobs():
+          def create_device(name, pair):
+              udid = sim("create", name, *pair, timeout=20)
+              if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", udid, re.I):
+                  raise RuntimeError(f"Create did not report a single UDID for {name}: {udid!r}")
+              return udid
+
+          def jobs(device):
               output = sim("spawn", device, "launchctl", "list", show=False,
                            required=False, timeout=12)
               filtered = "\n".join(line for line in output.splitlines()
@@ -285,32 +253,29 @@ jobs:
               print(f"Simulator SpringBoard/Settings jobs:\n{filtered or '(none observed)'}")
               return filtered
 
-          def ready():
-              wait_until = time.monotonic() + 365
-              status = sim("bootstatus", device, "-b", required=False, timeout=245, tail=12)
-              if re.search(r"Data Migration Failed", status, re.I):
-                  print("bootstatus reported Data Migration Failed; checking late readiness without restarting.")
-              while time.monotonic() < wait_until:
-                  current = devices(device).get(runtime["identifier"], [])
-                  states = [item["state"] for item in current if item["udid"] == device]
-                  print(f"Selected Duo {device}: {states or 'state unavailable'}")
-                  if states == ["Booted"]:
-                      processes = jobs()
-                      if re.search(r"^\d+\s+.*\bcom\.apple\.SpringBoard\b", processes, re.M | re.I):
-                          return processes
-                      # launchctl can omit SpringBoard; confirm that the simulator
-                      # can independently resolve the real Settings app container.
-                      if sim("get_app_container", device, "com.apple.Preferences", "app",
-                             required=False, timeout=12).endswith("/Preferences.app"):
-                          return processes
-                  time.sleep(8)
-              sim("list", "devices", device, required=False, timeout=8, tail=8)
-              return False
-
           settings = re.compile(r"^(\d+)\s+.*com\.apple\.Preferences(?:\s|\[|$)", re.M | re.I)
+          probe_errors = (RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
-          def confirm_pid(stage, pid):
-              matches = settings.findall(jobs())
+          def boot_and_launch(device, runtime_id):
+              if state_of(device, runtime_id) != "Shutdown":
+                  raise RuntimeError("New device was not verified Shutdown; no boot attempted.")
+              status = sim("bootstatus", device, "-b", timeout=210, tail=12)
+              if not status or re.search(r"Data Migration Failed", status, re.I):
+                  raise RuntimeError("bootstatus did not establish readiness; Settings was not launched.")
+              if state_of(device, runtime_id) != "Booted":
+                  raise RuntimeError("Booted state was not verified; Settings was not launched.")
+              processes = jobs(device)
+              if settings.findall(processes):
+                  raise RuntimeError("Settings is already running; a single clean launch cannot be verified.")
+              launched = sim("launch", device, "com.apple.Preferences", timeout=45, tail=10)
+              pid = re.fullmatch(r"com\.apple\.Preferences:\s*([1-9]\d*)", launched)
+              if not pid:
+                  raise RuntimeError("Settings launch did not report a positive PID.")
+              confirm_pid(device, "Initial launch", pid[1])
+              return pid[1]
+
+          def confirm_pid(device, stage, pid):
+              matches = settings.findall(jobs(device))
               if matches == [pid]:
                   return
               if not matches:
@@ -318,10 +283,10 @@ jobs:
                       if re.fullmatch(rf"\s*{pid}\s+/.*/Preferences\.app/Preferences\s*", line):
                           print(f"{stage}: Settings launch PID independently confirmed by host ps: {line.strip()}")
                           return
-              raise SystemExit(f"{stage}: expected live Settings PID {pid}, observed {matches}.")
+              raise RuntimeError(f"{stage}: expected live Settings PID {pid}, observed {matches}.")
 
-          def capture(stage, pid):
-              confirm_pid(stage, pid)
+          def capture(scratch, device, stage, pid):
+              confirm_pid(device, stage, pid)
               screens = sim("io", device, "enumerate", required=False, timeout=15)
               selectors = set(re.findall(r"\b(?:Internal|External)-\d+\b", screens))
               selectors.update(re.findall(r"\b(?:Screen ID|screenID)\s*[:=]\s*(\d+)", screens, re.I))
@@ -340,63 +305,102 @@ jobs:
                           sizes[selector] = pixels
                           if selector == "default":
                               break
-              confirm_pid(stage, pid)
+              confirm_pid(device, stage, pid)
               print(f"{stage}: Settings PID={pid}, observed screenshot pixel sizes {sizes}")
               if not sizes:
-                  raise SystemExit(f"{stage}: no display dimensions; see enumerate and screenshot diagnostics.")
+                  raise RuntimeError(f"{stage}: no display dimensions; see enumerate and screenshot diagnostics.")
               # Multiple successful explicit captures do not identify the active display.
               return sizes.get("default") or (next(iter(sizes.values())) if len(sizes) == 1 else None)
 
-          def baseline():
-              run("df", "-h", os.environ["HOME"], required=False, timeout=8)
-              processes = ready()
-              if processes is False:
-                  raise SystemExit("Duo never reached verifiable readiness; Settings was not launched.")
-              if settings.findall(processes):
-                  raise SystemExit("Settings is already running; cannot establish a clean single launch.")
-              launched = sim("launch", device, "com.apple.Preferences", timeout=100, tail=10)
-              pid = re.search(r"com\.apple\.Preferences:\s*([1-9]\d*)", launched)
-              if not pid:
-                  raise SystemExit("Settings launch did not report its PID.")
-              return pid[1]
+          def stop_control(device, runtime_id):
+              if state_of(device, runtime_id) != "Shutdown":
+                  sim("shutdown", device, timeout=25)
+              if state_of(device, runtime_id) != "Shutdown":
+                  raise RuntimeError("Control was not verified Shutdown after its single boot attempt.")
 
-          try:
-              device = select_device()
-              pid = baseline()
-          finally:
-              inspect_hub()
-
-          outer = capture("Initial display", pid)
-          if not outer or outer[0] >= outer[1] or not ax_probe.is_file():
-              print("Transition unverified: need an unambiguous portrait baseline and a working Device Hub probe.")
-          elif time.monotonic() + 85 > deadline:
-              print("Transition unverified: remaining time reserved for handoff diagnostics.")
-          else:
+          def transitions(scratch, device, name, pid, outer, deadline):
+              if not outer or outer[0] >= outer[1]:
+                  return "unverified: initial display was not unambiguous portrait"
+              if time.monotonic() + 90 > deadline:
+                  return "unverified: insufficient comparison time for Device Hub inspection"
               booted = [item["udid"] for group in devices().values()
                         for item in group if item["state"] == "Booted"]
               if booted != [device]:
-                  print("Transition unverified: selected Duo was not the only Booted simulator.")
+                  return f"unverified: expected only the selected Duo Booted, got {booted}"
+              ax_probe = inspect_hub(scratch, name)
+              if not ax_probe:
+                  return "unverified: selected Device Hub AX helper unavailable"
+              dimensions = []
+              for action, stage in [("open", "Inner portrait"), ("rotate", "Inner landscape"),
+                                    ("close", "Outer return")]:
+                  if time.monotonic() + 65 > deadline:
+                      return f"unverified: insufficient time for {action} and display evidence"
+                  confirm_pid(device, f"Before {action}", pid)
+                  if f"Duo action accepted: {action}" not in probe_hub(ax_probe, name, action):
+                      return f"unverified: no safe Device Hub {action} action completed"
+                  time.sleep(2)
+                  size = capture(scratch, device, stage, pid)
+                  if not size:
+                      return f"unverified: ambiguous display after {action}"
+                  dimensions.append(size)
+                  if ((action == "open" and (size == outer or size[0] >= size[1]))
+                          or (action == "rotate" and size != dimensions[0][::-1])
+                          or (action == "close" and size != outer)):
+                      return f"unverified: unexpected display dimensions after {action}: {size}"
+              return f"observed outer → inner portrait → inner landscape → outer with Settings PID {pid}"
+
+          def compare(scratch, control_pair, duo_pair):
+              deadline = time.monotonic() + 640
+              control_device = None
+              transitions_result = "not attempted"
+              try:
+                  control_device = create_device(f"iPhone 17 #701 {os.environ['GITHUB_RUN_ID']}", control_pair)
+                  pid = boot_and_launch(control_device, control_pair[1])
+                  capture(scratch, control_device, "Control display", pid)
+                  control_result = f"PASS: Settings PID {pid}"
+              except probe_errors as error:
+                  control_result = f"FAIL: {error}"
+              print(f"Control outcome: {control_result}")
+
+              try:
+                  if not control_device:
+                      raise RuntimeError("Control UDID unavailable; shutdown cannot be verified.")
+                  stop_control(control_device, control_pair[1])
+              except probe_errors as error:
+                  print(f"Control shutdown: FAIL: {error}\nDuo outcome: BLOCKED; no Duo boot attempted.")
+                  return False
+              print("Control shutdown: verified")
+
+              try:
+                  name = f"iPhone Duo #701 {os.environ['GITHUB_RUN_ID']}"
+                  device = create_device(name, duo_pair)
+                  pid = boot_and_launch(device, duo_pair[1])
+                  outer = capture(scratch, device, "Duo initial display", pid)
+                  duo_result = f"PASS: Settings PID {pid}"
+              except probe_errors as error:
+                  duo_result = f"FAIL: {error}"
               else:
-                  dimensions = []
-                  for action, stage in [("unfold", "Inner portrait"), ("rotate", "Inner landscape"),
-                                        ("fold", "Outer return")]:
-                      if time.monotonic() + 65 > deadline:
-                          print(f"Transition unverified: insufficient time for {action} and evidence.")
-                          break
-                      if f"Duo action accepted: {action}" not in probe_hub(action):
-                          print(f"Transition unverified: no safe Device Hub {action} action completed.")
-                          break
-                      time.sleep(2)
-                      size = capture(stage, pid)
-                      if not size or len(size) != 2:
-                          print(f"Transition unverified: ambiguous display after {action}.")
-                          break
-                      dimensions.append(size)
-                      if ((action == "unfold" and (size == outer or size[0] >= size[1]))
-                              or (action == "rotate" and size != dimensions[0][::-1])
-                              or (action == "fold" and size != outer)):
-                          print(f"Transition unverified: unexpected display dimensions after {action}.")
-                          break
-                  else:
-                      print(f"Outer → inner portrait → inner landscape → outer observed with Settings PID {pid}.")
+                  try:
+                      transitions_result = transitions(scratch, device, name, pid, outer, deadline)
+                  except probe_errors as error:
+                      transitions_result = f"unverified: {error}"
+              print(f"Duo outcome: {duo_result}\nDuo transitions: {transitions_result}")
+              return control_result.startswith("PASS:") and duo_result.startswith("PASS:")
+
+          def main():
+              print(f"ref={os.environ['GITHUB_REF']} sha={os.environ['GITHUB_SHA']} DEVELOPER_DIR={developer}")
+              run("sw_vers")
+              run("uname", "-m")
+              run("df", "-h", os.environ["HOME"], required=False, timeout=8)
+              try:
+                  control_pair, duo_pair = preflight()
+              except probe_errors as error:
+                  raise SystemExit(f"Preflight blocked both simulator boots: {error}") from None
+              sim("help", "io", required=False, timeout=12)
+              with tempfile.TemporaryDirectory() as directory:
+                  if not compare(Path(directory), control_pair, duo_pair):
+                      raise SystemExit(1)
+
+          if __name__ == "__main__":
+              main()
           PY
