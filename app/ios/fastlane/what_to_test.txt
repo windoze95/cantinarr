@@ -6,4 +6,6 @@ In Settings > Users, limit a requester's movie and TV quality profiles separatel
 
 In Request Defaults, set a destination for a movie and a TV library. In a user's request settings try Default only, All folders, and Selected folders. Switch libraries while requesting a new movie or series and check that the old folder is cleared. Remove a requested folder before approval, then explicitly select the remaining eligible folder and verify History shows both choices.
 
+For a show with at least three seasons, request seasons 1 and 3 with an account that needs approval. After the status refreshes, check that only seasons 1 and 3 show Pending and that season 2 stays unchecked and cannot be selected.
+
 Report issues with your device, iOS version, and server version.

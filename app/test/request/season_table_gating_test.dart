@@ -25,11 +25,11 @@ void main() {
     Season(id: 2, seasonNumber: 2, name: 'Season 2', episodeCount: 8),
   ];
 
-  RequestNotifier notifier({RequestState? state, _Adapter? adapter}) =>
+  RequestNotifier notifier({RequestState? state, _Adapter? adapter, int tmdbId = 123}) =>
       RequestNotifier(
         service: RequestService(backendDio: Dio()
           ..httpClientAdapter = adapter ?? _Adapter()),
-        tmdbId: 123,
+        tmdbId: tmdbId,
         mediaType: MediaType.tv,
       )..state = state ?? const RequestState(hasStatus: true);
 
@@ -226,6 +226,170 @@ void main() {
     expect(find.byType(ElevatedButton), findsNothing);
   });
 
+  for (final playback in [false, true]) {
+    for (final sparse in [false, true]) {
+      testWidgets('pending [1, 3] stays scoped (playback: $playback, sparse: $sparse)',
+          (tester) async {
+        final refresh = Completer<ResponseBody>();
+        final adapter = _Adapter()
+          ..postStatus = 'pending'
+          ..statusGate = refresh;
+        final n = notifier(adapter: adapter, tmdbId: 70102)
+          ..instanceId = 'tv-default'
+          ..state = const RequestState(hasStatus: true);
+        addTearDown(n.dispose);
+        await tester.pumpWidget(host(SeasonTable(
+          seasons: lanternSeasons,
+          notifier: n,
+          title: 'Lantern Station',
+          tvdbId: 71002,
+          usePlaybackAvailability: playback,
+          confirmDestination: () async => const RequestOptionsResult(
+            instanceId: 'tv-default',
+            destination: DestinationSelection('tv-default-r1', key: 'archive-folder'),
+          ),
+        )));
+
+        await tester.tap(find.text('Season 1'));
+        await tester.tap(find.text('Season 3'));
+        await tester.pump();
+        final oldQuickSelect = tester.widget<ActionChip>(
+          find.widgetWithText(ActionChip, 'All'),
+        ).onPressed!;
+        final oldSubmit = tester.widget<ElevatedButton>(
+          find.widgetWithText(ElevatedButton, 'Request 2 seasons'),
+        ).onPressed!;
+        await tester.tap(find.text('Request 2 seasons'));
+        await tester.pumpAndSettle();
+        expect(adapter.postPaths, ['/api/requests']);
+        expect(adapter.posts, [
+          {
+            'tmdb_id': 70102,
+            'media_type': 'tv',
+            'title': 'Lantern Station',
+            'tvdb_id': 71002,
+            'instance_id': 'tv-default',
+            'destination_key': 'archive-folder',
+            'destination_revision': 'tv-default-r1',
+            'seasons': [1, 3],
+          },
+        ]);
+        expect(adapter.readPaths, ['/api/requests/70102/status']);
+        expect(n.state.isCheckingStatus, isTrue);
+
+        refresh.complete(_response({
+          'status': 'pending',
+          'seasons': [
+            {'season_number': 1, 'status': 'pending'},
+            if (!sparse) {'season_number': 2, 'status': 'unavailable'},
+            {'season_number': 3, 'status': 'pending'},
+          ],
+          if (playback)
+            'availability': {
+              'status': 'unavailable',
+              'seasons': [
+                for (final number in [1, 2, 3])
+                  {'season_number': number, 'status': 'unavailable'},
+              ],
+            },
+        }));
+        await tester.pumpAndSettle();
+        expect(n.state.hasStatus, isTrue);
+        expect(n.state.status, RequestStatus.pending);
+
+        final pendingLabel =
+            playback ? 'Request in this library: Pending Approval' : 'Pending';
+        for (final number in [2, 1, 3]) {
+          final row = tester.widget<InkWell>(lanternRow(number));
+          final box = tester.widget<Checkbox>(
+            find.descendant(of: lanternRow(number), matching: find.byType(Checkbox)),
+          );
+          expect(row.onTap, isNull);
+          expect(box.onChanged, isNull);
+          expect(box.value, number != 2, reason: 'Season $number');
+          expect(
+            find.descendant(of: lanternRow(number), matching: find.text(pendingLabel)),
+            number == 2 ? findsNothing : findsOneWidget,
+          );
+        }
+        expect(find.descendant(of: lanternRow(2), matching: find.text('Pending')), findsNothing);
+        expect(
+          find.descendant(
+            of: lanternRow(2),
+            matching: find.text(sparse && !playback ? 'Unknown' : 'Not added'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Season 2'));
+        oldQuickSelect();
+        oldSubmit();
+        await tester.pumpAndSettle();
+        expect(find.byType(ActionChip), findsNothing);
+        expect(find.byType(ElevatedButton), findsNothing);
+        expect(adapter.posts, hasLength(1));
+      });
+    }
+  }
+
+  for (final stale in [false, true]) {
+    testWidgets('pending keeps its fallback with ${stale ? 'stale' : 'ambiguous'} rows',
+        (tester) async {
+      final n = notifier(state: RequestState(
+        hasStatus: !stale,
+        status: RequestStatus.pending,
+        seasons: [
+          const RequestSeasonStatus(seasonNumber: 1, status: RequestStatus.pending),
+          if (!stale) const RequestSeasonStatus(seasonNumber: 1),
+        ],
+      ));
+      addTearDown(n.dispose);
+      await tester.pumpWidget(host(SeasonTable(seasons: lanternSeasons, notifier: n)));
+      expect(find.text('Pending'), findsNWidgets(3));
+      expect(tester.widgetList<Checkbox>(find.byType(Checkbox))
+          .every((box) => box.value == true && box.onChanged == null), isTrue);
+      expect(find.byType(ActionChip), findsNothing);
+    });
+  }
+
+  testWidgets('pending preserves playback counts, blockers and partial eligibility',
+      (tester) async {
+    final n = notifier(state: const RequestState(
+      hasStatus: true,
+      status: RequestStatus.pending,
+      seasons: [
+        RequestSeasonStatus(seasonNumber: 1, status: RequestStatus.pending),
+        RequestSeasonStatus(seasonNumber: 2),
+        RequestSeasonStatus(seasonNumber: 4, requestBlockedReason: 'tv_match_paused'),
+      ],
+      availability: MediaAvailability(status: RequestStatus.partial, seasons: [
+        RequestSeasonStatus(seasonNumber: 1, status: RequestStatus.available,
+            episodeFileCount: 10, episodeCount: 10),
+        RequestSeasonStatus(seasonNumber: 2, status: RequestStatus.partial,
+            episodeFileCount: 3, episodeCount: 10),
+        RequestSeasonStatus(seasonNumber: 3, status: RequestStatus.partial,
+            episodeFileCount: 4, episodeCount: 10),
+      ]),
+    ));
+    addTearDown(n.dispose);
+    await tester.pumpWidget(host(SeasonTable(
+      seasons: const [...lanternSeasons, Season(id: 4, seasonNumber: 4, name: 'Season 4')],
+      notifier: n,
+    )));
+    expect(find.text('Available'), findsOneWidget);
+    expect(find.text('Request in this library: Pending Approval'), findsOneWidget);
+    expect(find.text('Partial'), findsNWidgets(2));
+    for (final ratio in ['10/10', '3/10', '4/10']) {
+      expect(find.textContaining(ratio), findsOneWidget);
+    }
+    final boxes = tester.widgetList<Checkbox>(find.byType(Checkbox)).toList();
+    expect(boxes.map((box) => box.value), [true, false, false, false]);
+    expect(boxes.map((box) => box.onChanged != null), [false, true, false, false]);
+    expect(find.textContaining('Could not verify this season'), findsOneWidget);
+    await tester.tap(find.text('All'));
+    await tester.pump();
+    expect(find.text('Request 1 season'), findsOneWidget);
+  });
+
   testWidgets('quick selection and submission include only actionable seasons',
       (tester) async {
     final statuses = [RequestStatus.available, RequestStatus.requested,
@@ -392,8 +556,19 @@ ResponseBody _response(Map<String, dynamic> body, {int code = 200}) =>
     ResponseBody.fromString(jsonEncode(body), code,
       headers: {'content-type': ['application/json']});
 
+const lanternSeasons = [
+  Season(id: 1, seasonNumber: 1, name: 'Season 1'),
+  Season(id: 2, seasonNumber: 2, name: 'Season 2'),
+  Season(id: 3, seasonNumber: 3, name: 'Season 3'),
+];
+
+Finder lanternRow(int number) => find.widgetWithText(InkWell, 'Season $number');
+
 class _Adapter implements HttpClientAdapter {
   final posts = <Map<String, dynamic>>[];
+  final postPaths = <String>[];
+  final readPaths = <String>[];
+  String postStatus = 'requested';
   Map<String, dynamic> detail = {'status': 'requested'};
   Completer<ResponseBody>? statusGate;
   bool quotaRefusal = false;
@@ -402,14 +577,16 @@ class _Adapter implements HttpClientAdapter {
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? stream,
       Future<void>? cancelFuture) async {
     if (options.method == 'POST') {
+      postPaths.add(options.path);
       posts.add(Map<String, dynamic>.from(options.data as Map));
       if (quotaRefusal) {
         return _response({'code': 'request_quota_exceeded',
           'error': 'TV seasons: 2 requested, 1 remaining.',
           'allowances': [{'media_type': 'tv', 'count': 3, 'used': 2, 'requested_units': 2}]}, code: 429);
       }
-      return _response({'status': 'requested'});
+      return _response({'status': postStatus});
     }
+    readPaths.add(options.path);
     return statusGate?.future ?? Future.value(_response(detail));
   }
 
