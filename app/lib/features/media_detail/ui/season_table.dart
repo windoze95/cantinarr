@@ -123,14 +123,43 @@ class _SeasonTableState extends State<SeasonTable> {
           s.seasonNumber: s,
       };
 
-  RequestSeasonStatus _statusFor(int seasonNumber) {
+  bool _hasScopedPendingRows(List<Season> seasons) {
+    final state = widget.notifier.state;
+    if (state.status != RequestStatus.pending ||
+        !state.hasStatus ||
+        state.isCheckingStatus ||
+        state.isRequesting) {
+      return false;
+    }
+    final seen = <int>{};
+    final pending = <int>{};
+    for (final row in state.seasons) {
+      if (!seen.add(row.seasonNumber)) return false;
+      if (row.status != RequestStatus.pending) continue;
+      if (row.hasRequestIssue) return false;
+      pending.add(row.seasonNumber);
+    }
+    return seasons.any((season) => pending.contains(season.seasonNumber));
+  }
+
+  RequestSeasonStatus _statusFor(
+    int seasonNumber, {
+    bool scopedPending = false,
+  }) {
     final state = widget.notifier.state;
     final season = _statusBySeason[seasonNumber];
+    if (scopedPending) {
+      return season ??
+          state.seasons
+              .where((s) => s.seasonNumber == seasonNumber)
+              .firstOrNull ??
+          RequestSeasonStatus(seasonNumber: seasonNumber, isKnown: false);
+    }
     // A title-wide pending badge must not erase an explicit mapping/status
     // problem on one native library season.
     if (season?.hasRequestIssue ?? false) return season!;
     if (season?.isAvailable == true) return season!;
-    // Pending approval covers the title; the API may omit its season rows.
+    // Keep the title-level hold when there is no reliable row breakdown.
     if (state.status == RequestStatus.pending &&
         season?.status != RequestStatus.partial) {
       return RequestSeasonStatus(
@@ -147,7 +176,10 @@ class _SeasonTableState extends State<SeasonTable> {
         );
   }
 
-  RequestStatus? _targetStatusFor(int seasonNumber) {
+  RequestStatus? _targetStatusFor(
+    int seasonNumber, {
+    bool scopedPending = false,
+  }) {
     final state = widget.notifier.state;
     if (!widget.usePlaybackAvailability ||
         state.availability?.seasons.isNotEmpty != true) return null;
@@ -155,8 +187,10 @@ class _SeasonTableState extends State<SeasonTable> {
         .where((s) => s.seasonNumber == seasonNumber)
         .firstOrNull
         ?.status;
-    final status =
-        target ?? (state.status == RequestStatus.pending ? state.status : null);
+    final status = target ??
+        (!scopedPending && state.status == RequestStatus.pending
+            ? state.status
+            : null);
     return switch (status) {
       RequestStatus.pending ||
       RequestStatus.requested ||
@@ -166,6 +200,8 @@ class _SeasonTableState extends State<SeasonTable> {
     };
   }
 
+  // Explicit pending rows narrow the display only. Missing rows do not lift
+  // the existing hold, including its exceptions for requestable partial rows.
   bool _canRequestSeason(int seasonNumber) =>
       widget.canRequest &&
       _statusFor(seasonNumber).isRequestable &&
@@ -282,6 +318,7 @@ class _SeasonTableState extends State<SeasonTable> {
       listenable: widget.notifier,
       builder: (context, _) {
         final seasons = _realSeasons;
+        final scopedPending = _hasScopedPendingRows(seasons);
         final hasSelectable =
             widget.notifier.state.hasStatus && _selectableNumbers.isNotEmpty;
         return Padding(
@@ -319,8 +356,10 @@ class _SeasonTableState extends State<SeasonTable> {
                         const Divider(height: 1, color: AppTheme.border),
                       _SeasonRow(
                         season: seasons[i],
-                        status: _statusFor(seasons[i].seasonNumber),
-                        targetStatus: _targetStatusFor(seasons[i].seasonNumber),
+                        status: _statusFor(seasons[i].seasonNumber,
+                            scopedPending: scopedPending),
+                        targetStatus: _targetStatusFor(seasons[i].seasonNumber,
+                            scopedPending: scopedPending),
                         selected: _selected.contains(seasons[i].seasonNumber),
                         showCheckbox: widget.canRequest,
                         enabled: !_busy &&

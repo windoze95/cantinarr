@@ -3,3 +3,5 @@ Send selected request and report updates to Telegram or a webhook. Set an availa
 Limit movie and TV quality profiles per requester and library, including Missing TV.
 
 Choose permitted folders for new movies and series. If a requested folder disappears, choose an eligible replacement in the same library before approving.
+
+TV requests show Pending on the selected seasons.
