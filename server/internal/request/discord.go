@@ -449,10 +449,17 @@ func (s *Service) wakeDiscordAvailability() {
 	}
 }
 
-// DiscordPoster reuses the bounded metadata lookup. Only TMDB CDN artwork is
-// handed to Discord; private arr URLs and credentials are never exposed.
+// DiscordPoster reuses the bounded metadata lookup. Only public artwork from
+// the metadata provider is handed to a channel; private arr URLs and
+// credentials are never exposed.
 func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subject) string {
-	if ctx.Err() != nil || (subject.MediaType != "movie" && subject.MediaType != "tv") {
+	if ctx.Err() != nil {
+		return ""
+	}
+	if subject.MediaType == "book" {
+		return s.bookPoster(ctx, subject)
+	}
+	if subject.MediaType != "movie" && subject.MediaType != "tv" {
 		return ""
 	}
 	items := []PendingRequest{{MediaType: subject.MediaType, TmdbID: subject.TmdbID}}
@@ -462,4 +469,33 @@ func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subje
 		return ""
 	}
 	return "https://image.tmdb.org/t/p/w500" + path
+}
+
+// bookPoster returns the metadata provider's copy of a requested book's cover,
+// read from the library record the request was delivered to. A request without
+// a record goes without artwork: finding it would cost a catalog search.
+func (s *Service) bookPoster(ctx context.Context, subject discordnotify.Subject) string {
+	if s.registry == nil {
+		return ""
+	}
+	var recordID int
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(NULLIF(d.book_record_id,0)),r.book_record_id,0) FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE r.id=?`, subject.RequestID).Scan(&recordID); err != nil || recordID <= 0 {
+		return ""
+	}
+	client, err := s.registry.GetChaptarrClient(subject.InstanceID)
+	if err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, posterLookupBudget)
+	defer cancel()
+	book, err := client.GetBookContext(ctx, recordID)
+	if err != nil || book == nil {
+		return ""
+	}
+	for _, img := range book.Images {
+		if cover := externalCoverURL(img.RemoteURL); cover != "" {
+			return cover
+		}
+	}
+	return ""
 }

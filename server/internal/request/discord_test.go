@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/contentpolicy"
 	"github.com/windoze95/cantinarr-server/internal/discordnotify"
@@ -117,6 +118,100 @@ func TestDiscordBookFormatsFollowBoundRecordAfterRekey(t *testing.T) {
 	view, err = s.DiscordAvailability(context.Background(), id, false)
 	if err != nil || len(view.Units) != 1 {
 		t.Fatalf("unapproved format leaked: %+v %v", view, err)
+	}
+}
+
+func TestDiscordPosterReadsTheRequestedBookRecord(t *testing.T) {
+	const cover = "https://covers.example.org/castle.jpg"
+	for _, tc := range []struct {
+		name     string
+		recordID int
+		status   int
+		images   string
+		want     string
+	}{
+		{"provider copy", 7, 200, `[{"coverType":"cover","url":"/MediaCover/Books/7/cover.jpg","remoteUrl":"` + cover + `"}]`, cover},
+		{"not downloaded yet", 7, 200, `[{"coverType":"cover","url":null,"remoteUrl":"` + cover + `"}]`, cover},
+		{"first image is private", 7, 200, `[{"url":"/MediaCover/Books/7/cover.jpg"},{"remoteUrl":"` + cover + `"}]`, cover},
+		{"only private images", 7, 200, `[{"url":"http://chaptarr:8789/MediaCover/Books/7/cover.jpg","remoteUrl":"/MediaCoverProxy/book/7/cover.jpg"}]`, ""},
+		{"no artwork", 7, 200, `[]`, ""},
+		{"record removed", 7, 404, "", ""},
+		{"library offline", 7, 503, "", ""},
+		{"not in the library", 0, 200, `[{"remoteUrl":"` + cover + `"}]`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reads.Add(1)
+				if r.URL.Path != "/api/v1/book/7" {
+					t.Errorf("artwork triggered an unrelated lookup: %s", r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprintf(w, `{"id":7,"foreignBookId":"canonical","mediaType":"ebook","images":%s}`, tc.images)
+			}))
+			defer upstream.Close()
+			s, uid := newChaptarrBookTestService(t, upstream.URL)
+			var instanceID string
+			if err := s.db.QueryRow(`SELECT id FROM service_instances`).Scan(&instanceID); err != nil {
+				t.Fatal(err)
+			}
+			id := seedDiscordRequest(t, s, uid, instanceID, "book", "old-lookup", "ebook", tc.recordID)
+			subject := discordnotify.Subject{RequestID: id, MediaType: "book", ForeignID: "canonical", InstanceID: instanceID}
+			if got := s.DiscordPoster(context.Background(), subject); got != tc.want {
+				t.Fatalf("poster = %q, want %q", got, tc.want)
+			}
+			if want := int32(min(tc.recordID, 1)); reads.Load() != want {
+				t.Fatalf("library reads = %d, want %d", reads.Load(), want)
+			}
+		})
+	}
+}
+
+// Each format of a title is its own record. A format still waiting for
+// approval has none, so it must not hide the delivered format's cover.
+func TestDiscordPosterUsesADeliveredBookFormat(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/book/8" {
+			t.Errorf("unexpected lookup: %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"id":8,"mediaType":"audiobook","images":[{"remoteUrl":"https://covers.example.org/audio.jpg"}]}`)
+	}))
+	defer upstream.Close()
+	s, uid := newChaptarrBookTestService(t, upstream.URL)
+	var instanceID string
+	if err := s.db.QueryRow(`SELECT id FROM service_instances`).Scan(&instanceID); err != nil {
+		t.Fatal(err)
+	}
+	id := seedDiscordRequest(t, s, uid, instanceID, "book", "canonical", "both", 0)
+	if _, err := s.db.Exec(`INSERT INTO request_dispatch(request_id,format,state,book_record_id) VALUES(?,'ebook','approval',0),(?,'audiobook','complete',8)`, id, id); err != nil {
+		t.Fatal(err)
+	}
+	subject := discordnotify.Subject{RequestID: id, MediaType: "book", InstanceID: instanceID}
+	if got := s.DiscordPoster(context.Background(), subject); got != "https://covers.example.org/audio.jpg" {
+		t.Fatalf("poster = %q", got)
+	}
+}
+
+func TestDiscordPosterDoesNotWaitForAStalledLibrary(t *testing.T) {
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer upstream.Close()
+	defer close(release)
+	restore := posterLookupBudget
+	posterLookupBudget = 20 * time.Millisecond
+	t.Cleanup(func() { posterLookupBudget = restore })
+	s, uid := newChaptarrBookTestService(t, upstream.URL)
+	var instanceID string
+	if err := s.db.QueryRow(`SELECT id FROM service_instances`).Scan(&instanceID); err != nil {
+		t.Fatal(err)
+	}
+	id := seedDiscordRequest(t, s, uid, instanceID, "book", "canonical", "ebook", 7)
+	start := time.Now()
+	if got := s.DiscordPoster(context.Background(), discordnotify.Subject{RequestID: id, MediaType: "book", InstanceID: instanceID}); got != "" {
+		t.Fatalf("poster = %q", got)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("artwork held the notification for %s", elapsed)
 	}
 }
 
