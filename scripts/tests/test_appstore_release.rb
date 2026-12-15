@@ -17,6 +17,8 @@ require "deliver"
 class AppStoreReleaseTest < Minitest::Test
   IOS = File.expand_path("../../app/ios", __dir__)
   SCREENSHOTS = File.join(IOS, "fastlane/screenshots")
+  DUO = ["en-US", "APP_IPHONE_DUO"].freeze
+  PHONE = ["en-US", "APP_IPHONE_67"].freeze
 
   # #800 shipped iPhone and iPad order and artwork, plus the approved Duo pair.
   GALLERY = {
@@ -50,15 +52,63 @@ class AppStoreReleaseTest < Minitest::Test
     SHOTS
   }.freeze
 
-  class Store
+  class Store < Fastlane::FastFile
     UI = Class.new do
+      class << self
+        attr_accessor :messages
+      end
+
       def self.user_error!(message)
         raise ArgumentError, message
       end
-      def self.message(_message); end
+      def self.message(message); messages << message; end
+      def self.important(message); messages << message; end
     end
     module Spaceship
       module ConnectAPI
+        AppScreenshot = ::Spaceship::ConnectAPI::AppScreenshot
+
+        def self.get_app_store_version_localizations(app_store_version_id:)
+          version = [App.record.editable, App.record.live].compact.find { |entry| entry.id == app_store_version_id }
+          locales = version.sets.keys.map(&:first).uniq
+          locales |= ["en-US"]
+          data = locales.map do |locale|
+            { "type" => "appStoreVersionLocalizations", "id" => "#{version.id}/#{locale}", "attributes" => { "locale" => locale } }
+          end
+          # Put a second locale on a later page so preflight must follow links.
+          response(data.first(1), rest: data.drop(1))
+        end
+
+        def self.get_app_screenshot_sets(app_store_version_localization_id:, includes:)
+          raise "Expected ordered relationship with included screenshots" unless includes == "appScreenshots"
+          version_id, locale = app_store_version_localization_id.split("/")
+          version = [App.record.editable, App.record.live].compact.find { |entry| entry.id == version_id }
+          sets = version.sets.select { |(language, _), _| language == locale }
+          data = sets.map do |(_, display), shots|
+            linkage = shots&.map { |shot| shot.slice("type", "id") }
+            { "type" => "appScreenshotSets", "id" => "#{locale}/#{display}",
+              "attributes" => { "screenshotDisplayType" => display },
+              "relationships" => { "appScreenshots" => { "data" => linkage } } }
+          end
+          # Only linkage order is authoritative. The included records arrive reversed.
+          response(data, included: sets.values.compact.flatten.reverse)
+        end
+
+        def self.response(data, included: [], rest: [])
+          body = { "data" => data, "included" => included }
+          client = nil
+          unless rest.empty?
+            body["links"] = { "next" => "next-page" }
+            client = Object.new
+            client.define_singleton_method(:get) do |url|
+              raise "Unexpected page" unless url == "next-page"
+
+              ConnectAPI.response(rest)
+            end
+          end
+          ::Spaceship::ConnectAPI::Response.new(body: body, client: client)
+        end
+
         module App
           class << self
             attr_accessor :record
@@ -83,26 +133,34 @@ class AppStoreReleaseTest < Minitest::Test
       end
     end
     attr_reader :submissions
+    attr_accessor :after_deliver
 
     def initialize
-      @lanes = {}
       @submissions = []
-      instance_eval(File.read(File.join(IOS, "fastlane/Fastfile")))
+      Dir.chdir(IOS) { super(File.join(IOS, "fastlane/Fastfile")) }
     end
 
+    # Give the parsed lane recording boundaries, while using Fastlane's actual
+    # runner and lane cwd. No real Fastlane action is needed for a write.
+    def parsing_binding; binding; end
     def default_platform(_value); end
-    def desc(_value); end
-    def platform(_value); yield; end
-    def lane(name, &body); @lanes[name] = body; end
-    def private_lane(name, &body)
-      define_singleton_method(name) { |options = {}| body.call(options) }
-    end
     def app_store_connect_api_key(**_options); {}; end
     def latest_testflight_build_number(**_options); raise "Never choose latest for production"; end
-    def deliver(**options); @submissions << options; end
-    def release; @lanes.fetch(:release).call; end
-    def metadata; @lanes.fetch(:metadata).call; end
-    def next_build_number; @lanes.fetch(:next_build_number).call; end
+    def deliver(**options)
+      @submissions << options
+      @after_deliver&.call
+    end
+    def sleep(seconds)
+      raise "Unexpected retry delay" unless seconds == 30
+    end
+
+    def release; run(:release); end
+    def metadata; run(:metadata); end
+    def next_build_number; run(:next_build_number); end
+
+    def run(lane)
+      Dir.chdir(IOS) { runner.execute(lane, :ios) }
+    end
   end
 
   # Stand-ins for the ASC API. Deliver creates the sets, uploads into them,
@@ -140,7 +198,9 @@ class AppStoreReleaseTest < Minitest::Test
   end
 
   Localization = Struct.new(:locale, :whats_new)
-  Version = Struct.new(:version_string, :notes) do
+  Version = Struct.new(:version_string, :notes, :sets) do
+    def id; version_string; end
+
     def get_app_store_version_localizations
       [Localization.new("en-US", notes)]
     end
@@ -163,6 +223,18 @@ class AppStoreReleaseTest < Minitest::Test
 
   Build = Struct.new(:version, :app_version, :platform, :processing_state, :expired)
 
+  def approved_sets
+    GALLERY.to_h do |display, entries|
+      shots = entries.lines.map do |line|
+        name = line.split.first
+        { "type" => "appScreenshots", "id" => name,
+          "attributes" => { "fileName" => name, "assetDeliveryState" => { "state" => "COMPLETE" },
+                            "sourceFileChecksum" => Digest::MD5.file(File.join(SCREENSHOTS, "en-US", name)).hexdigest } }
+      end
+      [["en-US", display], shots]
+    end
+  end
+
   def setup
     @previous = ENV.to_h
     ENV["APP_STORE_CONNECT_API_KEY_B64"] = Base64.strict_encode64("test-only")
@@ -174,9 +246,10 @@ class AppStoreReleaseTest < Minitest::Test
     FileUtils.mkdir_p(File.join(@metadata, "en-US"))
     @notes_path = File.join(@metadata, "en-US", "release_notes.txt")
     File.write(@notes_path, NOTES + "\n")
-    @app = App.new(Version.new("0.9.0", "Cantinarr 0.9.0\n\nImproves sign-in."),
-                   Version.new("1.0.0", NOTES))
+    @app = App.new(Version.new("0.9.0", "Cantinarr 0.9.0\n\nImproves sign-in.", {}),
+                   Version.new("1.0.0", NOTES, approved_sets))
     Store::Spaceship::ConnectAPI::App.record = @app
+    Store::UI.messages = []
     @store = Store.new
     Store::Spaceship::ConnectAPI::Build.records = []
   end
@@ -192,10 +265,19 @@ class AppStoreReleaseTest < Minitest::Test
     request = @store.submissions.fetch(0)
     assert_equal "42", request[:build_number]
     assert_equal "1.0.0", request[:app_version]
+    assert_equal true, request[:submit_for_review]
     assert_equal true, request[:skip_binary_upload]
+    assert_equal true, request[:skip_metadata]
     assert_equal true, request[:skip_screenshots]
+    assert_equal true, request[:skip_app_version_update]
     assert_equal false, request[:automatic_release]
     assert_equal true, request[:phased_release]
+    assert_equal 1, @store.submissions.size
+    assert_equal NOTES, @app.editable.notes
+    assert Store::UI.messages.any? { |message| message.include?("Verified App Store Connect What's New") }
+    assert Store::UI.messages.any? { |message|
+      message.include?('display=APP_IPHONE_DUO count=2/2 order="iphoneduo_01_outer_portrait.png","iphoneduo_02_inner_landscape.png" checksum_match=true complete=true')
+    }
   end
 
   def assert_delivered_gallery(options)
@@ -253,13 +335,112 @@ class AppStoreReleaseTest < Minitest::Test
       FileUtils.cp_r(SCREENSHOTS, frozen_screenshots)
       ENV["APP_STORE_SCREENSHOTS_PATH"] = frozen_screenshots
       ENV["APP_STORE_PRODUCTION_SUBMISSION"] = "true"
-      Dir.chdir(IOS) do
-        @store.metadata
-        options = @store.submissions.fetch(0)
-        assert_equal frozen_screenshots, options.fetch(:screenshots_path)
-        assert_delivered_gallery(options)
-      end
+      @store.metadata
+      assert_equal 1, @store.submissions.size
+      options = @store.submissions.fetch(0)
+      assert_equal frozen_screenshots, options.fetch(:screenshots_path)
+      assert_delivered_gallery(options)
+
+      ENV["APP_BUILD_NUMBER"] = "42"
+      release = Store.new
+      release.release
+      assert_equal ["42"], release.submissions.map { |request| request.fetch(:build_number) }
+
+      # The separately invoked release lane must still read this exact frozen path.
+      File.delete(File.join(frozen_screenshots, "en-US", "iphoneduo_02_inner_landscape.png"))
+      release = Store.new
+      error = assert_raises(ArgumentError) { release.release }
+      assert_match "reviewed filenames", error.message
+      assert_empty release.submissions
     end
+  end
+
+  def test_missing_partial_or_changed_local_gallery_stops_metadata_before_deliver
+    Dir.mktmpdir("incomplete-ios-gallery") do |workspace|
+      frozen = File.join(workspace, "screenshots")
+      ENV["APP_STORE_SCREENSHOTS_PATH"] = frozen
+      missing = assert_raises(ArgumentError) { @store.metadata }
+      assert_match "reviewed en-US display sets", missing.message
+
+      FileUtils.cp_r(SCREENSHOTS, frozen)
+      shot = File.join(frozen, "en-US", "iphoneduo_02_inner_landscape.png")
+      File.open(shot, "ab") { |file| file.write("same dimensions, different bytes") }
+      changed = assert_raises(ArgumentError) { @store.metadata }
+      assert_match "reviewed dimensions and bytes", changed.message
+
+      File.delete(shot)
+      ENV["APP_STORE_PRODUCTION_SUBMISSION"] = "true"
+      partial = assert_raises(ArgumentError) { @store.metadata }
+      assert_match "reviewed filenames", partial.message
+      assert_empty @store.submissions
+    end
+  end
+
+  def test_preflight_protects_unexpected_editable_or_inherited_sets
+    [@app.editable, @app.live].each do |version|
+      [["en-US", "APP_IPHONE_65"], ["fr-FR", "APP_IPHONE_DUO"]].each do |key|
+        version.sets[key] = approved_sets.fetch(DUO)
+        error = assert_raises(ArgumentError) { @store.metadata }
+        assert_match "Unexpected or duplicate iOS screenshot set", error.message
+        assert_includes error.message, "version=#{version.version_string.dump}"
+        version.sets.delete(key)
+      end
+      @app.editable = nil
+    end
+    assert_empty @store.submissions
+  end
+
+  def test_preflight_checks_again_before_retrying_a_failed_writer
+    @store.after_deliver = lambda do
+      @app.editable.sets[["fr-FR", "APP_IPHONE_DUO"]] = approved_sets.fetch(DUO)
+      raise "transient writer failure"
+    end
+    error = assert_raises(ArgumentError) { @store.metadata }
+    assert_match "Unexpected or duplicate iOS screenshot set", error.message
+    assert_equal 1, @store.submissions.size
+  end
+
+  def test_post_sync_and_independent_release_reject_unverified_galleries
+    corruptions = {
+      "missing" => ->(sets) { sets.delete(DUO) },
+      "partial" => ->(sets) { sets.fetch(DUO).pop },
+      "processing" => ->(sets) { sets.fetch(DUO).last["attributes"]["assetDeliveryState"]["state"] = "PROCESSING" },
+      "late checksum" => ->(sets) { sets.fetch(DUO).last["attributes"].delete("sourceFileChecksum") },
+      "duplicate" => ->(sets) { sets.fetch(DUO) << sets.fetch(DUO).first },
+      "wrong bytes" => ->(sets) { sets.fetch(DUO).last["attributes"]["sourceFileChecksum"] = "0" * 32 },
+      "misplaced" => ->(sets) { sets.fetch(DUO)[0], sets.fetch(PHONE)[0] = sets.fetch(PHONE)[0], sets.fetch(DUO)[0] },
+      "reordered" => ->(sets) { sets.fetch(DUO).reverse! },
+      "unexpected" => ->(sets) { sets[["fr-FR", "APP_IPHONE_DUO"]] = sets.fetch(DUO) },
+      "unreadable relationship" => ->(sets) { sets[DUO] = nil },
+    }
+    ENV["APP_BUILD_NUMBER"] = "42"
+    corruptions.each do |name, corrupt|
+      @app.editable.sets = approved_sets
+      metadata = Store.new
+      metadata.after_deliver = -> { corrupt.call(@app.editable.sets) }
+      assert_raises(ArgumentError, name) { metadata.metadata }
+      assert_equal 1, metadata.submissions.size, "#{name}: readback must not retry the write"
+
+      release = Store.new
+      assert_raises(ArgumentError, name) { release.release }
+      assert_empty release.submissions, name
+    end
+  end
+
+  def test_metadata_reads_the_actual_selected_editable_version_after_deliver
+    @app.editable.version_string = "0.9.1"
+    @store.after_deliver = -> { @app.editable.version_string = "1.1.0" }
+    error = assert_raises(ArgumentError) { @store.metadata }
+    assert_match "does not have the selected editable iOS version 1.0.0", error.message
+    assert_equal 1, @store.submissions.size
+  end
+
+  def test_metadata_can_create_the_selected_editable_version_from_a_safe_live_gallery
+    @app.live.sets = approved_sets
+    @app.editable = nil
+    @store.after_deliver = -> { @app.editable = Version.new("1.0.0", NOTES, approved_sets) }
+    @store.metadata
+    assert_equal 1, @store.submissions.size
   end
 
   def test_stale_frozen_notes_stop_production_before_metadata_upload

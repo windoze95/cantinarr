@@ -496,7 +496,9 @@ profile hides Music explicitly, since admins can browse its catalog without Lida
    `node shoot.js http://localhost:8787 out '' music`.
 4. When refreshing a shot, replace its corresponding file in the Fastlane directory above.
    Capture numbering can differ from listing order, so use the committed slot for that shot.
-   The listing workflow syncs the committed directories.
+   For iOS, update the reviewed dimensions and SHA-256 in
+   `app/ios/fastlane/screenshot_gallery.txt` and the gallery fixture in
+   `scripts/tests/test_appstore_release.rb`. The listing workflow syncs the committed directories.
 
 The stores cap what they will show: **10 screenshots per App Store display set, 8 per Play
 device type**. A shot's `skip` list in `routes.js` controls which capture profiles include it.
@@ -513,7 +515,11 @@ Fastlane uploads them to one `APP_IPHONE_DUO` set, with `iphoneduo_01_outer_port
 first and `iphoneduo_02_inner_landscape.png` second. The Play listing has only the phone and
 10" tablet galleries. The App Store production metadata lane uploads the gallery from the
 selected frozen candidate, using `APP_STORE_SCREENSHOTS_PATH`; the review submission step
-skips screenshot uploads.
+uses the same frozen path and skips screenshot uploads. Every iOS metadata sync checks the
+complete reviewed `en-US` gallery before writing and stops if the editable version, or the
+live version a new editable version would inherit, has an unexpected screenshot set.
+After sync and again before submission, Fastlane verifies the selected editable version's
+screenshot order, processing state, and original-file checksums.
 
 The Downloads screenshot uses the Content view, with artwork and progress grouped by title.
 
