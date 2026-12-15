@@ -1,4 +1,7 @@
-Cantinarr 1.3.0
+Cantinarr 1.4.0
 
-- Send request decisions, availability updates, and problem reports to Telegram or a webhook. Choose events and set a separate availability grouping time for each destination, including Discord.
-- Limit the movie and TV quality profiles each requester can use in each Radarr or Sonarr library, including Missing TV requests. If a saved profile is no longer allowed, Cantinarr flags the request for review instead of switching profiles.
+When folder choice is enabled, you can pick an allowed folder for a new movie or series. Admins can set a default folder for each library.
+
+If a requested folder becomes unavailable, Cantinarr won't switch folders automatically. Before approving, an admin must choose an allowed replacement in the same library.
+
+When season status is available, only the requested TV seasons show Pending.
