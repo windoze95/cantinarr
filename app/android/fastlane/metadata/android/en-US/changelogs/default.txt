@@ -4,4 +4,4 @@ Limit movie and TV quality profiles per requester and library, including Missing
 
 Choose permitted folders for new movies and series. If a requested folder disappears, choose an eligible replacement in the same library before approving.
 
-TV season requests awaiting approval show Pending on the selected seasons when the library reports them individually.
+TV requests show Pending on the selected seasons.
