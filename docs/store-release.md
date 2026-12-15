@@ -460,8 +460,9 @@ and public beta notes do not replace the changelog with internal channel metadat
   `description.txt` (4000), `keywords.txt` (100), `promotional_text.txt` (170),
   `release_notes.txt`, `support_url.txt`, `marketing_url.txt`, `privacy_url.txt`,
   `copyright.txt`; categories in `app/ios/fastlane/metadata/{primary,secondary}_category.txt`;
-  screenshots in `app/ios/fastlane/screenshots/en-US/` (device class inferred from pixel size:
-  1320×2868 = iPhone 6.9", 2064×2752 = iPad 13").
+  screenshots in `app/ios/fastlane/screenshots/en-US/`. Fastlane infers device class from
+  pixel size: 1320×2868 for iPhone 6.9", 2064×2752 or 2752×2064 for iPad 13", and
+  1398×2034 or 2853×2007 for the two iPhone Duo placements.
 
 `.github/workflows/storelisting.yml` pushes the listings to both consoles whenever a merge to
 unfrozen `main` touches those paths, or via manual dispatch with a platform picker. Changes on
@@ -474,7 +475,7 @@ gracefully until `PLAY_SERVICE_ACCOUNT_JSON` exists; App Store sync uses the exi
 
 ### Screenshots
 
-Store screenshots are generated, not hand-taken:
+The iPhone 6.9", iPad 13", Play phone, and Play 10" tablet captures use the screenshot harness.
 
 The original screenshot profiles intentionally have no Music tab or Music module in their navigation.
 Preserve that configuration when refreshing their UI or adding the separate Music screenshot: the different navigation
@@ -488,25 +489,38 @@ profile hides Music explicitly, since admins can browse its catalog without Lida
    `flutter build web --release --no-pub -t test/preview/screenshot_main.dart -o build/web_screens`.
 3. Serve `build/web_screens` (e.g. `python3 -m http.server 8787 -d build/web_screens`) and run
    `cd app/tool/screenshots && npm install && node shoot.js http://localhost:8787 out`.
-   `shoot.js` drives system Chrome via Playwright at exact store pixel sizes (viewport ×
+   `shoot.js` drives system Chrome via Playwright at the capture pixel sizes (viewport ×
    deviceScaleFactor): iPhone 6.9" 1320×2868, iPad 13" 2064×2752, Play phone 1080×2400,
    Play 10" tablet 1600×2560. Routes and per-shot interactions live in `routes.js`.
    To capture only Music, append an empty device filter and `music`:
    `node shoot.js http://localhost:8787 out '' music`.
-4. Copy the outputs into the two fastlane screenshot directories above and commit; the merge
-   syncs them to the consoles.
+4. When refreshing a shot, replace its corresponding file in the Fastlane directory above.
+   Capture numbering can differ from listing order, so use the committed slot for that shot.
+   For iOS, update the reviewed dimensions and SHA-256 in
+   `app/ios/fastlane/screenshot_gallery.txt` and the gallery fixture in
+   `scripts/tests/test_appstore_release.rb`. The listing workflow syncs the committed directories.
 
-The stores cap what they will show: **10 screenshots per App Store device size, 8 per Play
-device type**. A shot's `skip` list in `routes.js` is how the two sets diverge — the numbering is
-assigned per device after skips, so each store gets a contiguous run. Demo dates (calendars,
-import times) are anchored to the run date rather than written down, because the Releases and
-Recently Added screens filter by recency: a hard-coded date eventually shoots an empty screen
-that looks like a real answer.
+The stores cap what they will show: **10 screenshots per App Store display set, 8 per Play
+device type**. A shot's `skip` list in `routes.js` controls which capture profiles include it.
+The script numbers captures per device after skips. Demo dates (calendars, import times) are
+anchored to the run date because Releases and Recently Added filter by recency.
 
-Music occupies App Store slot 9, replacing TV home. On Play, the TV library screenshot
-moves from slot 8 to slot 5, replacing Movie detail; Music takes slot 8. Apply this order to
-both phone and tablet sets. Refresh stale UI from the current app while keeping the original
-views and their navigation without Music.
+The App Store iPhone 6.9" and iPad 13" listings both use Music in slot 3. The iPad set uses
+landscape for slots 1–5 and portrait for slots 6–10. The Play phone and 10" tablet listings
+both use TV Library in slot 5 and Music in slot 8.
+
+The iPhone Duo listing uses the two branded simulator captures in
+[`branding/storefront/ios-duo/en-US/`](../branding/storefront/ios-duo/en-US/README.md).
+Fastlane uploads them to one `APP_IPHONE_DUO` set, with `iphoneduo_01_outer_portrait.png`
+first and `iphoneduo_02_inner_landscape.png` second. The Play listing has only the phone and
+10" tablet galleries. The App Store production metadata lane uploads the gallery from the
+selected frozen candidate, using `APP_STORE_SCREENSHOTS_PATH`; the review submission step
+uses the same frozen path and skips screenshot uploads. Every iOS metadata sync checks the
+complete reviewed `en-US` gallery before writing and stops if the editable version, or the
+live version a new editable version would inherit, has an unexpected screenshot set.
+After sync and again before submission, Fastlane verifies the selected editable version's
+screenshot order, processing state, and original-file checksums.
+
 The Downloads screenshot uses the Content view, with artwork and progress grouped by title.
 
 Music uses the real album selection from the README, captured from ListenBrainz on 2026-09-26.
