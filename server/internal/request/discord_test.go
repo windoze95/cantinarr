@@ -157,7 +157,7 @@ func TestDiscordPosterReadsTheRequestedBookRecord(t *testing.T) {
 			}
 			id := seedDiscordRequest(t, s, uid, instanceID, "book", "old-lookup", "ebook", tc.recordID)
 			subject := discordnotify.Subject{RequestID: id, MediaType: "book", ForeignID: "canonical", InstanceID: instanceID}
-			if got := s.DiscordPoster(context.Background(), subject); got != tc.want {
+			if got := s.DiscordPoster(context.Background(), subject, nil, nil); got != tc.want {
 				t.Fatalf("poster = %q, want %q", got, tc.want)
 			}
 			if want := int32(min(tc.recordID, 1)); reads.Load() != want {
@@ -187,8 +187,131 @@ func TestDiscordPosterUsesADeliveredBookFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	subject := discordnotify.Subject{RequestID: id, MediaType: "book", InstanceID: instanceID}
-	if got := s.DiscordPoster(context.Background(), subject); got != "https://covers.example.org/audio.jpg" {
+	if got := s.DiscordPoster(context.Background(), subject, nil, nil); got != "https://covers.example.org/audio.jpg" {
 		t.Fatalf("poster = %q", got)
+	}
+}
+
+// Each format of a title is its own record with its own cover. A post shows
+// a cover from a format it announces, read from that format's record, and
+// never borrows one from a format it does not announce.
+func TestDiscordPosterShowsAnAnnouncedFormatsCover(t *testing.T) {
+	const ebookCover, audioCover = "https://covers.example.org/ebook.jpg", "https://covers.example.org/audio.jpg"
+	books := map[string]string{
+		"/api/v1/book/7": `{"id":7,"mediaType":"ebook","images":[{"remoteUrl":"` + ebookCover + `"}]}`,
+		"/api/v1/book/8": `{"id":8,"mediaType":"audiobook","images":[{"remoteUrl":"` + audioCover + `"}]}`,
+		"/api/v1/book/9": `{"id":9,"mediaType":"audiobook","images":[{"remoteUrl":"http://chaptarr:8789/MediaCover/Books/9/cover.jpg"}]}`,
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := books[r.URL.Path]
+		if !ok {
+			t.Errorf("unexpected lookup: %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, body)
+	}))
+	defer upstream.Close()
+	s, uid := newChaptarrBookTestService(t, upstream.URL)
+	var instanceID string
+	if err := s.db.QueryRow(`SELECT id FROM service_instances`).Scan(&instanceID); err != nil {
+		t.Fatal(err)
+	}
+	// request saves a book request; a negative record means that format has
+	// no delivery row.
+	request := func(format string, legacy, ebook, audiobook int) int64 {
+		id := seedDiscordRequest(t, s, uid, instanceID, "book", "canonical", format, legacy)
+		for _, d := range []struct {
+			format string
+			record int
+		}{{"ebook", ebook}, {"audiobook", audiobook}} {
+			if d.record < 0 {
+				continue
+			}
+			if _, err := s.db.Exec(`INSERT INTO request_dispatch(request_id,format,state,book_record_id) VALUES(?,?,'complete',?)`, id, d.format, d.record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return id
+	}
+	both, unusable := request("both", 0, 7, 8), request("both", 0, 7, 9)
+	legacy := request("both", 7, -1, -1)
+	ebookOnly, audioOnly := request("ebook", 0, 7, -1), request("audiobook", 0, -1, 8)
+	ebook := discordnotify.Unit{Key: "ebook", Label: "eBook ready", Format: "ebook"}
+	audiobook := discordnotify.Unit{Key: "audiobook", Label: "Audiobook ready", Format: "audiobook"}
+	for _, tc := range []struct {
+		name     string
+		request  int64
+		units    []discordnotify.Unit
+		requests []int64
+		want     string
+	}{
+		{"audiobook after its ebook", both, []discordnotify.Unit{audiobook}, []int64{both}, audioCover},
+		{"ebook", both, []discordnotify.Unit{ebook}, []int64{both}, ebookCover},
+		{"both formats", both, []discordnotify.Unit{audiobook, ebook}, []int64{both}, audioCover},
+		{"narration", both, []discordnotify.Unit{{Key: "narration:en", Label: "Recording available: English", Format: "audiobook", BookID: 8}}, []int64{both}, audioCover},
+		{"announced format has no public cover", unusable, []discordnotify.Unit{audiobook}, []int64{unusable}, ""},
+		{"another announced format has one", unusable, []discordnotify.Unit{audiobook, ebook}, []int64{unusable}, ebookCover},
+		{"one record for both formats", legacy, []discordnotify.Unit{audiobook}, []int64{legacy}, ""},
+		{"grouped requests", ebookOnly, []discordnotify.Unit{audiobook}, []int64{ebookOnly, audioOnly}, audioCover},
+		{"request post", audioOnly, nil, nil, audioCover},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subject := discordnotify.Subject{RequestID: tc.request, MediaType: "book", ForeignID: "canonical", InstanceID: instanceID}
+			if got := s.DiscordPoster(context.Background(), subject, tc.units, tc.requests); got != tc.want {
+				t.Fatalf("poster = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A cover address is checked before it is picked: one that could disclose a
+// private link or a credential is skipped for the next, and with none usable
+// the post goes out without artwork.
+func TestDiscordPosterSkipsUnusableCoverURLs(t *testing.T) {
+	const cover = "https://covers.example.org/castle.jpg"
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"plain http", "http://covers.example.org/castle.jpg"},
+		{"credentials", "https://reader:secret@covers.example.org/castle.jpg"},
+		{"query token", "https://covers.example.org/castle.jpg?apikey=secret"},
+		{"fragment", "https://covers.example.org/castle.jpg#cover"},
+		{"cluster name", "https://chaptarr/MediaCover/Books/7/cover.jpg"},
+		{"private address", "https://192.168.1.20/MediaCover/Books/7/cover.jpg"},
+		{"local name", "https://nas.local/MediaCover/Books/7/cover.jpg"},
+		{"relative path", "/MediaCoverProxy/book/7/cover.jpg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var images string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"id":7,"mediaType":"ebook","images":%s}`, images)
+			}))
+			defer upstream.Close()
+			s, uid := newChaptarrBookTestService(t, upstream.URL)
+			var instanceID string
+			if err := s.db.QueryRow(`SELECT id FROM service_instances`).Scan(&instanceID); err != nil {
+				t.Fatal(err)
+			}
+			id := seedDiscordRequest(t, s, uid, instanceID, "book", "canonical", "ebook", 7)
+			subject := discordnotify.Subject{RequestID: id, MediaType: "book", InstanceID: instanceID}
+			images = `[{"remoteUrl":"` + tc.raw + `"},{"remoteUrl":"` + cover + `"}]`
+			if got := s.DiscordPoster(context.Background(), subject, nil, nil); got != cover {
+				t.Fatalf("poster = %q, want the next image", got)
+			}
+			images = `[{"remoteUrl":"` + tc.raw + `"}]`
+			if got := s.DiscordPoster(context.Background(), subject, nil, nil); got != "" {
+				t.Fatalf("poster = %q, want none", got)
+			}
+		})
+	}
+	// The library's own host is private, whatever its name.
+	if got := publicCoverURL("https://books.example.org/MediaCover/Books/7/cover.jpg", "https://Books.example.org."); got != "" {
+		t.Fatalf("library host: %q", got)
+	}
+	if got := publicCoverURL(cover, "http://chaptarr:8789"); got != cover {
+		t.Fatalf("provider host: %q", got)
 	}
 }
 
@@ -207,7 +330,7 @@ func TestDiscordPosterDoesNotWaitForAStalledLibrary(t *testing.T) {
 	}
 	id := seedDiscordRequest(t, s, uid, instanceID, "book", "canonical", "ebook", 7)
 	start := time.Now()
-	if got := s.DiscordPoster(context.Background(), discordnotify.Subject{RequestID: id, MediaType: "book", InstanceID: instanceID}); got != "" {
+	if got := s.DiscordPoster(context.Background(), discordnotify.Subject{RequestID: id, MediaType: "book", InstanceID: instanceID}, nil, nil); got != "" {
 		t.Fatalf("poster = %q", got)
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {

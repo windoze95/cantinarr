@@ -73,9 +73,20 @@ func validHTML(t *testing.T, text string) {
 type posterSource struct {
 	fakeSource
 	poster string
+	// covers answers by format: the first announced format that has one.
+	covers map[string]string
+	asked  [][]Unit
 }
 
-func (p *posterSource) DiscordPoster(context.Context, Subject) string { return p.poster }
+func (p *posterSource) DiscordPoster(_ context.Context, _ Subject, units []Unit, _ []int64) string {
+	p.asked = append(p.asked, units)
+	for _, unit := range units {
+		if cover := p.covers[unit.Format]; cover != "" {
+			return cover
+		}
+	}
+	return p.poster
+}
 
 func TestTelegramRequestShape(t *testing.T) {
 	s := fixture(t)
@@ -233,6 +244,49 @@ func TestTelegramPostersAndPhotoFallback(t *testing.T) {
 				t.Fatalf("text request: %v", last)
 			}
 		})
+	}
+}
+
+// A book's formats can arrive apart. Each post asks for the cover of the
+// formats it announces, so a later audiobook is not shown with the ebook's.
+func TestTelegramBookPosterFollowsTheAnnouncedFormat(t *testing.T) {
+	s := fixture(t)
+	chat, on, events := testChat, true, map[string]bool{RequestAvailable: true}
+	if err := s.SaveTelegram(TelegramUpdate{Enabled: true, BotToken: testBotToken, ChatID: &chat, Poster: &on, Events: &events}, false); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, s, `INSERT INTO service_instances(id,service_type,name,url,api_key) VALUES('books','chaptarr','Books','http://chaptarr:8789','')`)
+	book := seed(t, s, "book")
+	execSQL(t, s, `UPDATE request_log SET tmdb_id=0,foreign_id='hc:4521',instance_id='books' WHERE id=?`, book)
+	shelf := Subject{RequestID: book, Title: "A book", MediaType: "book", ForeignID: "hc:4521", InstanceID: "books"}
+	ebook := Unit{Key: "ebook", Label: "eBook ready", Format: "ebook", ForeignID: "hc:4521"}
+	audiobook := Unit{Key: "audiobook", Label: "Audiobook ready", Format: "audiobook", ForeignID: "hc:4521"}
+	covers := map[string]string{"ebook": "https://covers.example.org/ebook.jpg", "audiobook": "https://covers.example.org/audiobook.jpg"}
+	f := &posterSource{covers: covers, fakeSource: fakeSource{views: map[int64]Availability{book: {Subject: shelf}}}}
+	s.SetSource(f)
+	c, _ := s.readDestination(s.db, destinationTelegram)
+	calls := telegramCapture(s)
+	for i, units := range [][]Unit{{ebook}, {ebook, audiobook}} {
+		f.views[book] = Availability{Subject: shelf, Units: units}
+		if err := s.recordAvailability(c, book, f.views[book], ""); err != nil {
+			t.Fatal(err)
+		}
+		now := s.now()
+		s.now = func() time.Time { return now.Add(61 * time.Second) }
+		if err := s.deliverOne(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(*calls) != i+1 {
+			t.Fatalf("post %d: %d Telegram calls", i+1, len(*calls))
+		}
+	}
+	if !reflect.DeepEqual(f.asked, [][]Unit{{ebook}, {audiobook}}) {
+		t.Fatalf("formats offered for artwork: %+v", f.asked)
+	}
+	for i, want := range []string{covers["ebook"], covers["audiobook"]} {
+		if call := (*calls)[i]; path.Base(call.method) != "sendPhoto" || call.body["photo"] != want {
+			t.Fatalf("post %d: %s %v", i+1, call.method, call.body["photo"])
+		}
 	}
 }
 

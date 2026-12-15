@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -451,13 +453,14 @@ func (s *Service) wakeDiscordAvailability() {
 
 // DiscordPoster reuses the bounded metadata lookup. Only public artwork from
 // the metadata provider is handed to a channel; private arr URLs and
-// credentials are never exposed.
-func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subject) string {
+// credentials are never exposed. units and requestIDs are what an
+// availability post announces; other posts pass neither.
+func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subject, units []discordnotify.Unit, requestIDs []int64) string {
 	if ctx.Err() != nil {
 		return ""
 	}
 	if subject.MediaType == "book" {
-		return s.bookPoster(ctx, subject)
+		return s.bookPoster(ctx, subject, units, requestIDs)
 	}
 	if subject.MediaType != "movie" && subject.MediaType != "tv" {
 		return ""
@@ -471,15 +474,30 @@ func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subje
 	return "https://image.tmdb.org/t/p/w500" + path
 }
 
-// bookPoster returns the metadata provider's copy of a requested book's cover,
-// read from the library record the request was delivered to. A request without
-// a record goes without artwork: finding it would cost a catalog search.
-func (s *Service) bookPoster(ctx context.Context, subject discordnotify.Subject) string {
+// bookPoster returns the metadata provider's copy of a cover from a format the
+// post announces, read from the library record that format was delivered to:
+// an audiobook that arrives after its ebook gets the audiobook's cover, never
+// the ebook's. Other posts announce the request's own formats. A format
+// without a record goes without artwork: finding it would cost a catalog
+// search.
+func (s *Service) bookPoster(ctx context.Context, subject discordnotify.Subject, units []discordnotify.Unit, requestIDs []int64) string {
 	if s.registry == nil {
 		return ""
 	}
-	var recordID int
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(NULLIF(d.book_record_id,0)),r.book_record_id,0) FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE r.id=?`, subject.RequestID).Scan(&recordID); err != nil || recordID <= 0 {
+	if len(requestIDs) == 0 {
+		requestIDs = []int64{subject.RequestID}
+	}
+	if len(units) == 0 {
+		var format string
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(book_format,'') FROM request_log WHERE id=?`, subject.RequestID).Scan(&format); err != nil {
+			return ""
+		}
+		for _, f := range expandBookFormat(format) {
+			units = append(units, discordnotify.Unit{Format: f})
+		}
+	}
+	var library string
+	if err := s.db.QueryRowContext(ctx, `SELECT url FROM service_instances WHERE id=?`, subject.InstanceID).Scan(&library); err != nil {
 		return ""
 	}
 	client, err := s.registry.GetChaptarrClient(subject.InstanceID)
@@ -488,14 +506,67 @@ func (s *Service) bookPoster(ctx context.Context, subject discordnotify.Subject)
 	}
 	ctx, cancel := context.WithTimeout(ctx, posterLookupBudget)
 	defer cancel()
-	book, err := client.GetBookContext(ctx, recordID)
-	if err != nil || book == nil {
-		return ""
-	}
-	for _, img := range book.Images {
-		if cover := externalCoverURL(img.RemoteURL); cover != "" {
-			return cover
+	read := map[int]bool{}
+	for _, unit := range units {
+		// A narration unit names its audiobook record; other units name only
+		// their format, whose record each request's delivery saved.
+		var records []int
+		if unit.BookID > 0 {
+			records = []int{unit.BookID}
+		} else {
+			for _, id := range requestIDs {
+				var recordID int
+				if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0) FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id AND d.format=? WHERE r.id=?`, unit.Format, id).Scan(&recordID); err == nil {
+					records = append(records, recordID)
+				}
+			}
+		}
+		for _, recordID := range records {
+			if recordID <= 0 || read[recordID] {
+				continue
+			}
+			read[recordID] = true
+			// A request saved before per-format delivery names one record
+			// for both formats, so the record must be the announced format.
+			book, err := client.GetBookContext(ctx, recordID)
+			if err != nil || book == nil || recordFormat(*book) != unit.Format {
+				continue
+			}
+			for _, img := range book.Images {
+				if cover := publicCoverURL(img.RemoteURL, library); cover != "" {
+					return cover
+				}
+			}
 		}
 	}
 	return ""
+}
+
+// publicCoverURL returns raw if a channel can be handed it: https on a named
+// public host other than the library's own, with no credentials, query or
+// fragment. Anything else could disclose a private link or a credential, so
+// the caller moves on to the next image. Providers serve covers from named
+// CDNs, so an address literal, a single-label name and a local-only suffix
+// are all refused without a DNS lookup.
+func publicCoverURL(raw, library string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return ""
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if !strings.Contains(host, ".") {
+		return ""
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return ""
+	}
+	for _, local := range []string{".localhost", ".local", ".internal", ".lan", ".home.arpa"} {
+		if strings.HasSuffix(host, local) {
+			return ""
+		}
+	}
+	if origin, err := url.Parse(library); err == nil && strings.TrimSuffix(strings.ToLower(origin.Hostname()), ".") == host {
+		return ""
+	}
+	return raw
 }
