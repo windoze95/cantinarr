@@ -1,12 +1,55 @@
 require "base64"
+require "digest"
 require "minitest/autorun"
 require "tempfile"
 require "tmpdir"
 require "fileutils"
+require "yaml"
+
+ENV["FASTLANE_SKIP_UPDATE_CHECK"] = "1"
+ENV["FASTLANE_OPT_OUT_USAGE"] = "1"
+gem "fastlane", "2.241.2"
+require "fastlane"
+require "deliver"
 
 # Execute the real lane body with a recording store boundary. A regression to
 # selecting the newest build fails even when the requested build is older.
 class AppStoreReleaseTest < Minitest::Test
+  IOS = File.expand_path("../../app/ios", __dir__)
+  SCREENSHOTS = File.join(IOS, "fastlane/screenshots")
+
+  # #800 shipped iPhone and iPad order and artwork, plus the approved Duo pair.
+  GALLERY = {
+    "APP_IPHONE_67" => <<~SHOTS,
+      iphone69_01_discover.png 1320x2868 0c9d971cc2a5cf1993f354db8679e076f99dca142d5a935fbb82ee8594ff1ecc
+      iphone69_02_books.png 1320x2868 fd3ff713f4845d8ff590e06b06e24a0dfdcb832a7d71fc2447026292ff10dde8
+      iphone69_03_music.png 1320x2868 221a9aeb1a1bbbdf5a9295c8bde48cbe28faaf471750917c3b6f5bc5c1cc0fc2
+      iphone69_04_approvals.png 1320x2868 5fd76dcdb01b4d5195895d2fba47b969b273d630a03f8a022a0a52dd7ee621ae
+      iphone69_05_downloads.png 1320x2868 3899aec21978d3ab226736ac0d2a4aa61b676f23af2bb3a6ee1337f709c2f769
+      iphone69_06_seasons.png 1320x2868 77c156567658912c5b4bbd8f49d599a8f6f18c823848b59a81922052a9b87721
+      iphone69_07_search.png 1320x2868 ae30d0bef7b379ecfc3706c0db3e2ef205330eb62ba62a11a1be5e6f16acba50
+      iphone69_08_movie_detail.png 1320x2868 9ab7ff1706def5f4c79bae12c841efab5248300c4ccad1f7b822d36b69947203
+      iphone69_09_releases.png 1320x2868 8b831383a95c62e3bc7f791b21ed8dfa4d10afc89541c4641f2cae9f32f01856
+      iphone69_10_tv_library.png 1320x2868 790a6c0793b6e9838b0c4ac7b6e1df0aa4a0e4e717fb0e172729663023690abd
+    SHOTS
+    "APP_IPAD_PRO_3GEN_129" => <<~SHOTS,
+      ipad13_01_discover.png 2752x2064 9eb0db6865e1cc09ff8931d4dfc574db6ae78b5efe8318baa84116de2a610f24
+      ipad13_02_books.png 2752x2064 21bf1d7c280076f6c54e55c6d83f6275adc30b7900a235221df49d4dcbd42468
+      ipad13_03_music.png 2752x2064 c32ae3161b7ec705af8b97d68f751c3ce61053b9d61d59d6d7e46fb189c1955b
+      ipad13_04_approvals.png 2752x2064 eb064fdc014de865e6cea09c2b337e75dab5430ed908895a9cc661773116ce44
+      ipad13_05_downloads.png 2752x2064 abb7eae9d2089591f55824a81bff4737a07c448805691b5ba78f99248df79cef
+      ipad13_06_seasons.png 2064x2752 a259c45dfb9754769f241a8023803ea49d0644397b9f326f25824bf9251a664e
+      ipad13_07_search.png 2064x2752 efbbd97899e4450441b4ae98bf2a8bc70f94e0bdd0835dd61eb3c60350be1da1
+      ipad13_08_movie_detail.png 2064x2752 582c7b26736d5bf27a752812f0f1250ad545dd2af7166a650abfda35138ac1ed
+      ipad13_09_releases.png 2064x2752 4d12e01fd4b4242c7781b7da6bb514317191d6ea7f9a642fb6cafbc8e34e9d80
+      ipad13_10_tv_library.png 2064x2752 368042b5f3775cceaa7875a69387bdeadc9896930c46312ac1cc5839c74629dc
+    SHOTS
+    "APP_IPHONE_DUO" => <<~SHOTS,
+      iphoneduo_01_outer_portrait.png 1398x2034 75c1cfc32be4da5e9a2a150dc58e3a7f3f01e1d8d38afa403c857c63309a3033
+      iphoneduo_02_inner_landscape.png 2853x2007 5016c7dcc6038bb21866060faf272a9f5c8bd49623bdbc41d983e2f48031a1dd
+    SHOTS
+  }.freeze
+
   class Store
     UI = Class.new do
       def self.user_error!(message)
@@ -44,7 +87,7 @@ class AppStoreReleaseTest < Minitest::Test
     def initialize
       @lanes = {}
       @submissions = []
-      instance_eval(File.read(File.expand_path("../../app/ios/fastlane/Fastfile", __dir__)))
+      instance_eval(File.read(File.join(IOS, "fastlane/Fastfile")))
     end
 
     def default_platform(_value); end
@@ -60,6 +103,40 @@ class AppStoreReleaseTest < Minitest::Test
     def release; @lanes.fetch(:release).call; end
     def metadata; @lanes.fetch(:metadata).call; end
     def next_build_number; @lanes.fetch(:next_build_number).call; end
+  end
+
+  # Stand-ins for the ASC API. Deliver creates the sets, uploads into them,
+  # and orders their contents even when ASC returns them out of order.
+  class ScreenshotSet
+    Screenshot = Struct.new(:id, :file_name, :path, :source_file_checksum, :asset_delivery_state)
+
+    attr_reader :screenshot_display_type
+
+    def initialize(display_type)
+      @screenshot_display_type = display_type
+      @uploads = []
+    end
+
+    def upload_screenshot(path:, wait_for_processing:)
+      name = File.basename(path)
+      @uploads << Screenshot.new(name, name, path, Digest::MD5.file(path).hexdigest, { "state" => "COMPLETE" })
+    end
+
+    def app_screenshots
+      @ordered || @uploads.sort_by(&:file_name).reverse
+    end
+
+    def reorder_screenshots(app_screenshot_ids:)
+      @ordered = app_screenshot_ids.map { |id| @uploads.find { |shot| shot.id == id } }
+    end
+  end
+
+  ScreenshotLocalization = Struct.new(:locale, :get_app_screenshot_sets) do
+    def create_app_screenshot_set(attributes:)
+      set = ScreenshotSet.new(attributes.fetch(:screenshotDisplayType))
+      get_app_screenshot_sets << set
+      set
+    end
   end
 
   Localization = Struct.new(:locale, :whats_new)
@@ -93,6 +170,7 @@ class AppStoreReleaseTest < Minitest::Test
     @metadata = Dir.mktmpdir("appstore-release-test")
     ENV["APP_STORE_METADATA_PATH"] = @metadata
     ENV.delete("APP_STORE_PRODUCTION_SUBMISSION")
+    ENV.delete("APP_STORE_SCREENSHOTS_PATH")
     FileUtils.mkdir_p(File.join(@metadata, "en-US"))
     @notes_path = File.join(@metadata, "en-US", "release_notes.txt")
     File.write(@notes_path, NOTES + "\n")
@@ -115,8 +193,73 @@ class AppStoreReleaseTest < Minitest::Test
     assert_equal "42", request[:build_number]
     assert_equal "1.0.0", request[:app_version]
     assert_equal true, request[:skip_binary_upload]
+    assert_equal true, request[:skip_screenshots]
     assert_equal false, request[:automatic_release]
     assert_equal true, request[:phased_release]
+  end
+
+  def assert_delivered_gallery(options)
+    previous_cache = Deliver.cache
+    assert_equal true, options[:overwrite_screenshots]
+    uploader = Deliver::UploadScreenshots.new
+    screenshots = uploader.collect_screenshots(options)
+    localization = ScreenshotLocalization.new("en-US", [])
+    version = Struct.new(:version_string, :get_app_store_version_localizations).new("1.0.0", [localization])
+    app = Object.new
+    app.define_singleton_method(:get_edit_app_store_version) { |platform:| version }
+    Deliver.cache = { app: app }
+    capture_subprocess_io do
+      uploader.upload(options.merge(platform: "ios", screenshot_processing_timeout: 1), screenshots)
+    end
+
+    sets = localization.get_app_screenshot_sets
+    assert_equal GALLERY.keys.sort, sets.map(&:screenshot_display_type).sort
+    uploaded_paths = sets.flat_map(&:app_screenshots).map(&:path)
+    image_paths = Dir.glob(File.join(options.fetch(:screenshots_path), "**", "*"), File::FNM_DOTMATCH)
+                     .select { |path| File.file?(path) && File.extname(path).match?(/\A\.(png|jpe?g)\z/i) }
+    assert_equal image_paths.sort, uploaded_paths.sort
+    sets.each do |set|
+      actual = set.app_screenshots.map do |shot|
+        [shot.file_name, FastImage.size(shot.path).join("x"), Digest::SHA256.file(shot.path).hexdigest]
+      end
+      assert_equal GALLERY.fetch(set.screenshot_display_type).lines.map(&:split), actual, set.screenshot_display_type
+    end
+  ensure
+    Deliver.cache = previous_cache
+  end
+
+  def test_default_metadata_delivers_the_full_approved_gallery_in_order
+    Dir.chdir(IOS) do
+      @store.metadata
+      options = @store.submissions.fetch(0)
+      assert_equal SCREENSHOTS, File.expand_path(options.fetch(:screenshots_path))
+      assert_delivered_gallery(options)
+    end
+  end
+
+  def test_production_metadata_delivers_the_same_gallery_from_the_selected_checkout
+    workflow = YAML.safe_load_file(File.expand_path("../../.github/workflows/appstore-release.yml", __dir__))
+    steps = workflow.fetch("jobs").fetch("release").fetch("steps")
+    checkout = steps.find { |step| step.dig("with", "path") == ".release-source" }
+    assert_equal '${{ steps.build.outputs.sha }}', checkout.dig("with", "ref")
+    submit = steps.find { |step| step.dig("env", "APP_STORE_PRODUCTION_SUBMISSION") == "true" }
+    assert_equal ["fastlane metadata", "fastlane release"], submit.fetch("run").lines.map(&:strip).grep(/\Afastlane /)
+    override = submit.fetch("env").fetch("APP_STORE_SCREENSHOTS_PATH")
+    assert_equal '${{ github.workspace }}/.release-source/app/ios/fastlane/screenshots', override
+
+    Dir.mktmpdir("selected-ios-candidate") do |workspace|
+      frozen_screenshots = override.sub('${{ github.workspace }}', workspace)
+      FileUtils.mkdir_p(File.dirname(frozen_screenshots))
+      FileUtils.cp_r(SCREENSHOTS, frozen_screenshots)
+      ENV["APP_STORE_SCREENSHOTS_PATH"] = frozen_screenshots
+      ENV["APP_STORE_PRODUCTION_SUBMISSION"] = "true"
+      Dir.chdir(IOS) do
+        @store.metadata
+        options = @store.submissions.fetch(0)
+        assert_equal frozen_screenshots, options.fetch(:screenshots_path)
+        assert_delivered_gallery(options)
+      end
+    end
   end
 
   def test_stale_frozen_notes_stop_production_before_metadata_upload

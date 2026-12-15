@@ -1,3 +1,4 @@
+require "digest"
 require "fileutils"
 require "tmpdir"
 require "minitest/autorun"
@@ -7,7 +8,9 @@ ENV["FASTLANE_SKIP_ACTION_SUMMARY"] = "1"
 ENV["FASTLANE_HIDE_TIMESTAMP"] = "1"
 ENV["FASTLANE_OPT_OUT_USAGE"] = "1"
 
+gem "fastlane", "2.241.2"
 require "fastlane"
+require "fastimage"
 require "supply"
 require "supply/options"
 require "supply/client"
@@ -17,10 +20,36 @@ Fastlane.load_actions
 # No credentials, Android SDK, bundle parsing, or network calls are needed.
 class PlayReleaseTest < Minitest::Test
   FASTFILE = File.expand_path("../../app/android/fastlane/Fastfile", __dir__)
+  ANDROID = File.expand_path("..", File.dirname(FASTFILE))
   VERSION_CODE = 244
+
+  # The complete #674 Play gallery, in Supply upload order.
+  GALLERY = {
+    "phoneScreenshots" => <<~SHOTS,
+      01_discover.png 1080x2400 ba24bf4d9a5ea56b58f0271f27a5662d40f9882b7f4bb08bf073556efda9c86b
+      02_seasons.png 1080x2400 cf540c335183515abb47cf5cd167b610f88c9fc01167d344700adac1dca0588d
+      03_search.png 1080x2400 75bed4b5299e5a5e549d61ad9e6be59ca4d057bb7351a515b20de0bcdd943c41
+      04_books.png 1080x2400 f3177b03692a8979f62db0a8c155537a0748b8461f1ff8d622dc3ede9e924c76
+      05_tv_library.png 1080x2400 3ead814f92f604478787b759ea4af8e7e947d6197f4235adbc92a94fdc96b1b6
+      06_releases.png 1080x2400 230c4402b3bec2862b39392731e254fc717669a690fd27ee3df67fac703749fa
+      07_downloads.png 1080x2400 dc054f8822f53be2fcaba7ed930dd5d91c90046ad0411e2230fc16bc53a165c0
+      08_music.png 1080x2400 4ad3df866ebb5487f39379490dc8ae13bb08d97d1c2cfd4db131c5e9577f4a5c
+    SHOTS
+    "tenInchScreenshots" => <<~SHOTS,
+      01_discover.png 1600x2560 34ac6f978f459e67fa3bb3c73c4a47e115a204102a3b2f07acd47f81033b2b06
+      02_seasons.png 1600x2560 3e80dd5f8e9768e0fb66b28372aa084f932447178410b6a422b1eaf1ebf49197
+      03_search.png 1600x2560 ec97ba50d41920026187414172a7e9e8e8341aa17573d15ac2596fe715545bd6
+      04_books.png 1600x2560 b24256b4bac8a2288842e7aad50c9affb56ef961eba39e8c54f416be098d4fb4
+      05_tv_library.png 1600x2560 1c8eafdb88d1584eadb6bda6280cb743fe7877065c7a2a76474b7dd2bedd49ab
+      06_releases.png 1600x2560 3a02a87d394ce97fdd1aeb1e4477d11c5727cc952b6ad7b496bb0a02b0dc38e1
+      07_downloads.png 1600x2560 beecea2a6a64774129c278e91fea716fffd8c57f8ca8e8a9847f9c4b95b23bc6
+      08_music.png 1600x2560 b43fdba977653fd8f518fc8a7cc462073dcc2866e086e3429a1b12c0e7c83302
+    SHOTS
+  }.freeze
 
   class PlayClient
     attr_reader :published, :bundle_uploads, :commits, :update_attempts
+    attr_reader :image_uploads, :cleared_screenshot_sets
     attr_accessor :fail_track, :extra_alpha_release
 
     def initialize
@@ -28,6 +57,8 @@ class PlayReleaseTest < Minitest::Test
       @bundle_uploads = 0
       @commits = 0
       @update_attempts = []
+      @image_uploads = []
+      @cleared_screenshot_sets = []
     end
 
     def release(code)
@@ -79,7 +110,17 @@ class PlayReleaseTest < Minitest::Test
     end
 
     def listing_for_language(language)
-      Google::Apis::AndroidpublisherV3::Listing.new(language: language)
+      listing = Google::Apis::AndroidpublisherV3::Listing.new(language: language)
+      def listing.save; end
+      listing
+    end
+
+    def clear_screenshots(image_type:, language:)
+      @cleared_screenshot_sets << [language, image_type]
+    end
+
+    def upload_image(image_path:, image_type:, language:)
+      @image_uploads << [language, image_type, image_path]
     end
 
     def commit_current_edit!
@@ -130,6 +171,34 @@ class PlayReleaseTest < Minitest::Test
     assert_equal [code.to_s], release.version_codes
     assert_equal status, release.status
     release
+  end
+
+  def test_listing_uploads_only_the_approved_screenshot_sets_in_order
+    ENV.delete("SUPPLY_METADATA_PATH")
+    ENV.delete("SUPPLY_SYNC_IMAGE_UPLOAD")
+    Dir.chdir(ANDROID) do
+      capture_subprocess_io do
+        @@fastfile ||= Fastlane::FastFile.new.parse(File.read(FASTFILE))
+        @@fastfile.runner.execute(:listing, :android)
+      end
+    end
+
+    expected_sets = GALLERY.keys.map { |type| ["en-US", type] }
+    assert_equal expected_sets.sort, @play.cleared_screenshot_sets.sort
+    uploads = @play.image_uploads.reject { |_, type, _| %w[icon featureGraphic].include?(type) }
+    by_set = uploads.group_by { |language, type, _| [language, type] }
+    assert_equal expected_sets.sort, by_set.keys.sort
+    metadata = File.join(ANDROID, "fastlane/metadata/android")
+    graphics = %w[icon.png featureGraphic.png].map { |name| File.join(metadata, "en-US/images", name) }
+    screenshot_paths = Dir.glob(File.join(metadata, "*/images/**/*"), File::FNM_DOTMATCH)
+                          .select { |path| File.file?(path) } - graphics
+    assert_equal screenshot_paths.sort, uploads.map(&:last).sort
+    by_set.each do |(_, type), images|
+      actual = images.map do |_, _, path|
+        [File.basename(path), FastImage.size(path).join("x"), Digest::SHA256.file(path).hexdigest]
+      end
+      assert_equal GALLERY.fetch(type).lines.map(&:split), actual, type
+    end
   end
 
   def test_default_publishes_one_bundle_and_its_notes_to_both_tracks
