@@ -90,12 +90,17 @@ platform :ios do
     client = Spaceship::ConnectAPI
     begin
       pages = lambda do |response, &check|
-        response.all_pages.flat_map do |page|
+        totals = []
+        models = response.all_pages.flat_map do |page|
           records = page.body&.fetch("data", nil)
           raise "Missing collection" unless records.is_a?(Array)
+          paging = page.body.dig("meta", "paging")
+          totals << paging["total"] if paging&.key?("total")
           records.each(&check) if check
           page.to_models
         end
+        raise "Incomplete collection" unless totals.all? { |total| total == models.size }
+        models
       end
       localizations = pages.call(client.get_app_store_version_localizations(app_store_version_id: version.id))
       unless localizations.all? { |entry| !entry.locale.to_s.empty? } && localizations.map(&:locale).uniq.size == localizations.size

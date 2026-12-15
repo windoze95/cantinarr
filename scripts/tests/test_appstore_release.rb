@@ -72,11 +72,12 @@ class AppStoreReleaseTest < Minitest::Test
           version = [App.record.editable, App.record.live].compact.find { |entry| entry.id == app_store_version_id }
           locales = version.sets.keys.map(&:first).uniq
           locales |= ["en-US"]
+          locales |= Array(version.extra_locales)
           data = locales.map do |locale|
             { "type" => "appStoreVersionLocalizations", "id" => "#{version.id}/#{locale}", "attributes" => { "locale" => locale } }
           end
           # Put a second locale on a later page so preflight must follow links.
-          response(data.first(1), rest: data.drop(1))
+          response(data.first(1), rest: data.drop(1), totals: version.localization_totals)
         end
 
         def self.get_app_screenshot_sets(app_store_version_localization_id:, includes:)
@@ -91,11 +92,14 @@ class AppStoreReleaseTest < Minitest::Test
               "relationships" => { "appScreenshots" => { "data" => linkage } } }
           end
           # Only linkage order is authoritative. The included records arrive reversed.
-          response(data, included: sets.values.compact.flatten.reverse)
+          totals = version.set_totals if locale == "en-US"
+          split = Array(totals).size > 1 ? 1 : data.size
+          response(data.first(split), rest: data.drop(split), totals: totals, included: sets.values.compact.flatten.reverse)
         end
 
-        def self.response(data, included: [], rest: [])
+        def self.response(data, included: [], rest: [], totals: nil)
           body = { "data" => data, "included" => included }
+          body["meta"] = { "paging" => { "total" => totals.first } } if totals&.first
           client = nil
           unless rest.empty?
             body["links"] = { "next" => "next-page" }
@@ -103,7 +107,7 @@ class AppStoreReleaseTest < Minitest::Test
             client.define_singleton_method(:get) do |url|
               raise "Unexpected page" unless url == "next-page"
 
-              ConnectAPI.response(rest)
+              ConnectAPI.response(rest, included: included, totals: totals&.drop(1))
             end
           end
           ::Spaceship::ConnectAPI::Response.new(body: body, client: client)
@@ -199,6 +203,8 @@ class AppStoreReleaseTest < Minitest::Test
 
   Localization = Struct.new(:locale, :whats_new)
   Version = Struct.new(:version_string, :notes, :sets) do
+    attr_accessor :localization_totals, :set_totals, :extra_locales
+
     def id; version_string; end
 
     def get_app_store_version_localizations
@@ -388,6 +394,56 @@ class AppStoreReleaseTest < Minitest::Test
       @app.editable = nil
     end
     assert_empty @store.submissions
+  end
+
+  def assert_incomplete_paging_rejected
+    complete = @app.editable
+    incomplete = complete.dup
+    yield incomplete
+    @app.editable = incomplete
+    error = assert_raises(ArgumentError) { @store.metadata }
+    assert_match "Could not read the complete iOS screenshot gallery", error.message
+    assert_empty @store.submissions
+
+    @app.editable = complete
+    metadata = Store.new
+    metadata.after_deliver = -> { @app.editable = incomplete }
+    assert_raises(ArgumentError) { metadata.metadata }
+    assert_equal 1, metadata.submissions.size
+
+    ENV["APP_BUILD_NUMBER"] = "42"
+    release = Store.new
+    assert_raises(ArgumentError) { release.release }
+    assert_empty release.submissions
+    @app.editable = complete
+  end
+
+  def test_paging_rejects_three_sets_when_four_are_reported
+    assert_incomplete_paging_rejected { |version| version.set_totals = [4] }
+  end
+
+  def test_paging_rejects_incomplete_localizations
+    assert_incomplete_paging_rejected { |version| version.localization_totals = [2] }
+  end
+
+  def test_paging_checks_totals_on_every_page
+    assert_incomplete_paging_rejected { |version| version.set_totals = [3, 4] }
+    assert_incomplete_paging_rejected do |version|
+      version.extra_locales = ["fr-FR"]
+      version.localization_totals = [3, 2]
+    end
+  end
+
+  def test_paging_accepts_totals_matching_the_combined_pages
+    @app.editable.extra_locales = ["fr-FR"]
+    @app.editable.localization_totals = [2, 2]
+    @app.editable.set_totals = [3, 3]
+    @store.metadata
+    assert_equal 1, @store.submissions.size
+    ENV["APP_BUILD_NUMBER"] = "42"
+    release = Store.new
+    release.release
+    assert_equal 1, release.submissions.size
   end
 
   def test_preflight_checks_again_before_retrying_a_failed_writer
