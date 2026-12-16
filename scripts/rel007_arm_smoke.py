@@ -12,9 +12,9 @@ import tempfile
 
 REPO = "ghcr.io/windoze95/cantinarr"
 SOURCE = "https://github.com/windoze95/cantinarr"
-INDEX = "sha256:54755bea7baeec5060950297a5a063eeee7e28a1f01e7a43fa559878acd0fada"
-CHILD = "sha256:6e2977adca1e5dd7cf55f08e351b8f5f8ff1707f8eeecdc7e9740081f4fdc2f7"
-REVISION = "75f6f6cb3b9df10f65b8a2d4e49e1037cb4c0846"
+INDEX = "sha256:646a239f66ddbbbf732f76f6a59a7c9d9c445099a9127b4d89b90ffc2ef52101"
+CHILD = "sha256:86b58b230b4de91a53be25445715c44b85bdf1e58712cb65cf611ce83ca000eb"
+REVISION = "8fcaea22be626f1fb124ef3af8f9f7ea6dacce0d"
 PLATFORM = "linux/arm64"
 PUID, PGID = 1234, 4321
 
