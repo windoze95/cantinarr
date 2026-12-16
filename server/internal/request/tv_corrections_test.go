@@ -29,6 +29,8 @@ type correctionLab struct {
 	metadataDown   bool
 	metadataDownID int
 	episodesDown   bool
+	queue          []map[string]any
+	queueDown      bool
 	extraSource    bool
 	missingTarget  bool
 	rootsDown      bool
@@ -186,6 +188,13 @@ func newCorrectionLab(t *testing.T) (*Service, int64, int64, *correctionLab) {
 				}
 			}
 			write(out)
+		case r.Method == "GET" && r.URL.Path == "/api/v3/queue":
+			if l.queueDown {
+				w.WriteHeader(503)
+				return
+			}
+			records := append([]map[string]any{}, l.queue...)
+			write(map[string]any{"totalRecords": len(records), "records": records})
 		case r.Method == "PUT" && r.URL.Path == "/api/v3/episode/monitor":
 			var body struct {
 				EpisodeIDs []int `json:"episodeIds"`

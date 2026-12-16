@@ -16,6 +16,12 @@ import (
 // Limit the fast path even when the provider's observation key is unchanged.
 const availabilityRefreshInterval = 5 * time.Minute
 
+// downloadHold bounds how long a TV request's new episodes wait for Sonarr to
+// finish downloading the show, counted from when Cantinarr handed the request
+// to Sonarr. A whole series fits well within it, and a download that never
+// finishes cannot keep the request from being announced.
+const downloadHold = 24 * time.Hour
+
 // Publish a completed sweep as a unit. A settings save can use its receipts
 // without waiting for provider I/O or inheriting a stale baseline after boot.
 type scanBaseline struct {
@@ -182,8 +188,13 @@ func (s *Service) scanAvailability(ctx context.Context) error {
 			continue
 		}
 		next.reads[id] = s.now()
+		watchers := []configuration{}
 		for _, w := range due[id] {
-			if err := s.recordAvailability(w.config, id, snapshot, key); err != nil {
+			watchers = append(watchers, w.config)
+		}
+		held := s.waitingForDownload(ctx, id, snapshot, watchers)
+		for _, w := range due[id] {
+			if err := s.recordAvailability(w.config, id, snapshot, key, held); err != nil {
 				lastErr = err
 				delete(next.reads, id)
 			}
@@ -192,7 +203,63 @@ func (s *Service) scanAvailability(ctx context.Context) error {
 	return lastErr
 }
 
-func (s *Service) recordAvailability(observed configuration, id int64, snapshot Availability, key string) error {
+// waitingForDownload reports whether a TV request's new episodes wait because
+// Sonarr is still downloading the show, so a whole series is one post. Only
+// the first downloadHold after delivery waits, and a check that fails
+// announces as before. Nothing is asked of Sonarr without a new episode.
+func (s *Service) waitingForDownload(ctx context.Context, id int64, snapshot Availability, watchers []configuration) bool {
+	source, ok := s.source.(interface {
+		DiscordDownloading(context.Context, int64) (bool, error)
+	})
+	if !ok || snapshot.Subject.MediaType != "tv" || snapshot.Baseline || len(snapshot.Units) == 0 {
+		return false
+	}
+	var delivered int64
+	err := s.db.QueryRow(`SELECT COALESCE(CAST(strftime('%s',COALESCE(completed_at,requested_at)) AS INTEGER),0) FROM request_log WHERE id=?`, id).Scan(&delivered)
+	if err != nil || delivered <= 0 || !s.now().Before(time.Unix(delivered, 0).Add(downloadHold)) {
+		return false
+	}
+	owed := false
+	for _, c := range watchers {
+		owed = owed || s.unannounced(c, id, snapshot.Units)
+	}
+	if !owed {
+		return false
+	}
+	downloading, err := source.DiscordDownloading(ctx, id)
+	return err == nil && downloading
+}
+
+// unannounced reports whether a read holds a unit the destination has not
+// recorded. A request older than the activation announces nothing on its
+// first read.
+func (s *Service) unannounced(c configuration, id int64, units []Unit) bool {
+	t := tables(c.destination)
+	var raw string
+	err := s.db.QueryRow(`SELECT seen FROM `+t.receipts+` WHERE request_id=? AND `+t.owner+`=? AND epoch=?`, id, c.destination, c.AvailabilityEpoch).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return id > c.AvailabilityFloor
+	}
+	seen := []Unit{}
+	if err != nil || json.Unmarshal([]byte(raw), &seen) != nil {
+		return false
+	}
+	keys := map[string]bool{}
+	for _, unit := range seen {
+		keys[unit.Key] = true
+	}
+	for _, unit := range units {
+		if !keys[unit.Key] {
+			return true
+		}
+	}
+	return false
+}
+
+// recordAvailability files a read's new units. held leaves owed units new
+// while Sonarr finishes the show; a request that has announced before posts
+// later episodes only with a season premiere.
+func (s *Service) recordAvailability(observed configuration, id int64, snapshot Availability, key string, held bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -219,6 +286,7 @@ func (s *Service) recordAvailability(observed configuration, id int64, snapshot 
 			return err
 		}
 	}
+	announced := len(seen) > 0
 	keys := map[string]bool{}
 	for _, unit := range seen {
 		keys[unit.Key] = true
@@ -226,15 +294,25 @@ func (s *Service) recordAvailability(observed configuration, id int64, snapshot 
 	added := false
 	novel := []Unit{}
 	for _, unit := range snapshot.Units {
-		if !keys[unit.Key] {
-			seen = append(seen, unit)
-			keys[unit.Key] = true
-			added = true
-			// A new activation's first read, or a repair re-filing existing
-			// work, only establishes the baseline.
-			if !initial || (id > c.AvailabilityFloor && !snapshot.Baseline) {
-				novel = append(novel, unit)
-			}
+		if keys[unit.Key] {
+			continue
+		}
+		// A new activation's first read, or a repair re-filing existing
+		// work, only establishes the baseline.
+		owed := !initial || (id > c.AvailabilityFloor && !snapshot.Baseline)
+		if owed && held {
+			continue
+		}
+		seen = append(seen, unit)
+		keys[unit.Key] = true
+		added = true
+		if owed {
+			novel = append(novel, unit)
+		}
+	}
+	if announced && len(novel) > 0 {
+		if novel, err = s.premieres(tx, c, snapshot.Subject, novel); err != nil {
+			return err
 		}
 	}
 	// An unchanged observation keeps its receipt: no write on every sweep.
@@ -253,17 +331,54 @@ func (s *Service) recordAvailability(observed configuration, id int64, snapshot 
 	return tx.Commit()
 }
 
-func (s *Service) batchAvailability(tx *sql.Tx, c configuration, subject Subject, part availabilityPart) error {
+// premieres keeps what an announced request may still post: the episodes of
+// a season whose premiere arrived with them, and anything that is not an
+// episode. A post that has not gone out yet still takes every new episode.
+func (s *Service) premieres(tx *sql.Tx, c configuration, subject Subject, units []Unit) ([]Unit, error) {
+	_, _, err := s.openBatch(tx, c, subject)
+	if err == nil {
+		return units, nil
+	}
+	if err != sql.ErrNoRows {
+		return nil, err
+	}
+	premiered := map[int]bool{}
+	for _, unit := range units {
+		if unit.Season > 0 && unit.Episode == 1 {
+			premiered[unit.Season] = true
+		}
+	}
+	kept := []Unit{}
+	for _, unit := range units {
+		if unit.Season <= 0 || unit.Episode <= 0 || premiered[unit.Season] {
+			kept = append(kept, unit)
+		}
+	}
+	return kept, nil
+}
+
+// availabilityGroup prefixes the event keys of one title's posts under the
+// destination's current activation.
+func availabilityGroup(c configuration, subject Subject) string {
 	identity := fmt.Sprintf("%s:%s:%d:%s", subject.InstanceID, subject.MediaType, subject.TmdbID, subject.ForeignID)
-	group := fmt.Sprintf("available:%d:%x:", c.AvailabilityEpoch, sha256.Sum256([]byte(identity)))
-	var rowID int64
-	var raw string
+	return fmt.Sprintf("available:%d:%x:", c.AvailabilityEpoch, sha256.Sum256([]byte(identity)))
+}
+
+// openBatch finds the title's post that is still inside its window.
+func (s *Service) openBatch(tx *sql.Tx, c configuration, subject Subject) (rowID int64, raw string, err error) {
+	t := tables(c.destination)
+	window := int64(c.GroupingMinutes) * 60
+	err = tx.QueryRow(`SELECT id,payload FROM `+t.outbox+` WHERE event_key LIKE ? AND `+t.owner+`=? AND revision=? AND status='pending' AND attempts=0 AND created_at>? ORDER BY id DESC LIMIT 1`, availabilityGroup(c, subject)+"%", c.destination, c.Revision, s.now().Unix()-window).Scan(&rowID, &raw)
+	return rowID, raw, err
+}
+
+func (s *Service) batchAvailability(tx *sql.Tx, c configuration, subject Subject, part availabilityPart) error {
 	now := s.now().Unix()
 	window := int64(c.GroupingMinutes) * 60
+	t := tables(c.destination)
 	// The first arrival owns the destination's fixed window. Appending an
 	// arrival never moves its deadline, including across process restarts.
-	t := tables(c.destination)
-	err := tx.QueryRow(`SELECT id,payload FROM `+t.outbox+` WHERE event_key LIKE ? AND `+t.owner+`=? AND revision=? AND status='pending' AND attempts=0 AND created_at>? ORDER BY id DESC LIMIT 1`, group+"%", c.destination, c.Revision, now-window).Scan(&rowID, &raw)
+	rowID, raw, err := s.openBatch(tx, c, subject)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
@@ -278,5 +393,5 @@ func (s *Service) batchAvailability(tx *sql.Tx, c configuration, subject Subject
 		return err
 	}
 	a := requestAlert{Kind: RequestAvailable, Subject: subject, Title: subject.Title, MediaType: subject.MediaType, Parts: []availabilityPart{part}}
-	return s.insertEvent(tx, c, fmt.Sprintf("%s%d:%d", group, now, part.RequestID), a, now+window)
+	return s.insertEvent(tx, c, fmt.Sprintf("%s%d:%d", availabilityGroup(c, subject), now, part.RequestID), a, now+window)
 }

@@ -53,7 +53,7 @@ func observeForAll(t *testing.T, s *Service, id int64, view Availability) {
 		t.Fatal(err)
 	}
 	for _, c := range active {
-		if err := s.recordAvailability(c, id, view, ""); err != nil {
+		if err := s.recordAvailability(c, id, view, "", false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -265,7 +265,7 @@ func TestUpgradeKeepsQueuedDiscordPostsAndAvailabilityReceipts(t *testing.T) {
 		t.Fatalf("Discord configuration changed during upgrade: %v", err)
 	}
 	// After the batch window closed, a replayed episode would open a new batch.
-	if err = upgraded.recordAvailability(c, show, view, "old-key"); err != nil || queued(t, upgraded, destinationDiscord, "pending") != 2 {
+	if err = upgraded.recordAvailability(c, show, view, "old-key", false); err != nil || queued(t, upgraded, destinationDiscord, "pending") != 2 {
 		t.Fatalf("upgrade replayed availability: %v", err)
 	}
 	messages := capture(upgraded)
@@ -463,7 +463,7 @@ func TestUnreadableDestinationIsIsolatedAndCanBeReset(t *testing.T) {
 			s = restarted
 			configure(broken)
 			// A result from the old activation must not seed the new target.
-			if err := s.recordAvailability(stale, old, Availability{Subject: v.Subject}, "stale"); err != nil {
+			if err := s.recordAvailability(stale, old, Availability{Subject: v.Subject}, "stale", false); err != nil {
 				t.Fatal(err)
 			}
 			scan()

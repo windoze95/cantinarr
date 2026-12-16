@@ -105,11 +105,11 @@ func TestWebhookPayloadCarriesEveryEvent(t *testing.T) {
 		s.ReportChanged(kind, 3, 1, 1)
 	}
 	c, _ := s.readDestination(s.db, destinationWebhook)
-	if err := s.recordAvailability(c, book, f.views[book], ""); err != nil {
+	if err := s.recordAvailability(c, book, f.views[book], "", false); err != nil {
 		t.Fatal(err)
 	}
 	f.views[book] = Availability{Subject: shelf, Units: []Unit{{Key: "ebook", Label: "eBook ready", Format: "ebook", ForeignID: "hc:4521"}}}
-	if err := s.recordAvailability(c, book, f.views[book], ""); err != nil {
+	if err := s.recordAvailability(c, book, f.views[book], "", false); err != nil {
 		t.Fatal(err)
 	}
 	created := s.now()

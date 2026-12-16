@@ -281,6 +281,69 @@ func TestDiscordTVSurvivesANewlyListedSeason(t *testing.T) {
 	}
 }
 
+func TestDiscordTVEpisodesNameTheirSeason(t *testing.T) {
+	s, _, response, l := deliveredSeasonOne(t)
+	l.mu.Lock()
+	for _, ep := range l.episodes {
+		if ep["id"] == 12 {
+			ep["hasFile"] = false
+		}
+	}
+	l.mu.Unlock()
+	view, err := s.DiscordAvailability(context.Background(), response.RequestID, true)
+	if err != nil || len(view.Units) != 1 {
+		t.Fatalf("season one: %+v %v", view, err)
+	}
+	// The missing episode still counts, so the post is not a whole season.
+	if unit := view.Units[0]; unit.Season != 1 || unit.Episode != 1 || unit.SeasonEpisodes != 2 {
+		t.Fatalf("episode identity: %+v", unit)
+	}
+}
+
+func TestDiscordDownloadingFollowsTheShowsSonarrQueue(t *testing.T) {
+	s, uid, response, l := deliveredSeasonOne(t)
+	item := func(id, series int, state string, messages ...string) map[string]any {
+		status := "ok"
+		lines := []map[string]any{}
+		if len(messages) > 0 {
+			status = "warning"
+			lines = append(lines, map[string]any{"title": "Release", "messages": messages})
+		}
+		return map[string]any{"id": id, "seriesId": series, "episodeId": 11, "status": "downloading", "trackedDownloadStatus": status, "trackedDownloadState": state, "statusMessages": lines, "size": 100, "sizeleft": 50}
+	}
+	for _, tc := range []struct {
+		name  string
+		queue []map[string]any
+		want  bool
+	}{
+		{"empty queue", nil, false},
+		{"another show", []map[string]any{item(1, 7, "downloading")}, false},
+		{"downloading", []map[string]any{item(1, 7, "downloading"), item(2, 42, "downloading")}, true},
+		{"waiting for its import pass", []map[string]any{item(3, 42, "importPending")}, true},
+		{"stalled", []map[string]any{item(4, 42, "downloading", "The download is stalled with no connections")}, false},
+		{"failed", []map[string]any{item(5, 42, "failed")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l.mu.Lock()
+			l.queue = tc.queue
+			l.mu.Unlock()
+			if got, err := s.DiscordDownloading(context.Background(), response.RequestID); err != nil || got != tc.want {
+				t.Fatalf("got %v %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+	l.mu.Lock()
+	l.queueDown = true
+	l.mu.Unlock()
+	if _, err := s.DiscordDownloading(context.Background(), response.RequestID); err == nil {
+		t.Fatal("an unreadable queue read as finished")
+	}
+	movie := seedDiscordRequest(t, s, uid, response.InstanceID, "movie", "", "", 0)
+	if got, err := s.DiscordDownloading(context.Background(), movie); err != nil || got {
+		t.Fatalf("a movie request was held: %v %v", got, err)
+	}
+}
+
 func TestDiscordTVOwnershipWithoutSonarrTMDBIDs(t *testing.T) {
 	s, _, response, l := deliveredSeasonOne(t)
 	// Sonarr v3 and v4 before 4.0.6 report no series TMDB id.

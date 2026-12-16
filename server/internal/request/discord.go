@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/windoze95/cantinarr-server/internal/arr"
 	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/contentnotify"
 	"github.com/windoze95/cantinarr-server/internal/discordnotify"
@@ -354,14 +355,69 @@ func (s *Service) requestTVAvailability(ctx context.Context, id int64, r *resolv
 			}
 		}
 	}
+	// A season's size counts every episode the request covers in it, aired or
+	// not, so a post can tell a whole season from its first episodes.
+	requested := func(ep sonarr.Episode) bool {
+		_, ok := scopes[ep.SeasonNumber]
+		return ok && ep.ID > 0 && (!target.Pilot || ep.EpisodeNumber == 1) && (selectedEpisodes == nil || selectedEpisodes[ep.ID])
+	}
+	sizes := map[int]int{}
 	for _, ep := range snap.Episodes {
-		source, ok := scopes[ep.SeasonNumber]
-		if !ok || !ep.HasFile || ep.ID <= 0 || (target.Pilot && ep.EpisodeNumber != 1) || (selectedEpisodes != nil && !selectedEpisodes[ep.ID]) {
+		if requested(ep) {
+			sizes[scopes[ep.SeasonNumber]]++
+		}
+	}
+	for _, ep := range snap.Episodes {
+		if !requested(ep) || !ep.HasFile {
 			continue
 		}
-		out.Units = append(out.Units, discordnotify.Unit{Key: fmt.Sprintf("episode:%d:%d", snap.Series.ID, ep.ID), Label: fmt.Sprintf("S%02dE%02d", source, ep.EpisodeNumber)})
+		source := scopes[ep.SeasonNumber]
+		out.Units = append(out.Units, discordnotify.Unit{Key: fmt.Sprintf("episode:%d:%d", snap.Series.ID, ep.ID), Label: fmt.Sprintf("S%02dE%02d", source, ep.EpisodeNumber),
+			Season: source, Episode: ep.EpisodeNumber, SeasonEpisodes: sizes[source]})
 	}
 	return out, ctx.Err()
+}
+
+// DiscordDownloading reports whether Sonarr's queue still holds a download of
+// the request's show that is progressing normally or waiting for its import
+// pass, so its posts can wait for the rest. A stuck or failed download does
+// not count: it can wait for an administrator indefinitely. Other media are
+// never held.
+func (s *Service) DiscordDownloading(ctx context.Context, id int64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	r, _, err := s.loadRequest(id)
+	if err != nil || r.mediaType != "tv" || r.instanceID == "" || s.registry == nil {
+		return false, err
+	}
+	client, err := s.registry.GetSonarrClient(r.instanceID)
+	if err != nil {
+		return false, err
+	}
+	s.tvMatchMu.Lock()
+	m, err := s.resolveTVMatch(client, r.tmdbID)
+	s.tvMatchMu.Unlock()
+	if err != nil {
+		return false, discordTVMatchError(err)
+	}
+	series, err := client.GetSeriesByTVDB(m.TVDBID)
+	if err != nil || series == nil {
+		return false, err
+	}
+	queue, err := client.GetQueueDetailed()
+	if err != nil {
+		return false, err
+	}
+	for _, item := range queue {
+		if item.SeriesID != series.ID {
+			continue
+		}
+		if d := item.QueueObservation().Diagnosis; d.Severity == arr.SeverityOK || d.Problem == arr.ProblemWaitingToImport {
+			return true, ctx.Err()
+		}
+	}
+	return false, ctx.Err()
 }
 
 // discordTVMatchError treats a paused TV match as an administrator's decision,
