@@ -34,11 +34,11 @@ For an availability-only chat, turn off **Request awaiting approval** and select
 - **Include posters** sends movie and TV artwork as a photo, with the message as its caption. When Telegram cannot fetch the artwork, the same update is posted once as text instead.
 - **Grouping time** is how long availability posts wait so that episodes and formats of the same title arrive together. See [availability and grouping](#understand-availability-and-grouping).
 
-Each message shows the event, the title, the media type, the requester, the library, the episodes or formats that became available, and the request or report number. With an **External Address**, the title links back to Cantinarr. Link previews are off. Telegram limits captions to 1,024 characters and messages to 4,096, so a very long title or episode list ends with an ellipsis.
+Each message shows the event, the title, the media type, the requester, the library, the seasons, episodes, or formats that became available, and the request or report number. With an **External Address**, the title links back to Cantinarr. Link previews are off. Telegram limits captions to 1,024 characters and messages to 4,096, so a very long title or episode list ends with an ellipsis.
 
 ## Understand availability and grouping
 
-Availability follows the requested library exactly as it does for [Discord](/integrations/discord/#understand-availability): a movie with a file, each requested book format, a complete album, or episodes within the requested TV selection.
+Availability follows the requested library exactly as it does for [Discord](/integrations/discord/#understand-availability): a movie with a file, each requested book format, a complete album, or episodes within the requested TV selection. A TV request waits for Sonarr to finish downloading the show, and later episodes post only with a season premiere.
 
 The first import for a title and library opens a window of the chosen **Grouping time**, from 1 to 60 minutes. Imports for the same title during that window join one post. Each destination keeps its own grouping time, so Telegram can wait 10 minutes for a season pack while Discord keeps its default of one minute.
 
