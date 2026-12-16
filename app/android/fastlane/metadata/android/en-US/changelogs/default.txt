@@ -1,7 +1,5 @@
-Send selected request and report updates to Telegram or a webhook. Set an availability grouping time per destination.
+Pick an allowed folder for a new movie or series when folder choice is enabled. Admins can set a default per library.
 
-Limit movie and TV quality profiles per requester and library, including Missing TV.
+If a requested folder is unavailable, approval requires an admin to choose an allowed replacement in the same library. Cantinarr won't switch folders automatically.
 
-Choose permitted folders for new movies and series. If a requested folder disappears, choose an eligible replacement in the same library before approving.
-
-TV requests show Pending on the selected seasons.
+When season status is available, only the requested TV seasons show Pending.

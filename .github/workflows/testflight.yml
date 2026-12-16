@@ -75,7 +75,8 @@ jobs:
     env:
       SOURCE_JSON: ${{ needs.source.outputs.source }}
       GH_TOKEN: ${{ github.token }}
-    runs-on: macos-26
+    # This runner label is outside actionlint's built-in list.
+    runs-on: ${{ 'xcode-27' }}
 
     outputs:
       version: ${{ steps.build_number.outputs.version }}
@@ -124,10 +125,22 @@ jobs:
           gem install fastlane --version 2.241.2 --no-document
           APP_VERSION=$VERSION fastlane next_build_number
 
-      - name: Setup Xcode 26
+      - name: Setup Xcode 27.2
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          xcode-version: '27.2'
+
+      - name: Verify Xcode version and build
+        run: |
+          if ! actual=$(xcodebuild -version); then
+            echo "Could not read the active Xcode version and build." >&2
+            exit 1
+          fi
+          printf '%s\n' "$actual"
+          if [[ "$actual" != $'Xcode 27.2\nBuild version 27B52' ]]; then
+            echo "Expected Xcode 27.2 (build 27B52)." >&2
+            exit 1
+          fi
 
       - name: Read Flutter version
         id: flutter-version
@@ -233,6 +246,34 @@ jobs:
             --build-number=${{ steps.build_number.outputs.build_number }} \
             --build-name=${{ steps.build_number.outputs.version }} \
             --export-options-plist=ios/ExportOptions.plist
+
+      - name: Verify exported IPA device SDK
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          import re
+          import zipfile
+
+          ipa = "build/ios/ipa/Cantinarr.ipa"
+          try:
+              with zipfile.ZipFile(ipa) as archive:
+                  plists = [
+                      entry for entry in archive.infolist()
+                      if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", entry.orig_filename)
+                  ]
+                  if len(plists) != 1:
+                      raise SystemExit(
+                          f"{ipa}: expected one top-level app Info.plist, found {len(plists)}."
+                      )
+                  info = plistlib.loads(archive.read(plists[0]))
+          except Exception as error:
+              raise SystemExit(f"{ipa}: could not read the exported app Info.plist ({type(error).__name__}).")
+
+          sdk = info.get("DTSDKName") if isinstance(info, dict) else None
+          print(f"{ipa}: DTSDKName={sdk!r}")
+          if sdk != "iphoneos27.2":
+              raise SystemExit("Expected the exported app DTSDKName to be iphoneos27.2.")
+          PY
 
       - name: Recheck source before upload
         id: publish
