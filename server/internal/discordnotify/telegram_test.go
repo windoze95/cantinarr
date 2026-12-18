@@ -298,13 +298,10 @@ func TestTelegramBookPosterFollowsTheAnnouncedFormat(t *testing.T) {
 	covers := map[string]string{"ebook": "https://covers.example.org/ebook.jpg", "audiobook": "https://covers.example.org/audiobook.jpg"}
 	f := &posterSource{covers: covers, fakeSource: fakeSource{views: map[int64]Availability{book: {Subject: shelf}}}}
 	s.SetSource(f)
-	c, _ := s.readDestination(s.db, destinationTelegram)
 	calls := telegramCapture(s)
 	for i, units := range [][]Unit{{ebook}, {ebook, audiobook}} {
 		f.views[book] = Availability{Subject: shelf, Units: units}
-		if err := s.recordAvailability(c, book, f.views[book], ""); err != nil {
-			t.Fatal(err)
-		}
+		observeForAll(t, s, book, f.views[book])
 		now := s.now()
 		s.now = func() time.Time { return now.Add(61 * time.Second) }
 		if err := s.deliverOne(context.Background()); err != nil {
