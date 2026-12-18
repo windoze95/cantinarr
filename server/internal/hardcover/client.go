@@ -25,6 +25,9 @@ import (
 // APIURL is Hardcover's GraphQL endpoint.
 const APIURL = "https://api.hardcover.app/v1/graphql"
 
+// CoverAssetHost serves public Hardcover cover art.
+const CoverAssetHost = "assets.hardcover.app"
+
 // ErrUnauthorized means Hardcover answered and refused the token.
 var ErrUnauthorized = errors.New("Hardcover rejected the credential")
 var ErrInsufficientScope = errors.New("Hardcover requires public catalog permission (read:catalog:data)")

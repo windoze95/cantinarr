@@ -8,14 +8,9 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/windoze95/cantinarr-server/internal/hardcover"
 	"github.com/windoze95/cantinarr-server/internal/httpx"
 )
-
-// hardcoverAssetHost is the one host Hardcover serves cover art from. Unlike
-// the Trakt relay this is not a caller-supplied parameter: there is a single
-// asset CDN, so pinning it here is what keeps the endpoint a Hardcover-artwork
-// relay rather than an open proxy.
-const hardcoverAssetHost = "assets.hardcover.app"
 
 // coverImageClient rides the internet-bound transport class — Hardcover's CDN
 // is exactly the kind of host an admin proxies. The timeout matches the Trakt
@@ -41,7 +36,7 @@ func CoverImage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet,
-		fmt.Sprintf("https://%s/%s", hardcoverAssetHost, path), nil)
+		fmt.Sprintf("https://%s/%s", hardcover.CoverAssetHost, path), nil)
 	if err != nil {
 		http.Error(w, `{"error":"image fetch failed"}`, http.StatusBadGateway)
 		return

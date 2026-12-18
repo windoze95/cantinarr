@@ -7,14 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/arr"
 	"github.com/windoze95/cantinarr-server/internal/auth"
+	"github.com/windoze95/cantinarr-server/internal/chaptarr"
 	"github.com/windoze95/cantinarr-server/internal/contentnotify"
 	"github.com/windoze95/cantinarr-server/internal/discordnotify"
+	"github.com/windoze95/cantinarr-server/internal/hardcover"
 	"github.com/windoze95/cantinarr-server/internal/sonarr"
 )
 
@@ -166,8 +169,7 @@ func (s *Service) requestContentAvailability(ctx context.Context, id int64, read
 			}
 			state := StatusUnavailable
 			unitForeignID := r.foreignID
-			var recordID int
-			err = s.db.QueryRow(`SELECT COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0) FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id AND d.format=? WHERE r.id=?`, format, id).Scan(&recordID)
+			recordID, err := s.bookNotificationRecordID(ctx, id, format)
 			if err != nil {
 				return out, err
 			}
@@ -502,10 +504,28 @@ func (s *Service) wakeDiscordAvailability() {
 	}
 }
 
-// DiscordPoster reuses the bounded metadata lookup. Only TMDB CDN artwork is
-// handed to Discord; private arr URLs and credentials are never exposed.
-func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subject) string {
-	if ctx.Err() != nil || (subject.MediaType != "movie" && subject.MediaType != "tv") {
+// bookNotificationRecordID prefers the saved per-format delivery. Older
+// requests only have a single record, so callers still verify its format.
+func (s *Service) bookNotificationRecordID(ctx context.Context, requestID int64, format string) (int, error) {
+	var id int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(NULLIF(d.book_record_id, 0), r.book_record_id, 0)
+		FROM request_log r
+		LEFT JOIN request_dispatch d ON d.request_id = r.id AND d.format = ?
+		WHERE r.id = ?`, format, requestID).Scan(&id)
+	return id, err
+}
+
+// DiscordPoster supplies optional artwork to Discord, Telegram, and webhooks.
+// Availability uses verified units; other events use the displayed book format.
+func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subject, units []discordnotify.Unit, requestIDs []int64, bookFormat string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	if subject.MediaType == "book" {
+		return s.bookPoster(ctx, subject, units, requestIDs, bookFormat)
+	}
+	if subject.MediaType != "movie" && subject.MediaType != "tv" {
 		return ""
 	}
 	items := []PendingRequest{{MediaType: subject.MediaType, TmdbID: subject.TmdbID}}
@@ -515,4 +535,83 @@ func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subje
 		return ""
 	}
 	return "https://image.tmdb.org/t/p/w500" + path
+}
+
+func (s *Service) bookPoster(ctx context.Context, subject discordnotify.Subject, units []discordnotify.Unit, requestIDs []int64, bookFormat string) string {
+	if s.registry == nil {
+		return ""
+	}
+	if len(requestIDs) == 0 {
+		requestIDs = []int64{subject.RequestID}
+	}
+	if len(units) == 0 {
+		for _, format := range expandBookFormat(bookFormat) {
+			units = append(units, discordnotify.Unit{Format: format})
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, posterLookupBudget)
+	defer cancel()
+	var library string
+	if err := s.db.QueryRowContext(ctx, `SELECT url FROM service_instances WHERE id=?`, subject.InstanceID).Scan(&library); err != nil {
+		return ""
+	}
+	client, err := s.registry.GetChaptarrClient(subject.InstanceID)
+	if err != nil {
+		return ""
+	}
+
+	// A legacy record may match a later unit, even if it did not match the first.
+	books := make(map[int]*chaptarr.Book)
+	for _, unit := range units {
+		var records []int
+		if unit.BookID > 0 {
+			records = []int{unit.BookID}
+		} else {
+			for _, id := range requestIDs {
+				if recordID, err := s.bookNotificationRecordID(ctx, id, unit.Format); err == nil && recordID > 0 {
+					records = append(records, recordID)
+				}
+			}
+		}
+		for _, id := range records {
+			book, found := books[id]
+			if !found {
+				book, err = client.GetBookContext(ctx, id)
+				if err != nil {
+					book = nil
+				}
+				books[id] = book
+			}
+			if book == nil || recordFormat(*book) != unit.Format {
+				continue
+			}
+			for _, img := range book.Images {
+				if cover := publicCoverURL(img.RemoteURL, library); cover != "" {
+					return cover
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// A URL from Chaptarr metadata is not necessarily public. Only known cover
+// CDN hosts may be passed to external destinations; unrecognized art is optional.
+func publicCoverURL(raw, library string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Port() != "" ||
+		u.Path == "" || u.Path == "/" {
+		return ""
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	switch host {
+	case hardcover.CoverAssetHost, "m.media-amazon.com", "images-na.ssl-images-amazon.com":
+	default:
+		return ""
+	}
+	if origin, err := url.Parse(library); err == nil && strings.TrimSuffix(strings.ToLower(origin.Hostname()), ".") == host {
+		return ""
+	}
+	return raw
 }

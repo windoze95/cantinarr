@@ -73,9 +73,54 @@ func validHTML(t *testing.T, text string) {
 type posterSource struct {
 	fakeSource
 	poster string
+	// covers answers by format: the first announced format that has one.
+	covers map[string]string
+	asked  [][]Unit
 }
 
-func (p *posterSource) DiscordPoster(context.Context, Subject) string { return p.poster }
+func (p *posterSource) DiscordPoster(_ context.Context, _ Subject, units []Unit, _ []int64, bookFormat string) string {
+	p.asked = append(p.asked, units)
+	if len(units) == 0 && bookFormat != "" && bookFormat != "both" && p.covers != nil {
+		return p.covers[bookFormat]
+	}
+	for _, unit := range units {
+		if cover := p.covers[unit.Format]; cover != "" {
+			return cover
+		}
+	}
+	return p.poster
+}
+
+func TestTelegramRequestPosterFollowsTheVisibleBookFormat(t *testing.T) {
+	const audioCover = "https://assets.hardcover.app/audio.jpg"
+	for _, tc := range []struct{ name, want string }{{"allowed cover", audioCover}, {"text only", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fixture(t)
+			book := seed(t, s, "book")
+			execSQL(t, s, `INSERT INTO users(id,username,password_hash) VALUES(2,'listener','')`)
+			execSQL(t, s, `INSERT INTO book_request_waiters(request_id,user_id,book_format) VALUES(?,2,'audiobook')`, book)
+			s.SetSource(&posterSource{
+				fakeSource: fakeSource{blocked: map[int64]bool{1: true}},
+				poster:     "https://assets.hardcover.app/ebook.jpg",
+				covers:     map[string]string{"audiobook": tc.want},
+			})
+			c := configuration{destination: destinationTelegram}
+			c.EmbedPoster = true
+			message, err := s.prepareMessage(context.Background(), requestAlert{
+				Kind: RequestApproved, Subject: Subject{RequestID: book},
+			}, c, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if text, _ := message["text"].(string); !strings.Contains(text, "Audiobook") || strings.Contains(text, "eBook") {
+				t.Fatalf("text = %q, want audiobook only", text)
+			}
+			if got, _ := message["photo"].(string); got != tc.want {
+				t.Fatalf("photo = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestTelegramRequestShape(t *testing.T) {
 	s := fixture(t)
@@ -233,6 +278,46 @@ func TestTelegramPostersAndPhotoFallback(t *testing.T) {
 				t.Fatalf("text request: %v", last)
 			}
 		})
+	}
+}
+
+// A book's formats can arrive apart. Each post asks for the cover of the
+// formats it announces, so a later audiobook is not shown with the ebook's.
+func TestTelegramBookPosterFollowsTheAnnouncedFormat(t *testing.T) {
+	s := fixture(t)
+	chat, on, events := testChat, true, map[string]bool{RequestAvailable: true}
+	if err := s.SaveTelegram(TelegramUpdate{Enabled: true, BotToken: testBotToken, ChatID: &chat, Poster: &on, Events: &events}, false); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, s, `INSERT INTO service_instances(id,service_type,name,url,api_key) VALUES('books','chaptarr','Books','http://chaptarr:8789','')`)
+	book := seed(t, s, "book")
+	execSQL(t, s, `UPDATE request_log SET tmdb_id=0,foreign_id='hc:4521',instance_id='books' WHERE id=?`, book)
+	shelf := Subject{RequestID: book, Title: "A book", MediaType: "book", ForeignID: "hc:4521", InstanceID: "books"}
+	ebook := Unit{Key: "ebook", Label: "eBook ready", Format: "ebook", ForeignID: "hc:4521"}
+	audiobook := Unit{Key: "audiobook", Label: "Audiobook ready", Format: "audiobook", ForeignID: "hc:4521"}
+	covers := map[string]string{"ebook": "https://covers.example.org/ebook.jpg", "audiobook": "https://covers.example.org/audiobook.jpg"}
+	f := &posterSource{covers: covers, fakeSource: fakeSource{views: map[int64]Availability{book: {Subject: shelf}}}}
+	s.SetSource(f)
+	calls := telegramCapture(s)
+	for i, units := range [][]Unit{{ebook}, {ebook, audiobook}} {
+		f.views[book] = Availability{Subject: shelf, Units: units}
+		observeForAll(t, s, book, f.views[book])
+		now := s.now()
+		s.now = func() time.Time { return now.Add(61 * time.Second) }
+		if err := s.deliverOne(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if len(*calls) != i+1 {
+			t.Fatalf("post %d: %d Telegram calls", i+1, len(*calls))
+		}
+	}
+	if !reflect.DeepEqual(f.asked, [][]Unit{{ebook}, {audiobook}}) {
+		t.Fatalf("formats offered for artwork: %+v", f.asked)
+	}
+	for i, want := range []string{covers["ebook"], covers["audiobook"]} {
+		if call := (*calls)[i]; path.Base(call.method) != "sendPhoto" || call.body["photo"] != want {
+			t.Fatalf("post %d: %s %v", i+1, call.method, call.body["photo"])
+		}
 	}
 }
 

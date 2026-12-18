@@ -31,7 +31,7 @@ For an availability-only chat, turn off **Request awaiting approval** and select
 **Events** offers the same categories as Discord, from requests awaiting approval to problem-report updates. [Discord's event guide](/integrations/discord/#choose-events-and-role-mentions) explains when each one is sent. To send administrator events and availability to different places, select different categories on each destination, for example approvals on Discord and availability on Telegram.
 
 - **Send silently** delivers posts without a notification sound.
-- **Include posters** sends movie and TV artwork as a photo, with the message as its caption. When Telegram cannot fetch the artwork, the same update is posted once as text instead.
+- **Include posters** sends movie and TV posters and book covers as a photo, with the message as its caption. Book covers come from recognized Hardcover or Amazon artwork hosts and must match a format in the post. An audiobook that arrives after its ebook gets the audiobook’s cover. If no supported cover is available or Telegram rejects the image, the update is sent as text.
 - **Grouping time** is how long availability posts wait so that episodes and formats of the same title arrive together. See [availability and grouping](#understand-availability-and-grouping).
 
 Each message shows the event, the title, the media type, the requester, the library, the seasons, episodes, or formats that became available, and the request or report number. With an **External Address**, the title links back to Cantinarr. Link previews are off. Telegram limits captions to 1,024 characters and messages to 4,096, so a very long title or episode list ends with an ellipsis.
