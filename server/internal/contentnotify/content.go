@@ -53,4 +53,12 @@ type Availability struct {
 	Subject  Subject
 	Units    []Unit
 	Baseline bool
+	// PendingTV comes from the same resolved request and episode snapshot as Units.
+	// It is observation evidence, not notification payload data.
+	PendingTV *PendingTVImports
+}
+
+type PendingTVImports struct {
+	SeriesID   int
+	EpisodeIDs map[int]bool
 }

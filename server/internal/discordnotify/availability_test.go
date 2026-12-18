@@ -16,9 +16,9 @@ type downloadingSource struct {
 	checks      int
 }
 
-func (d *downloadingSource) DiscordDownloading(_ context.Context, id int64) (bool, error) {
+func (d *downloadingSource) DiscordDownloading(_ context.Context, snapshot Availability) (bool, error) {
 	d.checks++
-	return d.downloading[id], nil
+	return d.downloading[snapshot.Subject.RequestID], nil
 }
 
 // episodes names the given episodes of a season the request covers size
@@ -37,6 +37,12 @@ func deliveredShow(t *testing.T) (*Service, int64, *downloadingSource) {
 	t.Helper()
 	s := fixture(t)
 	enableTelegram(t, s, map[string]bool{RequestAvailable: true})
+	id, source := watchTVRequest(t, s)
+	return s, id, source
+}
+
+func watchTVRequest(t *testing.T, s *Service) (int64, *downloadingSource) {
+	t.Helper()
 	id := seed(t, s, "tv")
 	pin(t, s, id)
 	execSQL(t, s, `UPDATE request_log SET status='requested',completed_at=datetime(?,'unixepoch') WHERE id=?`, s.now().Add(-time.Hour).Unix(), id)
@@ -44,7 +50,7 @@ func deliveredShow(t *testing.T) (*Service, int64, *downloadingSource) {
 		Subject: Subject{RequestID: id, MediaType: "tv", Title: "A show", InstanceID: "sonarr-a"},
 	}}}, downloading: map[int64]bool{}}
 	s.SetSource(source)
-	return s, id, source
+	return id, source
 }
 
 func arrive(t *testing.T, s *Service, source *downloadingSource, id int64, units ...Unit) {
@@ -119,28 +125,28 @@ func TestTVPostStopsWaitingADayAfterDelivery(t *testing.T) {
 	}
 }
 
-func TestLaterTVEpisodesPostOnlyWithASeasonPremiere(t *testing.T) {
+func TestLaterTVEpisodesKeepNormalGrouping(t *testing.T) {
 	s, id, source := deliveredShow(t)
 	arrive(t, s, source, id, episodes(1, 3, 1, 2)...)
-	// An episode arriving before the first post goes out joins it.
+	source.downloading[id] = true
 	arrive(t, s, source, id, episodes(1, 3, 3)...)
 	if got := post(t, s); got != "Season 1" {
 		t.Fatalf("first post: %q", got)
 	}
-	steps := []struct {
-		units []Unit
-		want  string
-	}{
-		{episodes(2, 10, 2), ""},
-		{episodes(3, 10, 1), "Season 3 premiere"},
-		{episodes(3, 10, 2), ""},
-		{episodes(4, 2, 1, 2), "Season 4"},
+	checks := source.checks
+	// Sonarr still has an active download for this title on the same day.
+	arrive(t, s, source, id, episodes(2, 10, 2)...)
+	if got := post(t, s); got != "Season 2: episode 2" {
+		t.Fatalf("later episode: %q", got)
 	}
-	for _, step := range steps {
-		arrive(t, s, source, id, step.units...)
-		if got := post(t, s); got != step.want {
-			t.Fatalf("%s: got %q, want %q", step.units[0].Label, got, step.want)
-		}
+	if source.checks != checks {
+		t.Fatal("consulted the queue after the initial batch was recorded")
+	}
+	now := s.now().Add(7 * 24 * time.Hour)
+	s.now = func() time.Time { return now }
+	arrive(t, s, source, id, episodes(2, 10, 3)...)
+	if got := post(t, s); got != "Season 2: episode 3" {
+		t.Fatalf("next week: %q", got)
 	}
 }
 

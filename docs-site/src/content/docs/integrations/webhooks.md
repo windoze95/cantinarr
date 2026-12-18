@@ -124,7 +124,7 @@ The library also rejects a timestamp more than five minutes from the receiver's 
 
 Turning webhooks off or replacing the URL cancels deliveries waiting to send. Turning a category off cancels its waiting deliveries, and turning it on does not replay old events.
 
-Availability follows the same rules as [Discord](/integrations/discord/#understand-availability), including waiting for Sonarr to finish a show and announcing later episodes only with a season premiere. `units` still lists each episode. The **Grouping time**, from 1 to 60 minutes, decides how long the first import of a title waits for others about the same title before one delivery lists them all. Each destination keeps its own grouping time.
+Availability follows the same rules as [Discord](/integrations/discord/#understand-availability), including waiting for related Sonarr imports in the first TV batch and using the normal grouping time for later episodes. `units` still lists each episode. The **Grouping time**, from 1 to 60 minutes, decides how long the first import of a title waits for others about the same title before one delivery lists them all. Each destination keeps its own grouping time.
 
 ## Understand sharing and delivery history
 

@@ -367,42 +367,39 @@ func (s *Service) requestTVAvailability(ctx context.Context, id int64, r *resolv
 			sizes[scopes[ep.SeasonNumber]]++
 		}
 	}
+	pending := &contentnotify.PendingTVImports{SeriesID: snap.Series.ID, EpisodeIDs: map[int]bool{}}
 	for _, ep := range snap.Episodes {
-		if !requested(ep) || !ep.HasFile {
+		if !requested(ep) {
+			continue
+		}
+		if !ep.HasFile {
+			pending.EpisodeIDs[ep.ID] = true
 			continue
 		}
 		source := scopes[ep.SeasonNumber]
 		out.Units = append(out.Units, discordnotify.Unit{Key: fmt.Sprintf("episode:%d:%d", snap.Series.ID, ep.ID), Label: fmt.Sprintf("S%02dE%02d", source, ep.EpisodeNumber),
 			Season: source, Episode: ep.EpisodeNumber, SeasonEpisodes: sizes[source]})
 	}
+	if len(pending.EpisodeIDs) > 0 {
+		out.PendingTV = pending
+	}
 	return out, ctx.Err()
 }
 
-// DiscordDownloading reports whether Sonarr's queue still holds a download of
-// the request's show that is progressing normally or waiting for its import
-// pass, so its posts can wait for the rest. A stuck or failed download does
-// not count: it can wait for an administrator indefinitely. Other media are
-// never held.
-func (s *Service) DiscordDownloading(ctx context.Context, id int64) (bool, error) {
+// DiscordDownloading holds only for a progressing download of a missing
+// episode within the verified request scope. Unidentified queue rows do not
+// prove a match, and stalled or failed items cannot hold a notification.
+func (s *Service) DiscordDownloading(ctx context.Context, snapshot contentnotify.Availability) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	r, _, err := s.loadRequest(id)
-	if err != nil || r.mediaType != "tv" || r.instanceID == "" || s.registry == nil {
-		return false, err
+	pending := snapshot.PendingTV
+	if snapshot.Subject.MediaType != "tv" || pending == nil || pending.SeriesID <= 0 ||
+		len(pending.EpisodeIDs) == 0 || snapshot.Subject.InstanceID == "" || s.registry == nil {
+		return false, nil
 	}
-	client, err := s.registry.GetSonarrClient(r.instanceID)
+	client, err := s.registry.GetSonarrClient(snapshot.Subject.InstanceID)
 	if err != nil {
-		return false, err
-	}
-	s.tvMatchMu.Lock()
-	m, err := s.resolveTVMatch(client, r.tmdbID)
-	s.tvMatchMu.Unlock()
-	if err != nil {
-		return false, discordTVMatchError(err)
-	}
-	series, err := client.GetSeriesByTVDB(m.TVDBID)
-	if err != nil || series == nil {
 		return false, err
 	}
 	queue, err := client.GetQueueDetailed()
@@ -410,7 +407,7 @@ func (s *Service) DiscordDownloading(ctx context.Context, id int64) (bool, error
 		return false, err
 	}
 	for _, item := range queue {
-		if item.SeriesID != series.ID {
+		if item.SeriesID != pending.SeriesID || !pending.EpisodeIDs[item.EpisodeID] {
 			continue
 		}
 		if d := item.QueueObservation().Diagnosis; d.Severity == arr.SeverityOK || d.Problem == arr.ProblemWaitingToImport {
