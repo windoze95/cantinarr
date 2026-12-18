@@ -78,14 +78,48 @@ type posterSource struct {
 	asked  [][]Unit
 }
 
-func (p *posterSource) DiscordPoster(_ context.Context, _ Subject, units []Unit, _ []int64) string {
+func (p *posterSource) DiscordPoster(_ context.Context, _ Subject, units []Unit, _ []int64, bookFormat string) string {
 	p.asked = append(p.asked, units)
+	if len(units) == 0 && bookFormat != "" && bookFormat != "both" && p.covers != nil {
+		return p.covers[bookFormat]
+	}
 	for _, unit := range units {
 		if cover := p.covers[unit.Format]; cover != "" {
 			return cover
 		}
 	}
 	return p.poster
+}
+
+func TestTelegramRequestPosterFollowsTheVisibleBookFormat(t *testing.T) {
+	const audioCover = "https://assets.hardcover.app/audio.jpg"
+	for _, tc := range []struct{ name, want string }{{"allowed cover", audioCover}, {"text only", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fixture(t)
+			book := seed(t, s, "book")
+			execSQL(t, s, `INSERT INTO users(id,username,password_hash) VALUES(2,'listener','')`)
+			execSQL(t, s, `INSERT INTO book_request_waiters(request_id,user_id,book_format) VALUES(?,2,'audiobook')`, book)
+			s.SetSource(&posterSource{
+				fakeSource: fakeSource{blocked: map[int64]bool{1: true}},
+				poster:     "https://assets.hardcover.app/ebook.jpg",
+				covers:     map[string]string{"audiobook": tc.want},
+			})
+			c := configuration{destination: destinationTelegram}
+			c.EmbedPoster = true
+			message, err := s.prepareMessage(context.Background(), requestAlert{
+				Kind: RequestApproved, Subject: Subject{RequestID: book},
+			}, c, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if text, _ := message["text"].(string); !strings.Contains(text, "Audiobook") || strings.Contains(text, "eBook") {
+				t.Fatalf("text = %q, want audiobook only", text)
+			}
+			if got, _ := message["photo"].(string); got != tc.want {
+				t.Fatalf("photo = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestTelegramRequestShape(t *testing.T) {

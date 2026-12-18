@@ -241,9 +241,9 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 	// book's cover comes from a format the post announces.
 	if c.EmbedPoster || c.destination == destinationWebhook {
 		if source, ok := s.source.(interface {
-			DiscordPoster(context.Context, Subject, []Unit, []int64) string
+			DiscordPoster(context.Context, Subject, []Unit, []int64, string) string
 		}); ok {
-			a.Subject.PosterURL = source.DiscordPoster(ctx, a.Subject, a.Units, a.RequestIDs)
+			a.Subject.PosterURL = source.DiscordPoster(ctx, a.Subject, a.Units, a.RequestIDs, a.BookFormat)
 		}
 	}
 	switch c.destination {
