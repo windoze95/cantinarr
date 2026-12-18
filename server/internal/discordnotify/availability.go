@@ -16,6 +16,11 @@ import (
 // Limit the fast path even when the provider's observation key is unchanged.
 const availabilityRefreshInterval = 5 * time.Minute
 
+// downloadHold bounds how long a TV request's new episodes wait for Sonarr to
+// finish importing related episodes, counted from when Cantinarr handed the
+// request to Sonarr. A download that never finishes cannot hold it forever.
+const downloadHold = 24 * time.Hour
+
 // Publish a completed sweep as a unit. A settings save can use its receipts
 // without waiting for provider I/O or inheriting a stale baseline after boot.
 type scanBaseline struct {
@@ -182,8 +187,13 @@ func (s *Service) scanAvailability(ctx context.Context) error {
 			continue
 		}
 		next.reads[id] = s.now()
+		watchers := make([]configuration, 0, len(due[id]))
 		for _, w := range due[id] {
-			if err := s.recordAvailability(w.config, id, snapshot, key); err != nil {
+			watchers = append(watchers, w.config)
+		}
+		held := s.waitingForDownload(ctx, id, snapshot, watchers)
+		for _, w := range due[id] {
+			if err := s.recordAvailability(w.config, id, snapshot, key, held); err != nil {
 				lastErr = err
 				delete(next.reads, id)
 			}
@@ -192,7 +202,52 @@ func (s *Service) scanAvailability(ctx context.Context) error {
 	return lastErr
 }
 
-func (s *Service) recordAvailability(observed configuration, id int64, snapshot Availability, key string) error {
+// waitingForDownload reports whether a TV request's new episodes wait because
+// Sonarr is still downloading episodes in the saved scope. Only the first
+// batch can wait, and an unavailable queue falls back to normal grouping.
+func (s *Service) waitingForDownload(ctx context.Context, id int64, snapshot Availability, watchers []configuration) bool {
+	source, ok := s.source.(interface {
+		DiscordDownloading(context.Context, Availability) (bool, error)
+	})
+	if !ok || snapshot.Subject.MediaType != "tv" || snapshot.Baseline || len(snapshot.Units) == 0 {
+		return false
+	}
+	var delivered int64
+	err := s.db.QueryRow(`SELECT COALESCE(CAST(strftime('%s',COALESCE(completed_at,requested_at)) AS INTEGER),0) FROM request_log WHERE id=?`, id).Scan(&delivered)
+	if err != nil || delivered <= 0 || !s.now().Before(time.Unix(delivered, 0).Add(downloadHold)) {
+		return false
+	}
+	owed := false
+	for _, c := range watchers {
+		owed = owed || s.initialBatchOwed(c, id)
+	}
+	if !owed {
+		return false
+	}
+	downloading, err := source.DiscordDownloading(ctx, snapshot)
+	return err == nil && downloading
+}
+
+// Only hold a new request's first notification. Once availability was
+// recorded (including a silent baseline), keep the normal grouping deadline.
+// The receipt and first queued batch are committed together.
+func (s *Service) initialBatchOwed(c configuration, id int64) bool {
+	if id <= c.AvailabilityFloor {
+		return false
+	}
+	t := tables(c.destination)
+	var raw string
+	err := s.db.QueryRow(`SELECT seen FROM `+t.receipts+` WHERE request_id=? AND `+t.owner+`=? AND epoch=?`, id, c.destination, c.AvailabilityEpoch).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	seen := []Unit{}
+	return err == nil && json.Unmarshal([]byte(raw), &seen) == nil && len(seen) == 0
+}
+
+// recordAvailability commits new receipts and batches together. An initial
+// hold leaves the owed units unrecorded so a later observation can batch them.
+func (s *Service) recordAvailability(observed configuration, id int64, snapshot Availability, key string, held bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -219,6 +274,7 @@ func (s *Service) recordAvailability(observed configuration, id int64, snapshot 
 			return err
 		}
 	}
+	holdInitial := held && len(seen) == 0 && id > c.AvailabilityFloor
 	keys := map[string]bool{}
 	for _, unit := range seen {
 		keys[unit.Key] = true
@@ -226,15 +282,20 @@ func (s *Service) recordAvailability(observed configuration, id int64, snapshot 
 	added := false
 	novel := []Unit{}
 	for _, unit := range snapshot.Units {
-		if !keys[unit.Key] {
-			seen = append(seen, unit)
-			keys[unit.Key] = true
-			added = true
-			// A new activation's first read, or a repair re-filing existing
-			// work, only establishes the baseline.
-			if !initial || (id > c.AvailabilityFloor && !snapshot.Baseline) {
-				novel = append(novel, unit)
-			}
+		if keys[unit.Key] {
+			continue
+		}
+		// A new activation's first read, or a repair re-filing existing
+		// work, only establishes the baseline.
+		owed := !initial || (id > c.AvailabilityFloor && !snapshot.Baseline)
+		if owed && holdInitial {
+			continue
+		}
+		seen = append(seen, unit)
+		keys[unit.Key] = true
+		added = true
+		if owed {
+			novel = append(novel, unit)
 		}
 	}
 	// An unchanged observation keeps its receipt: no write on every sweep.
@@ -253,16 +314,22 @@ func (s *Service) recordAvailability(observed configuration, id int64, snapshot 
 	return tx.Commit()
 }
 
-func (s *Service) batchAvailability(tx *sql.Tx, c configuration, subject Subject, part availabilityPart) error {
+// availabilityGroup prefixes the event keys of one title's posts under the
+// destination's current activation.
+func availabilityGroup(c configuration, subject Subject) string {
 	identity := fmt.Sprintf("%s:%s:%d:%s", subject.InstanceID, subject.MediaType, subject.TmdbID, subject.ForeignID)
-	group := fmt.Sprintf("available:%d:%x:", c.AvailabilityEpoch, sha256.Sum256([]byte(identity)))
-	var rowID int64
-	var raw string
+	return fmt.Sprintf("available:%d:%x:", c.AvailabilityEpoch, sha256.Sum256([]byte(identity)))
+}
+
+func (s *Service) batchAvailability(tx *sql.Tx, c configuration, subject Subject, part availabilityPart) error {
 	now := s.now().Unix()
 	window := int64(c.GroupingMinutes) * 60
+	t := tables(c.destination)
 	// The first arrival owns the destination's fixed window. Appending an
 	// arrival never moves its deadline, including across process restarts.
-	t := tables(c.destination)
+	group := availabilityGroup(c, subject)
+	var rowID int64
+	var raw string
 	err := tx.QueryRow(`SELECT id,payload FROM `+t.outbox+` WHERE event_key LIKE ? AND `+t.owner+`=? AND revision=? AND status='pending' AND attempts=0 AND created_at>? ORDER BY id DESC LIMIT 1`, group+"%", c.destination, c.Revision, now-window).Scan(&rowID, &raw)
 	if err != nil && err != sql.ErrNoRows {
 		return err

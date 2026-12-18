@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/windoze95/cantinarr-server/internal/contentnotify"
 	"github.com/windoze95/cantinarr-server/internal/contentpolicy"
 	"github.com/windoze95/cantinarr-server/internal/discordnotify"
 )
@@ -278,6 +279,83 @@ func TestDiscordTVSurvivesANewlyListedSeason(t *testing.T) {
 	}
 	if _, err = s.DiscordAvailability(context.Background(), response.RequestID, false); !errors.Is(err, ErrTVMatchStale) {
 		t.Fatalf("changed series: %v", err)
+	}
+}
+
+func TestDiscordTVEpisodesNameTheirSeason(t *testing.T) {
+	s, _, response, l := deliveredSeasonOne(t)
+	l.mu.Lock()
+	for _, ep := range l.episodes {
+		if ep["id"] == 12 {
+			ep["hasFile"] = false
+		}
+	}
+	l.mu.Unlock()
+	view, err := s.DiscordAvailability(context.Background(), response.RequestID, true)
+	if err != nil || len(view.Units) != 1 {
+		t.Fatalf("season one: %+v %v", view, err)
+	}
+	// The missing episode still counts, so the post is not a whole season.
+	if unit := view.Units[0]; unit.Season != 1 || unit.Episode != 1 || unit.SeasonEpisodes != 2 {
+		t.Fatalf("episode identity: %+v", unit)
+	}
+}
+
+func TestDiscordDownloadingFollowsTheShowsSonarrQueue(t *testing.T) {
+	s, _, response, l := deliveredSeasonOne(t)
+	l.mu.Lock()
+	for _, ep := range l.episodes {
+		if ep["id"] == 12 {
+			ep["hasFile"] = false
+		}
+	}
+	l.mu.Unlock()
+	view, err := s.DiscordAvailability(context.Background(), response.RequestID, true)
+	if err != nil || len(view.Units) != 1 {
+		t.Fatalf("partial season: %+v %v", view, err)
+	}
+	item := func(id, series, episode int, state string, messages ...string) map[string]any {
+		status := "ok"
+		lines := []map[string]any{}
+		if len(messages) > 0 {
+			status = "warning"
+			lines = append(lines, map[string]any{"title": "Release", "messages": messages})
+		}
+		return map[string]any{"id": id, "seriesId": series, "episodeId": episode, "status": "downloading", "trackedDownloadStatus": status, "trackedDownloadState": state, "statusMessages": lines, "size": 100, "sizeleft": 50}
+	}
+	for _, tc := range []struct {
+		name  string
+		queue []map[string]any
+		want  bool
+	}{
+		{"empty queue", nil, false},
+		{"another show", []map[string]any{item(1, 7, 12, "downloading")}, false},
+		{"unrequested season", []map[string]any{item(6, 42, 21, "downloading")}, false},
+		{"already available episode", []map[string]any{item(7, 42, 11, "downloading")}, false},
+		{"unknown episode", []map[string]any{item(8, 42, 0, "downloading")}, false},
+		{"downloading", []map[string]any{item(1, 7, 12, "downloading"), item(2, 42, 12, "downloading")}, true},
+		{"waiting for its import pass", []map[string]any{item(3, 42, 12, "importPending")}, true},
+		{"stalled", []map[string]any{item(4, 42, 12, "downloading", "The download is stalled with no connections")}, false},
+		{"failed", []map[string]any{item(5, 42, 12, "failed")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l.mu.Lock()
+			l.queue = tc.queue
+			l.mu.Unlock()
+			if got, err := s.DiscordDownloading(context.Background(), view); err != nil || got != tc.want {
+				t.Fatalf("got %v %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+	l.mu.Lock()
+	l.queueDown = true
+	l.mu.Unlock()
+	if _, err := s.DiscordDownloading(context.Background(), view); err == nil {
+		t.Fatal("an unreadable queue read as finished")
+	}
+	movieView := contentnotify.Availability{Subject: contentnotify.Subject{MediaType: "movie", InstanceID: response.InstanceID}}
+	if got, err := s.DiscordDownloading(context.Background(), movieView); err != nil || got {
+		t.Fatalf("a movie request was held: %v %v", got, err)
 	}
 }
 

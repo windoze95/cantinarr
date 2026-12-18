@@ -80,6 +80,50 @@ func webhookReceipt(t *testing.T, s *Service) Delivery {
 	return got.Recent[0]
 }
 
+func TestWebhookDeliversLaterTVEpisodeDuringActiveDownload(t *testing.T) {
+	s := fixture(t)
+	server, requests := receiver(t)
+	events := map[string]bool{RequestAvailable: true}
+	if err := s.SaveWebhook(WebhookUpdate{Enabled: true, URL: server.URL, Secret: testSecret, Events: &events}, false); err != nil {
+		t.Fatal(err)
+	}
+	id, source := watchTVRequest(t, s)
+
+	deliverAfterWindow := func() {
+		t.Helper()
+		now := s.now().Add(61 * time.Second)
+		s.now = func() time.Time { return now }
+		if err := s.deliverOne(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	arrive(t, s, source, id, episodes(1, 10, 1)...)
+	deliverAfterWindow()
+	if len(*requests) != 1 {
+		t.Fatalf("initial batch: got %d webhook requests", len(*requests))
+	}
+	source.downloading[id] = true
+	next := episodes(1, 10, 2)
+	arrive(t, s, source, id, next...)
+	deliverAfterWindow()
+	if len(*requests) != 2 {
+		t.Fatalf("later episode: got %d webhook requests, want 2", len(*requests))
+	}
+	var body struct {
+		Data struct {
+			Units []map[string]string `json:"units"`
+		} `json:"data"`
+	}
+	got := (*requests)[1]
+	if err := json.Unmarshal(got.body, &body); err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]string{{"key": next[0].Key, "label": next[0].Label}}
+	if !verify(testSecret, got) || !reflect.DeepEqual(body.Data.Units, want) {
+		t.Fatalf("later webhook units or signature: got %v, want %v", body.Data.Units, want)
+	}
+}
+
 func TestWebhookPayloadCarriesEveryEvent(t *testing.T) {
 	s := fixture(t)
 	server, requests := receiver(t)
@@ -105,11 +149,11 @@ func TestWebhookPayloadCarriesEveryEvent(t *testing.T) {
 		s.ReportChanged(kind, 3, 1, 1)
 	}
 	c, _ := s.readDestination(s.db, destinationWebhook)
-	if err := s.recordAvailability(c, book, f.views[book], ""); err != nil {
+	if err := s.recordAvailability(c, book, f.views[book], "", false); err != nil {
 		t.Fatal(err)
 	}
 	f.views[book] = Availability{Subject: shelf, Units: []Unit{{Key: "ebook", Label: "eBook ready", Format: "ebook", ForeignID: "hc:4521"}}}
-	if err := s.recordAvailability(c, book, f.views[book], ""); err != nil {
+	if err := s.recordAvailability(c, book, f.views[book], "", false); err != nil {
 		t.Fatal(err)
 	}
 	created := s.now()

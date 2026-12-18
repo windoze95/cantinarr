@@ -24,12 +24,17 @@ type RequestMatcher interface {
 }
 
 // Unit names content, not its current file, so upgrades retain its identity.
+// An episode also carries its numbers and how many episodes the request
+// covers in its season, aired or not, so a post can name whole seasons.
 type Unit struct {
-	Key       string `json:"key"`
-	Label     string `json:"label"`
-	Format    string `json:"format,omitempty"`
-	BookID    int    `json:"book_id,omitempty"`
-	ForeignID string `json:"foreign_id,omitempty"`
+	Key            string `json:"key"`
+	Label          string `json:"label"`
+	Format         string `json:"format,omitempty"`
+	BookID         int    `json:"book_id,omitempty"`
+	ForeignID      string `json:"foreign_id,omitempty"`
+	Season         int    `json:"season,omitempty"`
+	Episode        int    `json:"episode,omitempty"`
+	SeasonEpisodes int    `json:"season_episodes,omitempty"`
 }
 
 type Subject struct {
@@ -48,4 +53,12 @@ type Availability struct {
 	Subject  Subject
 	Units    []Unit
 	Baseline bool
+	// PendingTV comes from the same resolved request and episode snapshot as Units.
+	// It is observation evidence, not notification payload data.
+	PendingTV *PendingTVImports
+}
+
+type PendingTVImports struct {
+	SeriesID   int
+	EpisodeIDs map[int]bool
 }

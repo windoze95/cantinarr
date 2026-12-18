@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/windoze95/cantinarr-server/internal/arr"
 	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/contentnotify"
 	"github.com/windoze95/cantinarr-server/internal/discordnotify"
@@ -354,14 +355,66 @@ func (s *Service) requestTVAvailability(ctx context.Context, id int64, r *resolv
 			}
 		}
 	}
+	// A season's size counts every episode the request covers in it, aired or
+	// not, so a post can tell a whole season from its first episodes.
+	requested := func(ep sonarr.Episode) bool {
+		_, ok := scopes[ep.SeasonNumber]
+		return ok && ep.ID > 0 && (!target.Pilot || ep.EpisodeNumber == 1) && (selectedEpisodes == nil || selectedEpisodes[ep.ID])
+	}
+	sizes := map[int]int{}
 	for _, ep := range snap.Episodes {
-		source, ok := scopes[ep.SeasonNumber]
-		if !ok || !ep.HasFile || ep.ID <= 0 || (target.Pilot && ep.EpisodeNumber != 1) || (selectedEpisodes != nil && !selectedEpisodes[ep.ID]) {
+		if requested(ep) {
+			sizes[scopes[ep.SeasonNumber]]++
+		}
+	}
+	pending := &contentnotify.PendingTVImports{SeriesID: snap.Series.ID, EpisodeIDs: map[int]bool{}}
+	for _, ep := range snap.Episodes {
+		if !requested(ep) {
 			continue
 		}
-		out.Units = append(out.Units, discordnotify.Unit{Key: fmt.Sprintf("episode:%d:%d", snap.Series.ID, ep.ID), Label: fmt.Sprintf("S%02dE%02d", source, ep.EpisodeNumber)})
+		if !ep.HasFile {
+			pending.EpisodeIDs[ep.ID] = true
+			continue
+		}
+		source := scopes[ep.SeasonNumber]
+		out.Units = append(out.Units, discordnotify.Unit{Key: fmt.Sprintf("episode:%d:%d", snap.Series.ID, ep.ID), Label: fmt.Sprintf("S%02dE%02d", source, ep.EpisodeNumber),
+			Season: source, Episode: ep.EpisodeNumber, SeasonEpisodes: sizes[source]})
+	}
+	if len(pending.EpisodeIDs) > 0 {
+		out.PendingTV = pending
 	}
 	return out, ctx.Err()
+}
+
+// DiscordDownloading holds only for a progressing download of a missing
+// episode within the verified request scope. Unidentified queue rows do not
+// prove a match, and stalled or failed items cannot hold a notification.
+func (s *Service) DiscordDownloading(ctx context.Context, snapshot contentnotify.Availability) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	pending := snapshot.PendingTV
+	if snapshot.Subject.MediaType != "tv" || pending == nil || pending.SeriesID <= 0 ||
+		len(pending.EpisodeIDs) == 0 || snapshot.Subject.InstanceID == "" || s.registry == nil {
+		return false, nil
+	}
+	client, err := s.registry.GetSonarrClient(snapshot.Subject.InstanceID)
+	if err != nil {
+		return false, err
+	}
+	queue, err := client.GetQueueDetailed()
+	if err != nil {
+		return false, err
+	}
+	for _, item := range queue {
+		if item.SeriesID != pending.SeriesID || !pending.EpisodeIDs[item.EpisodeID] {
+			continue
+		}
+		if d := item.QueueObservation().Diagnosis; d.Severity == arr.SeverityOK || d.Problem == arr.ProblemWaitingToImport {
+			return true, ctx.Err()
+		}
+	}
+	return false, ctx.Err()
 }
 
 // discordTVMatchError treats a paused TV match as an administrator's decision,

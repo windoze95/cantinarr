@@ -334,12 +334,90 @@ func renderEvent(a requestAlert, external string, c configuration) map[string]an
 var mediaTypeLabels = map[string]string{"movie": "Movie", "tv": "TV show", "book": "Book", "music": "Music"}
 var bookFormatLabels = map[string]string{"ebook": "eBook", "audiobook": "Audiobook", "both": "eBook and audiobook"}
 
+// unitLabels names what a post announces. Episodes are summarized by season:
+// a season the post holds whole is "Season 3", consecutive whole seasons are
+// "Seasons 1–12", a season's first episode alone is "Season 16 premiere",
+// and part of a season lists its episodes.
 func unitLabels(units []Unit) string {
 	labels := []string{}
+	seasons := map[int][]Unit{}
 	for _, unit := range units {
-		labels = append(labels, unit.Label)
+		if unit.Season > 0 && unit.Episode > 0 {
+			seasons[unit.Season] = append(seasons[unit.Season], unit)
+		} else {
+			labels = append(labels, unit.Label)
+		}
 	}
-	return strings.Join(labels, ", ")
+	if len(seasons) == 0 {
+		return strings.Join(labels, ", ")
+	}
+	summary := []string{}
+	if len(labels) > 0 {
+		summary = append(summary, strings.Join(labels, ", "))
+	}
+	numbers := slices.Sorted(maps.Keys(seasons))
+	premiere := func(episodes []int) bool { return len(episodes) == 1 && episodes[0] == 1 }
+	for i := 0; i < len(numbers); i++ {
+		season := numbers[i]
+		episodes, whole := seasonEpisodes(seasons[season])
+		switch {
+		case premiere(episodes):
+			summary = append(summary, fmt.Sprintf("Season %d premiere", season))
+		case whole:
+			last := season
+			for i+1 < len(numbers) && numbers[i+1] == last+1 {
+				next, nextWhole := seasonEpisodes(seasons[numbers[i+1]])
+				if !nextWhole || premiere(next) {
+					break
+				}
+				last = numbers[i+1]
+				i++
+			}
+			if last == season {
+				summary = append(summary, fmt.Sprintf("Season %d", season))
+			} else {
+				summary = append(summary, fmt.Sprintf("Seasons %d–%d", season, last))
+			}
+		case len(episodes) == 1:
+			summary = append(summary, fmt.Sprintf("Season %d: episode %d", season, episodes[0]))
+		default:
+			summary = append(summary, fmt.Sprintf("Season %d: episodes %s", season, numberRanges(episodes)))
+		}
+	}
+	return strings.Join(summary, "; ")
+}
+
+// seasonEpisodes returns a season's episode numbers in order, and whether
+// they are every episode the request covers in that season.
+func seasonEpisodes(units []Unit) ([]int, bool) {
+	numbers := []int{}
+	size := 0
+	for _, unit := range units {
+		if !slices.Contains(numbers, unit.Episode) {
+			numbers = append(numbers, unit.Episode)
+		}
+		size = max(size, unit.SeasonEpisodes)
+	}
+	slices.Sort(numbers)
+	return numbers, size > 0 && len(numbers) >= size
+}
+
+// numberRanges writes sorted numbers with runs joined: 1, 2, 3, 5 is "1–3, 5".
+func numberRanges(numbers []int) string {
+	parts := []string{}
+	for i := 0; i < len(numbers); {
+		j := i
+		for j+1 < len(numbers) && numbers[j+1] == numbers[j]+1 {
+			j++
+		}
+		if j > i {
+			parts = append(parts, fmt.Sprintf("%d–%d", numbers[i], numbers[j]))
+		} else {
+			parts = append(parts, strconv.Itoa(numbers[i]))
+		}
+		i = j + 1
+	}
+	return strings.Join(parts, ", ")
 }
 
 func withAppearance(c configuration, payload map[string]any) map[string]any {
