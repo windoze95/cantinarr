@@ -388,8 +388,8 @@ func unitLabels(units []Unit) string {
 	return strings.Join(summary, "; ")
 }
 
-// seasonEpisodes returns a season's episode numbers in order, and whether
-// they are every episode the request covers in that season.
+// seasonEpisodes returns a post's episode numbers in order, and whether
+// they cover the full season.
 func seasonEpisodes(units []Unit) ([]int, bool) {
 	numbers := []int{}
 	size := 0

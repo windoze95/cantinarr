@@ -390,11 +390,18 @@ func TestDiscordTVUsesCorrectedStoryPilotAndCurrentContentPolicy(t *testing.T) {
 	for _, ep := range l.episodes {
 		ep["hasFile"] = true
 	}
+	// Source S01 maps to Sonarr S03, whose inventory also has an unaired E03.
+	l.episodes = append(l.episodes, map[string]any{
+		"id": 33, "seasonNumber": 3, "episodeNumber": 3, "hasFile": false, "airDateUtc": "2099-01-01T00:00:00Z",
+	})
 	l.mu.Unlock()
 	s.InvalidateAvailabilityDigests(response.InstanceID)
 	view, err = s.DiscordAvailability(context.Background(), response.RequestID, false)
 	if err != nil || len(view.Units) != 1 || view.Units[0].Label != "S01E01" {
 		t.Fatalf("pilot: %+v %v", view, err)
+	}
+	if unit := view.Units[0]; unit.Season != 1 || unit.Episode != 1 || unit.SeasonEpisodes != 3 {
+		t.Errorf("mapped S01 pilot = %+v; want source season 1 with the full mapped season size 3", unit)
 	}
 	policies := contentpolicy.New(s.db, func() contentpolicy.RawGetter { return &ratingsTMDB{} }, nil)
 	s.SetContentPolicy(policies)

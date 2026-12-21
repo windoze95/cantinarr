@@ -176,6 +176,13 @@ func TestRequestedMissingTVFollowsOnlySubmittedUnits(t *testing.T) {
 	f.files[5] = true
 	f.count = 7
 	f.mu.Unlock()
+	view, err := s.DiscordAvailability(t.Context(), out.RequestID, true)
+	if err != nil || len(view.Units) != 1 || view.Units[0].Label != "S01E05" {
+		t.Fatalf("missing-only availability = %+v, %v; want only S01E05", view, err)
+	}
+	if size := view.Units[0].SeasonEpisodes; size != 7 {
+		t.Errorf("S01E05 season size = %d, want all 7 season episodes", size)
+	}
 	event := contentnotify.Import{MediaType: "tv", InstanceID: out.InstanceID, TmdbID: 200}
 	for _, tc := range []struct {
 		id   int
