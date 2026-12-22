@@ -92,17 +92,50 @@ func sameMusicAlbum(a, b Subject) bool {
 		a.ForeignID != "" && a.ForeignID == b.ForeignID
 }
 
+func (s *Service) musicPosterMatches(ctx context.Context, announced, saved, live Subject) bool {
+	if !sameMusicAlbum(announced, live) {
+		return false
+	}
+	if saved.ForeignID == "" {
+		// Approval reconciliation can complete an already monitored catalog
+		// request without setting request_log.foreign_id. Its exact catalog
+		// match must agree with the completed dispatch and saved record.
+		err := s.db.QueryRowContext(ctx, `
+			SELECT d.canonical_foreign_id
+			FROM request_log r JOIN request_dispatch d ON d.request_id=r.id AND d.format=''
+			WHERE r.id=? AND r.instance_id=? AND r.media_type='music' AND COALESCE(r.foreign_id,'')=''
+			  AND r.catalog_provider='musicbrainz' AND r.catalog_id=d.canonical_foreign_id
+			  AND d.state='complete' AND d.book_record_id>0 AND r.book_record_id=d.book_record_id`,
+			saved.RequestID, live.InstanceID).Scan(&saved.ForeignID)
+		if err != nil {
+			return false
+		}
+	}
+	return sameMusicAlbum(saved, live)
+}
+
 func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configuration, external string) (map[string]any, error) {
 	kind := eventKind(a)
 	recipients := []int64{}
-	musicPosterEligible := kind == RequestAvailable
+	poster, _ := s.source.(interface {
+		DiscordPoster(context.Context, Subject, []Unit, []int64, string) string
+	})
+	wantPoster := poster != nil && (c.EmbedPoster || c.destination == destinationWebhook)
+	var musicPoster string
 	if kind == RequestAvailable {
 		if s.source == nil {
 			return nil, ErrDeferred
 		}
 		a.Units, a.Username = nil, ""
 		announced := a.Subject
-		units := map[string]Unit{}
+		musicPosterEligible := wantPoster && announced.MediaType == "music"
+		type availableRequest struct {
+			id       int64
+			alert    requestAlert
+			units    []Unit
+			audience requestAudience
+		}
+		eligible := make([]availableRequest, 0, len(a.Parts))
 		for _, part := range a.Parts {
 			current, err := loadRequestAlert(s.db, part.RequestID)
 			if err == sql.ErrNoRows {
@@ -143,17 +176,43 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			}
 			// A completed native record can acquire a different release-group
 			// ID. Only the still-authorized parts can prove the announced cover.
-			musicPosterEligible = musicPosterEligible &&
-				sameMusicAlbum(announced, saved) && sameMusicAlbum(saved, live.Subject)
-			a.Subject, a.Title, a.MediaType, a.TvdbID = live.Subject, live.Subject.Title, live.Subject.MediaType, current.TvdbID
+			musicPosterEligible = musicPosterEligible && s.musicPosterMatches(ctx, announced, saved, live.Subject)
+			eligible = append(eligible, availableRequest{id: part.RequestID, alert: current, units: verified, audience: audience})
+		}
+		if musicPosterEligible && len(eligible) > 0 {
+			requestIDs := make([]int64, 0, len(eligible))
+			for _, part := range eligible {
+				requestIDs = append(requestIDs, part.id)
+			}
+			last := eligible[len(eligible)-1]
+			musicPoster = poster.DiscordPoster(ctx, last.alert.Subject, last.units, requestIDs, last.alert.BookFormat)
+			// Even an empty poster can follow a slow provider read. Recheck
+			// access before using any participant in the outgoing payload.
+			for i := range eligible {
+				part := &eligible[i]
+				audience, err := s.requestRecipients(ctx, part.alert, part.units)
+				if err != nil {
+					return nil, err
+				}
+				part.audience = audience
+			}
+		}
+		units := map[string]Unit{}
+		for _, part := range eligible {
+			current, audience := part.alert, part.audience
+			if len(audience) == 0 {
+				continue
+			}
+			live := current.Subject
+			a.Subject, a.Title, a.MediaType, a.TvdbID = live, live.Title, live.MediaType, current.TvdbID
 			if _, ok := audience[current.UserID]; ok && !slices.Contains(a.Requesters, current.Username) {
 				a.Requesters = append(a.Requesters, current.Username)
 			}
-			if !slices.Contains(a.RequestIDs, part.RequestID) {
-				a.RequestIDs = append(a.RequestIDs, part.RequestID)
+			if !slices.Contains(a.RequestIDs, part.id) {
+				a.RequestIDs = append(a.RequestIDs, part.id)
 			}
 			recipients = slices.AppendSeq(recipients, maps.Keys(audience))
-			for _, u := range verified {
+			for _, u := range part.units {
 				if current.MediaType != "book" || audience.wants(u.Format) {
 					units[u.Key] = u
 				}
@@ -252,16 +311,10 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 	}
 	// Webhooks include the poster when available; the other destinations ask
 	// for it. A book's cover comes from a format the post announces.
-	isMusic := a.Subject.MediaType == "music"
-	if isMusic {
-		a.Subject.PosterURL = ""
-	}
-	if (c.EmbedPoster || c.destination == destinationWebhook) && (!isMusic || musicPosterEligible) {
-		if source, ok := s.source.(interface {
-			DiscordPoster(context.Context, Subject, []Unit, []int64, string) string
-		}); ok {
-			a.Subject.PosterURL = source.DiscordPoster(ctx, a.Subject, a.Units, a.RequestIDs, a.BookFormat)
-		}
+	if a.Subject.MediaType == "music" {
+		a.Subject.PosterURL = musicPoster
+	} else if wantPoster {
+		a.Subject.PosterURL = poster.DiscordPoster(ctx, a.Subject, a.Units, a.RequestIDs, a.BookFormat)
 	}
 	switch c.destination {
 	case destinationTelegram:

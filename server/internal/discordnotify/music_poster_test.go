@@ -5,6 +5,7 @@ import (
 	"path"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMusicAvailabilityPosterPayloads(t *testing.T) {
@@ -119,5 +120,100 @@ func TestMusicAvailabilityPosterPayloads(t *testing.T) {
 				t.Errorf("webhook poster: %v (want poster: %t)", poster, wantWebhookPoster)
 			}
 		})
+	}
+}
+
+type revokingMusicPosterSource struct {
+	posterSource
+}
+
+func (s *revokingMusicPosterSource) DiscordPoster(_ context.Context, _ Subject, units []Unit, _ []int64, _ string) string {
+	s.blocked[1] = true
+	s.asked = append(s.asked, units)
+	return s.poster
+}
+
+func TestMusicCoverDeliveryRechecksChannelAudience(t *testing.T) {
+	const group = "11111111-1111-4111-8111-111111111111"
+	const cover = "https://coverartarchive.org/release-group/" + group + "/front-500"
+	for _, destination := range []string{destinationDiscord, destinationTelegram} {
+		for _, grouped := range []bool{false, true} {
+			name := destination + "/sole requester"
+			if grouped {
+				name = destination + "/grouped requesters"
+			}
+			t.Run(name, func(t *testing.T) {
+				s := fixture(t)
+				on, chat, events := true, testChat, map[string]bool{RequestAvailable: true}
+				switch destination {
+				case destinationDiscord:
+					if err := s.SaveUpdate(Update{Enabled: true, Webhook: testWebhook, Events: &events, EmbedPoster: &on, EnableMentions: &on}, false); err != nil {
+						t.Fatal(err)
+					}
+					optIn(t, s, 1, viewerDiscord)
+				case destinationTelegram:
+					if err := s.SaveTelegram(TelegramUpdate{Enabled: true, BotToken: testBotToken, ChatID: &chat, Events: &events, Poster: &on}, false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				execSQL(t, s, `INSERT INTO service_instances(id,service_type,name,url,api_key) VALUES('music','lidarr','Music','http://lidarr:8686','')`)
+				source := &revokingMusicPosterSource{posterSource{poster: cover, fakeSource: fakeSource{
+					views: make(map[int64]Availability), blocked: make(map[int64]bool),
+				}}}
+				s.SetSource(source)
+				users := []int64{1}
+				if grouped {
+					execSQL(t, s, `INSERT INTO users(id,username,password_hash) VALUES(2,'remaining','')`)
+					optIn(t, s, 2, adminDiscord)
+					users = append(users, 2)
+				}
+				for _, uid := range users {
+					id := seed(t, s, "music")
+					execSQL(t, s, `UPDATE request_log SET user_id=?,foreign_id=?,instance_id='music' WHERE id=?`, uid, group, id)
+					view := Availability{
+						Subject: Subject{RequestID: id, MediaType: "music", ForeignID: group, InstanceID: "music", Title: "A title"},
+						Units:   []Unit{{Key: "album", Label: "Album ready"}},
+					}
+					source.views[id] = view
+					observeForAll(t, s, id, view)
+				}
+				now := s.now()
+				s.now = func() time.Time { return now.Add(time.Minute) }
+				var discord *[]map[string]any
+				var telegram *[]telegramRequest
+				if destination == destinationDiscord {
+					discord = capture(s)
+				} else {
+					telegram = telegramCapture(s)
+				}
+				if err := s.deliverOne(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if len(source.asked) != 1 {
+					t.Fatalf("artwork lookups: %d", len(source.asked))
+				}
+				if !grouped {
+					if queued(t, s, destination, "cancelled") != 1 ||
+						(discord != nil && len(*discord) != 0) || (telegram != nil && len(*telegram) != 0) {
+						t.Fatal("delivery was not cancelled after losing the only eligible requester")
+					}
+					return
+				}
+				if discord != nil {
+					if len(*discord) != 1 || (*discord)[0]["content"] != "<@"+adminDiscord+">" {
+						t.Fatalf("only remaining Discord requester should be mentioned: %v", *discord)
+					}
+				} else {
+					if len(*telegram) != 1 {
+						t.Fatalf("Telegram calls: %d", len(*telegram))
+					}
+					call := (*telegram)[0]
+					caption, _ := call.body["caption"].(string)
+					if path.Base(call.method) != "sendPhoto" || !strings.Contains(caption, "remaining") || strings.Contains(caption, "requester") {
+						t.Errorf("Telegram caption should name only the remaining requester: %q", caption)
+					}
+				}
+			})
+		}
 	}
 }
