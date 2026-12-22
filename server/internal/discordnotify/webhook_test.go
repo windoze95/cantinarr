@@ -171,7 +171,10 @@ func TestWebhookPayloadCarriesEveryEvent(t *testing.T) {
 		return out
 	}
 	request := func(id int64, title, media string, extra map[string]any) map[string]any {
-		data := map[string]any{"title": title, "media_type": media, "requesters": []any{"requester"}, "request_ids": []any{float64(id)}, "poster_url": poster}
+		data := map[string]any{"title": title, "media_type": media, "requesters": []any{"requester"}, "request_ids": []any{float64(id)}}
+		if media != "music" {
+			data["poster_url"] = poster
+		}
 		for key, value := range extra {
 			data[key] = value
 		}

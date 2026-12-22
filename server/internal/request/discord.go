@@ -18,6 +18,7 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/contentnotify"
 	"github.com/windoze95/cantinarr-server/internal/discordnotify"
 	"github.com/windoze95/cantinarr-server/internal/hardcover"
+	"github.com/windoze95/cantinarr-server/internal/musicdiscovery"
 	"github.com/windoze95/cantinarr-server/internal/sonarr"
 )
 
@@ -518,12 +519,17 @@ func (s *Service) bookNotificationRecordID(ctx context.Context, requestID int64,
 
 // DiscordPoster supplies optional artwork to Discord, Telegram, and webhooks.
 // Availability uses verified units; other events use the displayed book format.
+// For music, delivery first matches the queued, saved, and live release-group
+// identities after filtering recipients.
 func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subject, units []discordnotify.Unit, requestIDs []int64, bookFormat string) string {
 	if ctx.Err() != nil {
 		return ""
 	}
 	if subject.MediaType == "book" {
 		return s.bookPoster(ctx, subject, units, requestIDs, bookFormat)
+	}
+	if subject.MediaType == "music" && len(units) == 1 && units[0].Key == "album" {
+		return s.musicPoster(ctx, subject)
 	}
 	if subject.MediaType != "movie" && subject.MediaType != "tv" {
 		return ""
@@ -535,6 +541,29 @@ func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subje
 		return ""
 	}
 	return "https://image.tmdb.org/t/p/w500" + path
+}
+
+func (s *Service) musicPoster(ctx context.Context, subject discordnotify.Subject) string {
+	cover := musicdiscovery.ReleaseGroupArtworkURL(subject.ForeignID)
+	if cover == "" || s.MusicCatalog == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, posterLookupBudget)
+	defer cancel()
+
+	var library string
+	if err := s.db.QueryRowContext(ctx, `SELECT url FROM service_instances WHERE id=? AND service_type='lidarr'`, subject.InstanceID).Scan(&library); err != nil {
+		return ""
+	}
+	u, err := url.Parse(cover)
+	if err != nil || coverUsesLibraryHost(u.Hostname(), library) {
+		return ""
+	}
+	image, err := s.MusicCatalog.Artwork(ctx, subject.ForeignID)
+	if err != nil || ctx.Err() != nil || len(image) == 0 {
+		return ""
+	}
+	return cover
 }
 
 func (s *Service) bookPoster(ctx context.Context, subject discordnotify.Subject, units []discordnotify.Unit, requestIDs []int64, bookFormat string) string {
@@ -610,8 +639,13 @@ func publicCoverURL(raw, library string) string {
 	default:
 		return ""
 	}
-	if origin, err := url.Parse(library); err == nil && strings.TrimSuffix(strings.ToLower(origin.Hostname()), ".") == host {
+	if coverUsesLibraryHost(host, library) {
 		return ""
 	}
 	return raw
+}
+
+func coverUsesLibraryHost(host, library string) bool {
+	origin, err := url.Parse(library)
+	return err == nil && strings.TrimSuffix(strings.ToLower(origin.Hostname()), ".") == host
 }

@@ -86,14 +86,22 @@ func (s *Service) requestRecipients(ctx context.Context, a requestAlert, units [
 	return out, nil
 }
 
+func sameMusicAlbum(a, b Subject) bool {
+	return a.MediaType == "music" && b.MediaType == "music" &&
+		a.InstanceID != "" && a.InstanceID == b.InstanceID &&
+		a.ForeignID != "" && a.ForeignID == b.ForeignID
+}
+
 func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configuration, external string) (map[string]any, error) {
 	kind := eventKind(a)
 	recipients := []int64{}
+	musicPosterEligible := kind == RequestAvailable
 	if kind == RequestAvailable {
 		if s.source == nil {
 			return nil, ErrDeferred
 		}
 		a.Units, a.Username = nil, ""
+		announced := a.Subject
 		units := map[string]Unit{}
 		for _, part := range a.Parts {
 			current, err := loadRequestAlert(s.db, part.RequestID)
@@ -124,6 +132,7 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			if len(verified) == 0 {
 				continue
 			}
+			saved := current.Subject
 			current.Subject = live.Subject
 			audience, err := s.requestRecipients(ctx, current, verified)
 			if err != nil {
@@ -132,6 +141,10 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			if len(audience) == 0 {
 				continue
 			}
+			// A completed native record can acquire a different release-group
+			// ID. Only the still-authorized parts can prove the announced cover.
+			musicPosterEligible = musicPosterEligible &&
+				sameMusicAlbum(announced, saved) && sameMusicAlbum(saved, live.Subject)
 			a.Subject, a.Title, a.MediaType, a.TvdbID = live.Subject, live.Subject.Title, live.Subject.MediaType, current.TvdbID
 			if _, ok := audience[current.UserID]; ok && !slices.Contains(a.Requesters, current.Username) {
 				a.Requesters = append(a.Requesters, current.Username)
@@ -237,9 +250,13 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			return nil, err
 		}
 	}
-	// Webhooks always carry the poster; the other destinations ask for it. A
-	// book's cover comes from a format the post announces.
-	if c.EmbedPoster || c.destination == destinationWebhook {
+	// Webhooks include the poster when available; the other destinations ask
+	// for it. A book's cover comes from a format the post announces.
+	isMusic := a.Subject.MediaType == "music"
+	if isMusic {
+		a.Subject.PosterURL = ""
+	}
+	if (c.EmbedPoster || c.destination == destinationWebhook) && (!isMusic || musicPosterEligible) {
 		if source, ok := s.source.(interface {
 			DiscordPoster(context.Context, Subject, []Unit, []int64, string) string
 		}); ok {

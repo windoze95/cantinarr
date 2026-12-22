@@ -32,6 +32,7 @@ For an availability-only chat, turn off **Request awaiting approval** and select
 
 - **Send silently** delivers posts without a notification sound.
 - **Include posters** sends movie and TV posters and book covers as a photo, with the message as its caption. Book covers come from recognized Hardcover or Amazon artwork hosts and must match a format in the post. An audiobook that arrives after its ebook gets the audiobook’s cover. If no supported cover is available or Telegram rejects the image, the update is sent as text.
+  Music availability posts can also include a public Cover Art Archive photo for the exact MusicBrainz release group. The update is sent as text if the album identity cannot be verified or the cover is missing, unsafe, or unavailable.
 - **Grouping time** is how long availability posts wait so that episodes and formats of the same title arrive together. See [availability and grouping](#understand-availability-and-grouping).
 
 Each message shows the event, the title, the media type, the requester, the library, the seasons, episodes, or formats that became available, and the request or report number. With an **External Address**, the title links back to Cantinarr. Link previews are off. Telegram limits captions to 1,024 characters and messages to 4,096, so a very long title or episode list ends with an ellipsis.
