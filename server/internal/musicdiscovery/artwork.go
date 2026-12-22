@@ -32,10 +32,20 @@ func newArtworkClient() *http.Client {
 	return &http.Client{Transport: httpx.External(), Timeout: artworkRequestTimeout, CheckRedirect: artworkRedirect}
 }
 
+// ReleaseGroupArtworkURL is the public front cover endpoint for a valid
+// MusicBrainz release-group ID. Artwork verifies that the endpoint serves art.
+func ReleaseGroupArtworkURL(id string) string {
+	if !validID(id) {
+		return ""
+	}
+	return "https://coverartarchive.org/release-group/" + id + "/front-500"
+}
+
 // Only a validated release-group ID constructs the origin URL. No upstream
 // URL from a feed, metadata field, or caller is ever dereferenced.
 func (s *Service) Artwork(ctx context.Context, id string) ([]byte, error) {
-	if !validID(id) {
+	cover := ReleaseGroupArtworkURL(id)
+	if cover == "" {
 		return nil, errors.New("invalid MusicBrainz release-group ID")
 	}
 	return s.cache.get(ctx, "art:"+id, 24*time.Hour, func(ctx context.Context) (body []byte, err error) {
@@ -51,7 +61,7 @@ func (s *Service) Artwork(ctx context.Context, id string) ([]byte, error) {
 			}
 		}()
 		for attempt := 0; attempt < 2; attempt++ {
-			body, err = s.fetchArtwork(ctx, id)
+			body, err = s.fetchArtwork(ctx, cover)
 			if err == nil {
 				return body, nil
 			}
@@ -76,8 +86,8 @@ func (s *Service) Artwork(ctx context.Context, id string) ([]byte, error) {
 	})
 }
 
-func (s *Service) fetchArtwork(ctx context.Context, id string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://coverartarchive.org/release-group/"+id+"/front-500", nil)
+func (s *Service) fetchArtwork(ctx context.Context, cover string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cover, nil)
 	if err != nil {
 		return nil, errUnavailable
 	}

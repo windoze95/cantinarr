@@ -59,7 +59,7 @@ Every delivery is one JSON object:
 | `issue_id` | integer | Report events |
 | `library` | string | When the request names a library |
 | `units` | array of objects with `key`, `label`, and, for books, `format` | `request.available` |
-| `poster_url` | string | Movies and TV with artwork, or a book format in the event with a cover on a recognized Hardcover or Amazon artwork host |
+| `poster_url` | string | Movies and TV with artwork, a book format in the event with a cover on a recognized Hardcover or Amazon artwork host, or `request.available` for a verified music release group with a public Cover Art Archive cover |
 | `ids` | object | When an external identifier is known |
 | `url` | string | When **External Address** is set |
 
