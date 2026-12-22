@@ -357,16 +357,16 @@ func (s *Service) requestTVAvailability(ctx context.Context, id int64, r *resolv
 			}
 		}
 	}
-	// A season's size counts every episode the request covers in it, aired or
-	// not, so a post can tell a whole season from its first episodes.
 	requested := func(ep sonarr.Episode) bool {
 		_, ok := scopes[ep.SeasonNumber]
 		return ok && ep.ID > 0 && (!target.Pilot || ep.EpisodeNumber == 1) && (selectedEpisodes == nil || selectedEpisodes[ep.ID])
 	}
+	// Count the full mapped season, including unaired episodes, so covering
+	// every requested episode does not make a partial request a whole season.
 	sizes := map[int]int{}
 	for _, ep := range snap.Episodes {
-		if requested(ep) {
-			sizes[scopes[ep.SeasonNumber]]++
+		if source, ok := scopes[ep.SeasonNumber]; ok && ep.ID > 0 {
+			sizes[source]++
 		}
 	}
 	pending := &contentnotify.PendingTVImports{SeriesID: snap.Series.ID, EpisodeIDs: map[int]bool{}}

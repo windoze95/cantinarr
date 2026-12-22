@@ -24,8 +24,8 @@ type RequestMatcher interface {
 }
 
 // Unit names content, not its current file, so upgrades retain its identity.
-// An episode also carries its numbers and how many episodes the request
-// covers in its season, aired or not, so a post can name whole seasons.
+// An episode also carries its numbers and the full mapped season's episode
+// count, aired or not, so a post can name whole seasons.
 type Unit struct {
 	Key            string `json:"key"`
 	Label          string `json:"label"`
