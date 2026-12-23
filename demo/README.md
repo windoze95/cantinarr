@@ -24,7 +24,7 @@ The server starts on **port 8484**.
 | user     | demo     | user  |
 | kid      | demo     | kids account with content limits |
 
-Use the landing page's **Open in Cantinarr** link on a phone with the app installed, or add the displayed server address manually. The link opens the `user` session. To switch roles on one device, sign out of the demo and sign back in with the other credentials. Use separate devices or client sessions to keep both roles signed in.
+Use the landing page's **Open in Cantinarr** link on a phone with the app installed, or add the displayed server address manually. The link opens the `user` session. To switch roles on one device, choose **Settings → Sign out**, then sign in with the other credentials. Use separate devices or client sessions to keep both roles signed in.
 
 There is **no registration endpoint and no invite code**. Accounts come from the seeds or from admin-generated connect links. `riley` has a pending invite and signs in by link only.
 
@@ -75,9 +75,10 @@ The focused no-network walkthrough is `cd demo && go test -run '^TestDemoAdminRe
 
 ### Try the household picker
 
-1. As the household requester (`user`), search Discover for **Classic Science Theater**. Open the detail, select **Sonarr Anime**, and request **Season 2** in that library. In the picker, select **Ultra-HD 2160p** and **tv-anthologies**.
-2. As an administrator, open **Settings → Approvals**. Review the request for Sonarr Anime. Keep its folder or select **tv-archive** and approve. The original and effective folders are saved in **Request History**.
-3. Return to the title on Sonarr Anime. Season 2 moves from Pending to Requested, then downloads and becomes Available. Unrelated seasons stay unavailable. Use **The General** on **Radarr 4K** to try the movie picker. Use **Tales from the Public Domain** from the default Sonarr library to try the native numbering example (library Season 3 is catalog Season 2).
+1. As `user`, open **Classic Science Theater** in **Discover**. Choose **Sonarr Anime**, then scroll to **Seasons**. Check only **Season 2** and tap **Request selected seasons**. The **Request** button at the top opens a dialog without an individual Season 2 option.
+2. For **Destination**, choose **tv-anthologies**. Then set **Quality** to **Ultra-HD 2160p** and submit the request.
+3. Choose **Settings → Sign out**, sign in as `admin`, and open **Needs attention → Approvals**. Review the Sonarr Anime request, keep its folder or select **tv-archive**, and approve it. **Request History** saves the original and effective folders.
+4. Switch back to `user` and return to the title on Sonarr Anime. Season 2 moves from Pending to Requested, then downloads and becomes Available. Unrelated seasons stay unavailable. Use **The General** on **Radarr 4K** to try the movie picker. Use **Tales from the Public Domain** from the default Sonarr library to try the native numbering example (library Season 3 is catalog Season 2).
 
 **Request Defaults** exposes each library's default folder. The household account's **Request Settings** exposes that user's allowed folders and profiles. Requester options show folder labels; admin editors and approval/history views show paths.
 
@@ -183,6 +184,7 @@ French metadata shows **Contes du domaine public** and **La Dame du vendredi** i
 For local checks on Linux, use a disposable network namespace and prime the Go module cache before isolating it. Both local modes build and own a new simulator on an OS-selected loopback port, and stop it on exit. They accept no target URL. `--fresh` checks the seeded fixtures (including real demo login and validation); `--mutate` adds the approval, delivery, repair-related and settings flows, then repeats the public read checks against that used instance.
 
 ```bash
+unshare -Urn sh -ec 'ip link set lo up; demo/tools/smoke.sh --fresh'
 unshare -Urn sh -ec 'ip link set lo up; demo/tools/smoke.sh --mutate'
 ```
 
@@ -190,16 +192,20 @@ unshare -Urn sh -ec 'ip link set lo up; demo/tools/smoke.sh --mutate'
 
 Repeat this for every demo release:
 
-1. Start a feature branch from the current protected `demo` tip. Record the intended `main` commit, merge it into the feature branch, and keep the shared tree identical to that `main` commit. Put demo-specific changes in `demo/` and `.github/workflows/demo-ci.yml`. Verify the shared tree before review:
+1. Record the current protected `demo` tip as `DEMO_BASE` and the intended `main` commit as `MAIN_SHA` (full commit IDs). Start a feature branch at `DEMO_BASE`. For each refresh, merge the pinned main commit on that feature branch with `git merge --no-ff --no-edit "$MAIN_SHA"`. Preserve the root `.gitignore` from `DEMO_BASE`. Put demo-specific changes in `demo/` and `.github/workflows/demo-ci.yml`.
+
+2. From the repository root at the committed PR head, check both ancestors and compare the shared tree with `MAIN_SHA`. Exclude the root `.gitignore` from that comparison and check it separately against the recorded demo base. All four read-only checks must exit zero:
 
    ```bash
-   git merge --no-edit "$MAIN_SHA"
-   git diff --exit-code "$MAIN_SHA" HEAD -- . ':(exclude)demo/**' ':(exclude).github/workflows/demo-ci.yml'
+   git merge-base --is-ancestor "$DEMO_BASE" HEAD
+   git merge-base --is-ancestor "$MAIN_SHA" HEAD
+   git diff --exit-code "$MAIN_SHA" HEAD -- . ':(exclude)demo/**' ':(exclude).github/workflows/demo-ci.yml' ':(top,exclude).gitignore'
+   git diff --exit-code "$DEMO_BASE" HEAD -- .gitignore
    ```
 
-2. Open a PR targeting `demo`. Keep branch protections in place: require review and the **Demo** check from **Demo CI**, keep the PR up to date with `demo`, and do not bypass checks or push directly to `demo`. Check the exact reviewed PR head and its tested merge result. Demo CI runs on every PR to `demo` and every push to `demo`, including main-only refreshes. A maintainer uses **Create a merge commit** so the imported `main` ancestry is preserved on the next refresh. Demo commits do not flow back into `main`.
-3. Wait for post-merge Demo CI on the exact landed `demo` SHA. Recheck the shared-tree comparison on that SHA, then build the client and simulator from a clean detached worktree at that commit. For a local web client check, use the SDK in `app/.flutter-version`, run `flutter pub get --enforce-lockfile` and `flutter build web --release --no-pub` from `app/`, and verify the [landing and role walkthroughs](#try-admin-review-and-notifications) against a fresh isolated simulator. Verify the server address and mobile connect link on narrow and wide screens. The existing demo host serves the simulator and its embedded landing page; the web build verifies the matching app.
-4. Update the existing host using the [checksum and rollback procedure](#update-an-existing-demo). Record the landed SHA, toolchain versions, binary checksum, and both-role read-only verification result together.
+3. Run `(cd demo && go vet ./... && go test -race ./...)` and both [isolated smoke commands](#smoke-checks). Open a PR targeting `demo`. Keep branch protections in place: require review and the **Demo** check from **Demo CI**, keep the PR up to date with `demo`, and do not bypass checks or push directly to `demo`. Check the exact reviewed PR head and its tested merge result. Demo CI runs on every PR to `demo` and every push to `demo`, including main-only refreshes. A maintainer uses **Create a merge commit**, never squash, to preserve the imported `main` ancestry. Demo commits do not flow back into `main`.
+4. Wait for post-merge Demo CI on the exact landed `demo` SHA. In a clean detached worktree at that commit, repeat all four checks from step 2 using the same recorded pins, then build the client and simulator. For a local web client check, use the SDK in `app/.flutter-version`, run `flutter pub get --enforce-lockfile` and `flutter build web --release --no-pub` from `app/`, and verify the [landing and role walkthroughs](#try-admin-review-and-notifications) against a fresh isolated simulator. Verify the server address and mobile connect link on narrow and wide screens. The existing demo host serves the simulator and its embedded landing page; the web build verifies the matching app.
+5. Update the existing host using the [checksum and rollback procedure](#update-an-existing-demo). Record the landed SHA, toolchain versions, binary checksum, and both-role read-only verification result together.
 
 ## Cloud Deployment (DigitalOcean)
 
