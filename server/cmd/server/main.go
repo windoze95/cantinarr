@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/ai"
 	"github.com/windoze95/cantinarr-server/internal/api"
@@ -31,7 +32,9 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/instance"
 	"github.com/windoze95/cantinarr-server/internal/mcp"
 	"github.com/windoze95/cantinarr-server/internal/mediaaccess"
+	"github.com/windoze95/cantinarr-server/internal/mediaavailability"
 	"github.com/windoze95/cantinarr-server/internal/mediafiles"
+	"github.com/windoze95/cantinarr-server/internal/mediametadata"
 	"github.com/windoze95/cantinarr-server/internal/proxy"
 	"github.com/windoze95/cantinarr-server/internal/push"
 	"github.com/windoze95/cantinarr-server/internal/remediation"
@@ -129,6 +132,7 @@ func main() {
 	// Shared TTL cache for discovery payloads and the kids-account rating
 	// lookups; both key it themselves.
 	apiCache := cache.New()
+	metadataService := mediametadata.New(creds, apiCache)
 	defer apiCache.Close()
 
 	// Kids accounts: the per-user content policy every title surface
@@ -165,6 +169,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize media downloads: %v", err)
 	}
+	mediaFilesHandler.SetContentPolicy(contentPolicy)
 	defer func() {
 		if err := mediaFilesHandler.Close(); err != nil {
 			log.Printf("Failed to close media download roots: %v", err)
@@ -194,6 +199,8 @@ func main() {
 		log.Fatalf("Failed to migrate the Plex integration: %v", err)
 	}
 	mediaAccessService := mediaaccess.NewService(database, instanceStore, instance.NewMediaServerProvider, logger)
+	mediaAvailability := mediaavailability.NewService(database, instanceStore, instance.NewMediaServerProvider, logger)
+	mediaAvailabilityHandler := mediaavailability.NewHandler(mediaAvailability, logger)
 	// An import creates the Cantinarr users it names through the auth
 	// service, the same find-or-create the connect-link route uses.
 	mediaAccessService.SetUserCreator(authService)
@@ -214,63 +221,46 @@ func main() {
 	instanceHandler.SetSharedLibrariesObserver(mediaAccessService.OnSharedLibrariesChanged)
 	authHandler.SetUserDeleteHook(mediaAccessService.BeforeUserDelete)
 
-	// Push notifications via the self-hosted gateway. A single push.Manager owns
-	// the lazily-built gateway client: the key is resolved (explicit env key > a
-	// key auto-enrolled on a previous start > self-enroll) on first use, and a
-	// gateway that was down at boot — or tokens registered while push was off —
-	// self-heal without a restart. The manager is nil (and push disabled) only
-	// when no gateway URL is set; this keeps the hub's content notifier and the
-	// request composite off exactly as before.
-	var pushManager *push.Manager
+	// Both transports share the device registry and recipient policy. Only
+	// the relay needs enrollment; ntfy configuration can change at runtime.
+	pushManager := push.NewManager(database, cipher, cfg.PushGatewayURL, cfg.PushAPIKey, cfg.PushEnrollToken, cfg.ServerName, logger)
+	if err := pushManager.MigrateLegacyBindings(); err != nil {
+		log.Fatal("Failed to migrate device push registrations")
+	}
+	pushManager.StartRetry(ctx)
 	if cfg.PushGatewayURL != "" {
-		pushManager = push.NewManager(database, cipher, cfg.PushGatewayURL, cfg.PushAPIKey, cfg.PushEnrollToken, cfg.ServerName, logger)
 		// Try once now (non-blocking) and keep the background retry running for
 		// the life of the process: it re-enrolls, on a backoff, after a gateway
 		// that was down at boot or a stored key the gateway later refuses, and
 		// costs one mutex read per tick while a client exists.
 		go pushManager.Ensure(ctx)
-		pushManager.StartRetry(ctx)
 		log.Printf("Push notifications enabled via %s", cfg.PushGatewayURL)
 	} else {
-		log.Println("Push notifications disabled (CANTINARR_PUSH_GATEWAY_URL unset)")
+		log.Println("APNs/FCM gateway disabled")
 	}
 	pushHandler := push.NewHandler(database, pushManager, logger)
 
-	// One push notifier drives both the request-decision/pending fan-out and the
-	// new-content (movie/episode available) pushes. It is built only when push is
-	// configured (gateway URL set) so the hub's content notifier and the request
-	// composite stay off otherwise; it no-ops on its own while the gateway is
-	// unreachable (manager.Client() == nil).
-	var pushNotifier *push.Notifier
-	if pushManager != nil {
-		pushNotifier = push.NewNotifier(database, pushManager, logger)
-	}
+	pushNotifier := push.NewNotifier(database, pushManager, logger)
 
 	// WebSocket hub (built before the request service so request approvals and
 	// denials can push realtime events to the requester). The push notifier is
 	// passed so download completions also fan out to opted-in devices; passing
 	// an untyped nil keeps new-content pushes off when push is disabled.
-	var contentNotifier ws.ContentNotifier
-	if pushNotifier != nil {
-		contentNotifier = pushNotifier
-	}
 	// The auto-dispatch opener is wired after the remediation service exists (it
 	// depends on the notifier composite, which depends on this hub). The hub's
 	// poll loop is therefore started LATER, once SetIssueOpener has run.
-	wsHub := ws.NewHub(authService, registry, instanceStore, database, contentNotifier, nil)
+	wsHub := ws.NewHub(authService, registry, instanceStore, database, pushNotifier, nil)
+	mediaAvailability.SetChangedObserver(func() {
+		wsHub.Broadcast(ws.Event{Type: "media_availability_changed"})
+	})
 
 	// Notifier composite. Request decisions and issue events fan out to both the
 	// WebSocket hub (live clients) and the push gateway (offline devices). The
 	// push notifier is only added to the fan-out when push is configured. The
 	// concrete *push.Composite satisfies both request.Notifier and
 	// remediation.Notifier, so the same fan-out drives both.
-	var notifier *push.Composite
 	discordNotifications := discordnotify.NewService(database, cipher, func() string { return serverSettings.Get().ExternalURL })
-	if pushNotifier != nil {
-		notifier = push.NewComposite(wsHub, pushNotifier, discordNotifications)
-	} else {
-		notifier = push.NewComposite(wsHub, discordNotifications)
-	}
+	notifier := push.NewComposite(wsHub, pushNotifier, discordNotifications)
 	// Media-server invites (Plex): "user shared their Plex email" goes through
 	// the media-access service, which sends the invites their grants owe (or
 	// auto-approves them) and tells admins the outcome; the invite pushes ride
@@ -278,6 +268,10 @@ func main() {
 	mediaAccessService.SetNotifier(notifier)
 	authHandler.SetAccessRequestHook(mediaAccessService.OnPlexEmailShared)
 	requestService := request.NewService(database, registry, bridge, notifier)
+	requestService.SetMetadataService(metadataService)
+	pushNotifier.SetRequestMatcher(requestService)
+	downloadsHandler.SetPresentationResolver(requestService.NativePresentation, request.PresentationContext)
+	requestService.SetMediaAvailability(mediaAvailability)
 	wsHub.SetTVImportResolver(requestService)
 	requestService.SetCreationObserver(request.CreationObservers{discordNotifications, pushNotifier})
 	discordNotifications.SetSource(requestService)
@@ -319,12 +313,7 @@ func main() {
 	// MCP tool server + AI handler
 	toolServer := mcp.NewToolServer(creds, requestService, registry, bridge)
 	toolServer.SetSettingsChangeDatabase(database)
-	if pushNotifier != nil {
-		// Pages admins when an external MCP agent parks a profile-change
-		// proposal; without push the proposal still parks and the app's
-		// approval screen lists it.
-		toolServer.SetAdminNotifier(pushNotifier)
-	}
+	toolServer.SetAdminNotifier(pushNotifier)
 	toolServer.SetCallAuthorizer(func(ctx context.Context, callCtx mcp.CallContext) (string, error) {
 		return authService.AuthorizeInteractiveToolCall(
 			ctx,
@@ -346,12 +335,8 @@ func main() {
 	credHandler.SetPermissionAuthorizer(authService.AuthorizePermission)
 	credHandler.SetSharedAIConfigured(aiHandler.ProviderConfigured)
 	aiHandler.SetSharedAIHealthIssueSink(remediationService)
-	if pushNotifier != nil {
-		// Push cannot report its own failure through push, so a run of failed
-		// sends raises an admin issue instead — visible in the app whether or
-		// not a notification ever arrives.
-		pushNotifier.SetDeliveryHealthSink(remediationService)
-	}
+	aiHandler.SetModelFallbackSink(remediationService)
+	pushNotifier.SetDeliveryHealthSink(remediationService)
 	credHandler.SetSharedAIValidator(aiHandler.ValidateSharedAISettings, aiHandler.SharedAISettingsValidated)
 	remediationHandler.SetSharedModelOverrideValidator(aiHandler.ValidateSharedAIModelOverride)
 	aiHandler.StartSharedAIHealthMonitor(ctx)
@@ -391,11 +376,16 @@ func main() {
 
 	// Discover handler (always created — checks credentials at request time)
 	discoverHandler := discover.NewHandler(creds, apiCache, serverSettings)
+	discoverHandler.SetMetadataService(metadataService)
 	// Kids accounts: every title surface applies the caller's policy after
 	// its own cache read; each of these is a chokepoint (AGENTS.md).
 	discoverHandler.SetContentPolicy(contentPolicy)
 	toolServer.SetContentPolicy(contentPolicy)
 	requestService.SetContentPolicy(contentPolicy)
+	// Inventory scans only read playback servers. Only explicitly accepted TV
+	// requests create the separate missing-episode follow-up work.
+	mediaAvailability.Start(ctx)
+	requestService.StartTVFollowMaintenance(ctx)
 	discordNotifications.Start(ctx)
 	aiHandler.SetContentPolicy(contentPolicy)
 	pushNotifier.SetContentPolicy(contentPolicy)
@@ -408,7 +398,7 @@ func main() {
 	// Arr webhook receiver (Sonarr/Radarr → Connect → Webhook): pushes
 	// out-of-band library changes (manual imports, deletes) into the same WS
 	// events and content pushes the queue-poll witness emits.
-	webhookHandler := webhooks.NewHandler(instanceStore, registry, wsHub, requestService, contentNotifier)
+	webhookHandler := webhooks.NewHandler(instanceStore, registry, wsHub, requestService, pushNotifier)
 	// An import that lands on an episode which has not aired yet is the one
 	// arr event Cantinarr can act on before anyone notices; see
 	// remediation.RecordPreAirImport.
@@ -426,12 +416,25 @@ func main() {
 	// Maintainerr, Dashbrr, Homepage and other tools built against Seerr.
 	seerrHandler := seerrcompat.NewHandler(database, requestService, serverSettings, creds.TMDB)
 
-	router := api.NewRouter(cfg, authHandler, authService, requestHandler, remediationService, remediationHandler, proxyHandler, wsHub, aiHandler, discoverHandler, instanceHandler, instanceStore, downloadsHandler, mediaFilesHandler, watchHistoryHandler, tdarrHandler, creds, credHandler, toolServer, pushHandler, webhookHandler, mediaAccessHandler, updateChecker, serverSettings, contentPolicyHandler, discordNotifications, seerrHandler)
+	router := api.NewRouter(cfg, authHandler, authService, requestHandler, remediationService, remediationHandler, proxyHandler, wsHub, aiHandler, discoverHandler, instanceHandler, instanceStore, downloadsHandler, mediaFilesHandler, watchHistoryHandler, tdarrHandler, creds, credHandler, toolServer, pushHandler, webhookHandler, mediaAccessHandler, updateChecker, serverSettings, contentPolicyHandler, discordNotifications, seerrHandler, mediaAvailabilityHandler)
 
 	addr := fmt.Sprintf(":%d", cfg.Port)
 	log.Printf("Cantinarr server starting on %s", addr)
-	if err := http.ListenAndServe(addr, router); err != nil {
+	if err := newHTTPServer(addr, router).ListenAndServe(); err != nil {
 		log.Fatalf("Server failed: %v", err)
+	}
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    32 << 10,
+		// A global ReadTimeout or WriteTimeout would terminate long-lived
+		// WebSocket and MCP streams. The router bounds request-body reads
+		// without imposing a response deadline on those streams.
 	}
 }
 

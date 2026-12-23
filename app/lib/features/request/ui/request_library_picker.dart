@@ -1,3 +1,4 @@
+import 'package:cantinarr/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 
 import '../../../core/models/backend_connection.dart';
@@ -27,6 +28,35 @@ String? defaultRequestLibrary(
       .id;
 }
 
+Future<RequestOptionsResult?> reviewRequestOptions(
+  BuildContext context, {
+  required RequestOptions? options,
+  required List<LibraryChoice> libraries,
+  required String libraryId,
+  required Future<RequestOptions?> Function(String libraryId) load,
+  RequestOptionsResult? initialSelection,
+  bool showLibrary = false,
+  bool showSeasonScope = true,
+  bool restrictedQualityOnly = false,
+  bool requireSeasonChoice = false,
+  String? libraryNote,
+}) =>
+    showAppSheet<RequestOptionsResult>(
+      context,
+      builder: (_) => RequestOptionsSheet(
+        options: options,
+        initialSelection: initialSelection,
+        libraries: libraries,
+        selectedLibraryId: libraryId,
+        showLibrary: showLibrary,
+        showSeasonScope: showSeasonScope,
+        restrictedQualityOnly: restrictedQualityOnly,
+        requireSeasonChoice: requireSeasonChoice,
+        libraryNote: libraryNote,
+        onLibraryOptions: load,
+      ),
+    );
+
 /// Null means cancel or no personal request destination. One assigned library
 /// needs no extra confirmation; multiple assignments always require a choice.
 Future<String?> confirmRequestLibrary(
@@ -37,9 +67,9 @@ Future<String?> confirmRequestLibrary(
   String? libraryNote,
 }) async {
   if (libraries.isEmpty) {
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text(
-            'No request library is assigned. An administrator can update assignments in Settings > Users.')));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(context.l10n
+            .browseNoRequestLibraryIsAssignedAnAdministratorCanUpdateAssignmentsInSettingsUsers)));
     return null;
   }
   if (libraries.length == 1 && !confirmSingle) return libraries.single.id;
@@ -58,6 +88,7 @@ Future<String?> confirmRequestLibrary(
   return result?.instanceId;
 }
 
-String requestLibraryName(List<LibraryChoice> libraries, String? id) =>
+String requestLibraryName(
+        BuildContext context, List<LibraryChoice> libraries, String? id) =>
     libraries.where((library) => library.id == id).firstOrNull?.name ??
-    'Selected library';
+    context.l10n.browseSelectedLibrary;

@@ -1,3 +1,4 @@
+import 'package:cantinarr/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -10,7 +11,9 @@ import '../../issues/ui/report_problem_sheet.dart';
 import '../../media_download/ui/media_download_button.dart';
 import '../data/sonarr_api_service.dart';
 import '../data/sonarr_models.dart';
+import '../logic/import_doctor.dart';
 import 'import_doctor_sheet.dart';
+import 'widgets/episode_status.dart';
 import 'widgets/queue_item_card.dart';
 
 /// Bottom sheet for a single episode: status, overview, the active download (if
@@ -19,7 +22,7 @@ class EpisodeDetailSheet extends ConsumerStatefulWidget {
   final String instanceId;
   final SonarrSeries series;
   final SonarrEpisode episode;
-  final SonarrQueueItem? queueItem;
+  final List<SonarrQueueItem> queueItems;
   final VoidCallback onAutomaticSearch;
   final VoidCallback onInteractiveSearch;
 
@@ -28,7 +31,7 @@ class EpisodeDetailSheet extends ConsumerStatefulWidget {
     required this.instanceId,
     required this.series,
     required this.episode,
-    required this.queueItem,
+    required this.queueItems,
     required this.onAutomaticSearch,
     required this.onInteractiveSearch,
   });
@@ -69,12 +72,13 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
     }
   }
 
-  void _openDoctor() {
+  void _openDoctor(SonarrQueueItem item) {
+    if (ref.read(authProvider).valueOrNull?.user?.isAdmin != true) return;
     showAppSheet<void>(
       context,
       builder: (_) => ImportDoctorSheet(
         instanceId: widget.instanceId,
-        item: widget.queueItem!,
+        item: item,
         // The Doctor closes itself; close this episode sheet too (returning
         // true) so the season list refreshes with the result.
         onChanged: () {
@@ -85,22 +89,28 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
   }
 
   ({String label, Color color}) get _shortStatus {
-    final q = widget.queueItem;
+    if (widget.queueItems.any((q) => sonarrImportBlocker(q) != null)) {
+      return (
+        label: context.l10n.adminImportBlocked,
+        color: AppTheme.requested
+      );
+    }
+    final q = widget.queueItems.firstOrNull;
     if (q != null) {
       return (
-        label: sonarrQueueStatusLabel(q),
+        label: sonarrQueueStatusLabel(q, strings: context.l10n),
         color: sonarrQueueStatusColor(q)
       );
     }
     final e = widget.episode;
     if (!e.hasFile) {
       return e.hasAired
-          ? (label: 'Missing', color: AppTheme.error)
-          : (label: 'Unaired', color: AppTheme.downloading);
+          ? (label: context.l10n.adminMissing, color: AppTheme.error)
+          : (label: context.l10n.adminUnaired, color: AppTheme.downloading);
     }
     final met = !(e.episodeFile?.qualityCutoffNotMet ?? false);
     return (
-      label: 'Downloaded',
+      label: context.l10n.adminDownloaded,
       color: met ? AppTheme.available : AppTheme.requested
     );
   }
@@ -109,7 +119,8 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
   Widget build(BuildContext context) {
     final e = widget.episode;
     final status = _shortStatus;
-    final connection = ref.watch(authProvider).valueOrNull?.connection;
+    final auth = ref.watch(authProvider).valueOrNull;
+    final connection = auth?.connection;
     final downloadsEnabled =
         connection?.mediaDownloadsEnabledFor(widget.instanceId) ?? false;
     final airDate = e.airDateUtc?.toLocal() ??
@@ -122,7 +133,7 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            e.title ?? 'Episode ${e.episodeNumber}',
+            e.title ?? context.l10n.adminEpisode((e.episodeNumber).toString()),
             style: const TextStyle(
                 color: AppTheme.textPrimary,
                 fontSize: 20,
@@ -133,9 +144,13 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
             Text(DateFormat('MMMM d, yyyy').format(airDate),
                 style: const TextStyle(
                     color: AppTheme.textSecondary, fontSize: 13)),
-          Text('${seasonText(e.seasonNumber)} • Episode ${e.episodeNumber}',
-              style: const TextStyle(
-                  color: AppTheme.textSecondary, fontSize: 13)),
+          Text(
+              context.l10n.adminEpisode2(
+                  (seasonText(e.seasonNumber, strings: context.l10n))
+                      .toString(),
+                  (e.episodeNumber).toString()),
+              style:
+                  const TextStyle(color: AppTheme.textSecondary, fontSize: 13)),
           const SizedBox(height: 12),
           StatusPill(text: status.label, color: status.color),
           if (e.overview != null && e.overview!.isNotEmpty) ...[
@@ -143,9 +158,7 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
             Text(
               e.overview!,
               style: const TextStyle(
-                  color: AppTheme.textPrimary,
-                  fontSize: 14,
-                  height: 1.4),
+                  color: AppTheme.textPrimary, fontSize: 14, height: 1.4),
             ),
           ],
           if (downloadsEnabled && e.hasFile && e.episodeFileId > 0) ...[
@@ -155,26 +168,18 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
               child: MediaDownloadButton(
                 instanceId: widget.instanceId,
                 fileId: e.episodeFileId,
-                label: 'Download episode',
+                label: context.l10n.adminDownloadEpisode,
                 outlined: true,
                 reportedPath: e.episodeFile?.path,
               ),
             ),
           ],
-          if (widget.queueItem != null) ...[
+          for (final item in widget.queueItems) ...[
             const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: QueueItemCard(
-                item: widget.queueItem!,
-                primaryTitle: widget.queueItem!.title,
-                onShowIssues:
-                    widget.queueItem!.hasIssues ? _openDoctor : null,
-              ),
-            ),
+            _downloadCard(item, isAdmin: auth?.user?.isAdmin == true),
           ],
           const SizedBox(height: 16),
-          const Text('History',
+          Text(context.l10n.adminHistory,
               style: TextStyle(
                   color: AppTheme.textSecondary,
                   fontSize: 13,
@@ -192,7 +197,7 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
                   },
                   icon: const Icon(Icons.search,
                       size: 18, color: AppTheme.available),
-                  label: const Text('Automatic',
+                  label: Text(context.l10n.adminAutomatic,
                       style: TextStyle(color: AppTheme.textPrimary)),
                   style: OutlinedButton.styleFrom(
                     side: const BorderSide(color: AppTheme.border),
@@ -211,7 +216,7 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
                   },
                   icon: const Icon(Icons.person_outline,
                       size: 18, color: AppTheme.available),
-                  label: const Text('Interactive',
+                  label: Text(context.l10n.adminInteractive,
                       style: TextStyle(color: AppTheme.textPrimary)),
                   style: OutlinedButton.styleFrom(
                     side: const BorderSide(color: AppTheme.border),
@@ -248,6 +253,22 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
     );
   }
 
+  Widget _downloadCard(SonarrQueueItem item, {required bool isAdmin}) {
+    final blocker = sonarrImportBlocker(item);
+    return SizedBox(
+      width: double.infinity,
+      child: QueueItemCard(
+        item: item,
+        primaryTitle: item.title,
+        importBlocker:
+            blocker == null ? null : importBlockerText(context, blocker),
+        onShowIssues: isAdmin && (blocker != null || item.hasIssues)
+            ? () => _openDoctor(item)
+            : null,
+      ),
+    );
+  }
+
   /// Show "Report a problem" only when the server allows it and we have a
   /// TMDB id to scope the report to.
   bool get _canReport {
@@ -270,7 +291,7 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
       );
     }
     if (_history.isEmpty) {
-      return const Text('No history yet.',
+      return Text(context.l10n.adminNoHistoryYet2,
           style: TextStyle(color: AppTheme.textSecondary, fontSize: 13));
     }
     return Column(
@@ -279,46 +300,61 @@ class _EpisodeDetailSheetState extends ConsumerState<EpisodeDetailSheet> {
   }
 }
 
-String seasonText(int seasonNumber) =>
-    seasonNumber == 0 ? 'Specials' : 'Season $seasonNumber';
+String seasonText(int seasonNumber, {AppLocalizations? strings}) =>
+    seasonNumber == 0
+        ? (strings ?? lookupAppLocalizations(const Locale('en'))).adminSpecials
+        : (strings ?? lookupAppLocalizations(const Locale('en')))
+            .adminSeason((seasonNumber).toString());
 
-String _historyEventLabel(SonarrHistoryRecord r) {
+String _historyEventLabel(SonarrHistoryRecord r, {AppLocalizations? strings}) {
   switch (r.eventType) {
     case 'grabbed':
       final indexer = r.indexer;
       return indexer != null && indexer.isNotEmpty
-          ? 'Grabbed from $indexer'
-          : 'Grabbed';
+          ? (strings ?? lookupAppLocalizations(const Locale('en')))
+              .adminGrabbedFrom((indexer).toString())
+          : (strings ?? lookupAppLocalizations(const Locale('en')))
+              .adminGrabbed;
     case 'downloadFolderImported':
-      return 'Imported';
+      return (strings ?? lookupAppLocalizations(const Locale('en')))
+          .adminImported;
     case 'downloadFailed':
-      return 'Download failed';
+      return (strings ?? lookupAppLocalizations(const Locale('en')))
+          .adminDownloadFailed;
     case 'episodeFileDeleted':
-      return 'File deleted';
+      return (strings ?? lookupAppLocalizations(const Locale('en')))
+          .adminFileDeleted;
     case 'episodeFileRenamed':
-      return 'File renamed';
+      return (strings ?? lookupAppLocalizations(const Locale('en')))
+          .adminFileRenamed;
     case 'downloadIgnored':
-      return 'Download ignored';
+      return (strings ?? lookupAppLocalizations(const Locale('en')))
+          .adminDownloadIgnored;
     default:
-      return r.eventType.isEmpty ? 'Event' : r.eventType;
+      return r.eventType.isEmpty
+          ? (strings ?? lookupAppLocalizations(const Locale('en'))).adminEvent
+          : r.eventType;
   }
 }
 
-String _historyTime(DateTime? date) {
+String _historyTime(DateTime? date, {AppLocalizations? strings}) {
   if (date == null) return '';
   final local = date.toLocal();
   final diff = DateTime.now().difference(local);
   final String rel;
   if (diff.inMinutes < 1) {
-    rel = 'Just now';
+    rel = (strings ?? lookupAppLocalizations(const Locale('en'))).adminJustNow;
   } else if (diff.inMinutes < 60) {
-    rel = '${diff.inMinutes}m ago';
+    rel = (strings ?? lookupAppLocalizations(const Locale('en')))
+        .adminMAgo((diff.inMinutes).toString());
   } else if (diff.inHours < 24) {
-    rel = '${diff.inHours}h ago';
+    rel = (strings ?? lookupAppLocalizations(const Locale('en')))
+        .adminHAgo((diff.inHours).toString());
   } else if (diff.inDays < 30) {
-    rel = '${diff.inDays}d ago';
+    rel = (strings ?? lookupAppLocalizations(const Locale('en')))
+        .adminDAgo((diff.inDays).toString());
   } else {
-    rel = DateFormat('MMM d, yyyy').format(local);
+    rel = DateFormat.yMMMd(strings?.dateLocale ?? 'en_US').format(local);
   }
   return '$rel • ${DateFormat('MMM d, yyyy • h:mm a').format(local)}';
 }
@@ -337,7 +373,7 @@ class _HistoryTile extends StatelessWidget {
           Text(
             record.sourceTitle.isNotEmpty
                 ? record.sourceTitle
-                : _historyEventLabel(record),
+                : _historyEventLabel(record, strings: context.l10n),
             style: const TextStyle(
                 color: AppTheme.textPrimary,
                 fontSize: 13,
@@ -346,11 +382,11 @@ class _HistoryTile extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
           ),
           const SizedBox(height: 2),
-          Text(_historyTime(record.date),
+          Text(_historyTime(record.date, strings: context.l10n),
               style:
                   const TextStyle(color: AppTheme.textSecondary, fontSize: 11)),
           const SizedBox(height: 2),
-          Text(_historyEventLabel(record),
+          Text(_historyEventLabel(record, strings: context.l10n),
               style: const TextStyle(color: AppTheme.requested, fontSize: 12)),
         ],
       ),

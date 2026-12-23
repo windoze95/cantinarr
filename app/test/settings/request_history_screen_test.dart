@@ -18,6 +18,19 @@ import 'package:go_router/go_router.dart';
 import 'request_history_fixture.dart';
 
 void main() {
+  testWidgets('history shows both the requested and approved destinations',
+      (tester) async {
+    final adapter = _HistoryAdapter();
+    await _pump(tester, adapter);
+    await tester.tap(find.text('Dune'));
+    await tester.pumpAndSettle();
+    expect(find.text('Requested destination'), findsOneWidget);
+    expect(find.text('/fixture/family'), findsOneWidget);
+    expect(find.text('Deliver to'), findsOneWidget);
+    expect(find.text('/fixture/archive'), findsOneWidget);
+    expect(adapter.calls.single.path, '/api/admin/requests/history');
+  });
+
   testWidgets('shared book tags show each requester and format at narrow width', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;

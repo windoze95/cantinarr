@@ -58,11 +58,33 @@ func TestOpenUpgradesOldestShippedSchema(t *testing.T) {
 	}
 
 	// First Open climbs the whole ladder; the second proves it is idempotent
-	// on an already-upgraded database. Assertions run after the second Open so
-	// a re-run that clobbered or re-backfilled data would fail them.
+	// on an already-upgraded database. Save profile settings between opens
+	// so a rerun that clobbers them fails the assertions below.
 	upgraded, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open legacy database: %v", err)
+	}
+	var moviePinned, tvPinned bool
+	if err := upgraded.QueryRow(`SELECT movie_profile_pinned, tv_profile_pinned FROM request_log WHERE id = 1`).Scan(&moviePinned, &tvPinned); err != nil || moviePinned || tvPinned {
+		upgraded.Close()
+		t.Fatalf("legacy request pins = (movie %t, TV %t), want both false; error=%v", moviePinned, tvPinned, err)
+	}
+	var snapshots int
+	if err := upgraded.QueryRow(`SELECT count(*) FROM request_destinations`).Scan(&snapshots); err != nil || snapshots != 0 {
+		upgraded.Close()
+		t.Fatalf("upgrade invented request destinations: %d (%v)", snapshots, err)
+	}
+	if _, err := upgraded.Exec(`
+		UPDATE request_log SET movie_profile_pinned = 1, tv_profile_pinned = 1 WHERE id = 1;
+		INSERT INTO user_radarr_request_profiles (user_id, instance_id, profile_ids) VALUES (2, 'radarr-main', '[3]');
+		INSERT INTO user_sonarr_request_profiles (user_id, instance_id, profile_ids) VALUES (2, 'sonarr-main', '[5]');
+		UPDATE service_instances SET destination_generation=2 WHERE id='radarr-main';
+		INSERT INTO instance_request_destinations VALUES ('radarr-main',2,'{"id":3,"path":"/movies"}');
+		INSERT INTO user_request_destinations VALUES (2,'radarr-main',2,'restricted',0,'[{"id":3,"path":"/movies"}]',1);
+		INSERT INTO request_destinations VALUES (1,'{"instance_id":"radarr-main","generation":2,"native_id":27}');`,
+	); err != nil {
+		upgraded.Close()
+		t.Fatalf("save upgraded request profile settings: %v", err)
 	}
 	if err := upgraded.Close(); err != nil {
 		t.Fatalf("close after first upgrade: %v", err)
@@ -169,6 +191,28 @@ func TestOpenUpgradesOldestShippedSchema(t *testing.T) {
 	}
 	if tvdbID.Valid || foreignID.Valid || approvedBy.Valid {
 		t.Fatalf("new request columns = (tvdb %v, foreign %v, approved_by %v), want all NULL", tvdbID, foreignID, approvedBy)
+	}
+	if err := database.QueryRow(`SELECT movie_profile_pinned, tv_profile_pinned FROM request_log WHERE id = 1`).Scan(&moviePinned, &tvPinned); err != nil || !moviePinned || !tvPinned {
+		t.Fatalf("reopened request pins = (movie %t, TV %t), want both true; error=%v", moviePinned, tvPinned, err)
+	}
+	var generation int
+	var scope, root, snapshot string
+	var choose bool
+	if err := database.QueryRow(`SELECT i.destination_generation,p.destination_scope,p.allow_choice,d.root,r.snapshot
+		FROM service_instances i JOIN instance_request_destinations d ON d.instance_id=i.id
+		JOIN user_request_destinations p ON p.instance_id=i.id CROSS JOIN request_destinations r
+		WHERE i.id='radarr-main' AND p.user_id=2 AND r.request_id=1`).Scan(&generation, &scope, &choose, &root, &snapshot); err != nil ||
+		generation != 2 || scope != "restricted" || choose || root != `{"id":3,"path":"/movies"}` || snapshot != `{"instance_id":"radarr-main","generation":2,"native_id":27}` {
+		t.Fatalf("reopened destination data: %d %q %t %s %s (%v)", generation, scope, choose, root, snapshot, err)
+	}
+	for _, policy := range []struct{ table, instance, profiles string }{
+		{"user_radarr_request_profiles", "radarr-main", "[3]"},
+		{"user_sonarr_request_profiles", "sonarr-main", "[5]"},
+	} {
+		var profiles string
+		if err := database.QueryRow(`SELECT profile_ids FROM `+policy.table+` WHERE user_id = 2 AND instance_id = ?`, policy.instance).Scan(&profiles); err != nil || profiles != policy.profiles {
+			t.Fatalf("reopened %s profiles = %q, want %q; error=%v", policy.table, profiles, policy.profiles, err)
+		}
 	}
 
 	var settingValue string

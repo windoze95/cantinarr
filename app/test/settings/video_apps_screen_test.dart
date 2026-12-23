@@ -86,6 +86,7 @@ void main() {
       await _pump(tester, service, role: role);
       expect(find.byType(VideoAppField), findsNWidgets(3));
       await _choose(tester, 'plex', 'Infuse');
+      expect(find.text('Save'), findsNothing);
       await _choose(tester, 'jellyfin', 'Browser');
       await _choose(tester, 'emby', 'Emby');
       expect(service.saved.map((k, v) => MapEntry(k, v.ios)),

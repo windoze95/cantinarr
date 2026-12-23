@@ -70,6 +70,9 @@ func TestTVWebhookCorrectedIdentityAudienceAndOverlap(t *testing.T) {
 	exec(`UPDATE service_instances SET is_default=1 WHERE id=?`, f.sonarrID)
 	exec(`INSERT INTO users(id,username,password_hash,role) VALUES(1,'admin','','admin'),(2,'reader','','user'),(3,'other-reader','','user'),(4,'child','','user')`)
 	exec(`INSERT INTO notification_prefs(user_id,content_upgraded) VALUES(1,1),(2,1),(3,1),(4,1)`)
+	exec(`INSERT INTO devices(id,user_id,device_name) SELECT 'phone-'||id,id,'test' FROM users`)
+	exec(`INSERT INTO push_bindings(id,device_id,slot,transport,gateway_row)
+		SELECT id,id,'active','ios',id FROM devices`)
 	for _, id := range []int{2, 4} {
 		exec(`INSERT INTO user_instance_grants(user_id,instance_id) VALUES(?,?)`, id, f.sonarrID)
 	}
@@ -116,8 +119,8 @@ func TestTVWebhookCorrectedIdentityAudienceAndOverlap(t *testing.T) {
 				t.Fatalf("wrong story copy: %s", text)
 			}
 			ids := []string{}
-			for _, id := range body["to"].(map[string]any)["user_ids"].([]any) {
-				ids = append(ids, fmt.Sprint(id))
+			for _, id := range body["to"].(map[string]any)["device_ids"].([]any) {
+				ids = append(ids, strings.TrimPrefix(fmt.Sprint(id), "phone-"))
 			}
 			sort.Strings(ids)
 			if strings.Join(ids, ",") != users {

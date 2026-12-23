@@ -6,6 +6,7 @@ import 'package:cantinarr/core/models/user_profile.dart';
 import 'package:cantinarr/core/network/backend_client.dart';
 import 'package:cantinarr/core/providers/library_refresh_provider.dart';
 import 'package:cantinarr/core/theme/app_theme.dart';
+import 'package:cantinarr/core/widgets/unsaved_changes_guard.dart';
 import 'package:cantinarr/features/auth/logic/auth_provider.dart';
 import 'package:cantinarr/features/request/data/request_service.dart' hide RequestOptions;
 import 'package:cantinarr/features/request/logic/request_provider.dart';
@@ -25,6 +26,36 @@ const _match = <String, dynamic>{
 };
 
 void main() {
+  testWidgets('restoring the saved local season mapping clears the draft',
+      (tester) async {
+    final adapter = _Adapter()..mode = 'custom';
+    await _pump(tester, adapter);
+    tester.view.physicalSize = const Size(390, 570);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Edit current match'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Edit current match'));
+    await tester.pumpAndSettle();
+    final guard =
+        tester.widget<UnsavedChangesGuard>(find.byType(UnsavedChangesGuard));
+    expect(guard.hasChanges(), isTrue);
+    final picker = find.byType(DropdownButtonFormField<int>);
+    await tester.ensureVisible(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sonarr season 4').last);
+    await tester.pumpAndSettle();
+    expect(guard.hasChanges(), isFalse);
+    tester
+        .state<ScrollableState>(find.byType(Scrollable).first)
+        .position
+        .jumpTo(0);
+    await tester.pumpAndSettle();
+    expect(find.text('Save local correction').hitTestable(), findsNothing);
+    expect(adapter.writes, isEmpty);
+  });
+
   testWidgets('editor requires an explicit source-to-target season choice', (tester) async {
     final adapter = _Adapter();
     await _pump(tester, adapter);

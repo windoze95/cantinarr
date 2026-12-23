@@ -2,6 +2,8 @@
 const historyFixtureRows = <Map<String, dynamic>>[
   {
     'id': 9, 'tmdb_id': 438631, 'media_type': 'movie', 'title': 'Dune',
+    'original_destination': {'label': 'Family', 'path': '/fixture/family'},
+    'effective_destination': {'label': 'Archive', 'path': '/fixture/archive'},
     'poster_path': '/d5NXSklXo0qyIYkgV94XAgMIckC.jpg',
     'instance_id': 'radarr-1', 'instance_name': 'Movies',
     'decision': 'approved', 'decided_by': 'Morgan',

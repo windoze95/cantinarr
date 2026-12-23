@@ -17,7 +17,8 @@ const discordAdminEvents = {
   'request_pending', 'request_auto_approved', 'request_failed', 'issue_created',
 };
 
-Map<String, bool> _eventMap(dynamic value) => {
+/// Event choices as every notification destination reports them.
+Map<String, bool> notificationEventMap(dynamic value) => {
   if (value is Map)
     for (final entry in value.entries) entry.key.toString(): entry.value == true,
 };
@@ -77,15 +78,20 @@ class DiscordNotificationSettings {
   /// sent the original fields.
   final bool supportsEvents;
 
+  /// Minutes availability posts wait to group; null on servers that only
+  /// group for a fixed minute and would reject the field.
+  final int? groupingMinutes;
+
   DiscordNotificationSettings.fromJson(Map<String, dynamic> json)
       : enabled = json['enabled'] == true,
         supportsEvents = json['events'] is Map,
+        groupingMinutes = json['grouping_minutes'] as int?,
         hasWebhook = json['has_webhook'] == true,
         includeAutoApproved = json['include_auto_approved'] == true,
         events = json['events'] == null
             ? {'request_pending': true, 'request_auto_approved': json['include_auto_approved'] == true}
-            : _eventMap(json['events']),
-        roleEvents = _eventMap(json['role_events']),
+            : notificationEventMap(json['events']),
+        roleEvents = notificationEventMap(json['role_events']),
         enableMentions = json['enable_mentions'] == true,
         embedPoster = json['embed_poster'] == true,
         roleId = json['role_id'] as String? ?? '',
@@ -123,9 +129,14 @@ class DiscordNotificationsService {
       ))
               .data!);
 
-  Future<DiscordNotificationSettings> remove() async =>
-      DiscordNotificationSettings.fromJson(
-          (await _dio.delete<Map<String, dynamic>>(path)).data!);
+  Future<DiscordNotificationSettings> remove({bool reset = false}) async {
+    if (reset) {
+      await _dio.delete<void>(path, queryParameters: {'reset': 'true'});
+      return get();
+    }
+    return DiscordNotificationSettings.fromJson(
+        (await _dio.delete<Map<String, dynamic>>(path)).data!);
+  }
 
   Future<DiscordDelivery> test(String webhook,
           {Map<String, dynamic> options = const {}}) async =>
@@ -149,8 +160,8 @@ class DiscordPreferences {
   DiscordPreferences.fromJson(Map<String, dynamic> json)
       : enabled = json['enabled'] == true,
         discordIds = List<String>.from(json['discord_ids'] as List? ?? []),
-        events = _eventMap(json['events']),
-        allowedEvents = _eventMap(json['allowed_events']),
+        events = notificationEventMap(json['events']),
+        allowedEvents = notificationEventMap(json['allowed_events']),
         blockedReason = json['blocked_reason'] as String?;
 }
 

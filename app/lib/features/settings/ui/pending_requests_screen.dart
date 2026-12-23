@@ -1,3 +1,8 @@
+import '../../media_availability/ui/request_scope_summary.dart';
+import '../../media_availability/ui/request_intent_summary.dart';
+import '../../discover/ui/browse_labels.dart';
+import 'settings_labels.dart';
+import 'package:cantinarr/l10n/l10n.dart';
 import '../../request/ui/catalog_request_panel.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -12,7 +17,9 @@ import '../../../core/widgets/attention_menu_visibility_switch.dart';
 import '../../../core/widgets/cached_image.dart';
 import '../data/request_settings_service.dart';
 import '../../request/data/request_service.dart';
+import '../../request/data/request_destination.dart';
 import '../../request/logic/pending_approvals_provider.dart';
+import '../../auth/logic/auth_provider.dart';
 
 /// Sentinel season-scope value used in the approve dialog meaning "keep the
 /// exact seasons the user requested" (no coarse-scope override).
@@ -77,31 +84,35 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
             lower.contains('no library') ||
             lower.contains('no pinned'));
     if (missingBookInstance) {
-      return 'This older request doesn’t identify a book library; deny it and ask the requester to submit it again.';
+      return context.l10n.settingsThisOlderRequestDoesnTIdentifyABook;
     }
     if (lower.contains('root folder') ||
         lower.contains('quality profile') ||
         lower.contains('metadata profile') ||
         lower.contains('book configuration')) {
-      return 'Check this book library’s paths and profiles, then try again.';
+      return context.l10n.settingsCheckThisBookLibrarySPathsAndProfiles;
     }
     // Approving replayed an add that had already failed the same way. The old
     // "Something went wrong. Try again." read as a transient glitch and invited
     // another Approve, which cannot work until the library has the record.
     if (lower.contains('add this book in the library first')) {
-      return 'The library still can’t find this book. Add it in the library '
-          'first, then approve — retrying here won’t help.';
+      return context.l10n.settingsTheLibraryStillCanTFindThisBook;
     }
-    return 'Something went wrong. Try again.';
+    return context.l10n.settingsSomethingWentWrongTryAgain;
   }
 
   String _approvalMessage(
     PendingRequestItem item,
     BookApprovalResult result,
   ) {
-    if (!item.isBook) return 'Approved ${item.title}';
+    if (result.profileBlockCode case final code?) {
+      return _profileAttentionMessage(context, code);
+    }
+    if (!item.isBook)
+      return context.l10n
+          .settingsMessageApprovedValue1((item.title).toString());
     if (!result.isKnown || result.formats.isEmpty) {
-      return 'Approval saved. The remaining queue was refreshed.';
+      return context.l10n.settingsApprovalSavedTheRemainingQueueWasRefreshed;
     }
     final approved = <String>[];
     final attention = <String>[];
@@ -116,19 +127,23 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
         case RequestStatus.downloading:
         case RequestStatus.requested:
         case RequestStatus.partial:
-          approved.add('${format.label} approved.');
+          approved.add(context.l10n.settingsMessageValue1Approved(
+              (browseLabel(context, format.label)).toString()));
         case RequestStatus.pending:
-          attention.add('${format.label} still needs attention.');
+          attention.add(context.l10n.settingsMessageValue1StillNeedsAttention(
+              (browseLabel(context, format.label)).toString()));
         case RequestStatus.denied:
         case RequestStatus.unavailable:
           attention.add(result.status == RequestStatus.partial
-              ? '${format.label} still needs attention.'
-              : '${format.label} could not be approved.');
+              ? context.l10n.settingsMessageValue1StillNeedsAttention(
+                  (browseLabel(context, format.label)).toString())
+              : context.l10n.settingsMessageValue1CouldNotBeApproved(
+                  (browseLabel(context, format.label)).toString()));
       }
     }
     final message = [...approved, ...attention].join(' ');
     return message.isEmpty
-        ? 'Approval saved. The remaining queue was refreshed.'
+        ? context.l10n.settingsApprovalSavedTheRemainingQueueWasRefreshed
         : message;
   }
 
@@ -180,9 +195,9 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     final requestedBookFormat = item.requestedBookFormat;
     if (item.isBook && requestedBookFormat == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           content: Text(
-            'This request uses an unsupported book format and cannot be approved.',
+            context.l10n.settingsThisRequestUsesAnUnsupportedBookFormatAnd,
           ),
         ),
       );
@@ -190,7 +205,7 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     }
     // Books and music resolve deterministic profile/root settings at add
     // time, so their approvals carry no quality choice.
-    final profiles = item.isBook || item.isMusic
+    final profiles = item.isBook || item.isMusic || item.profileRestricted
         ? const <QualityProfile>[]
         : (item.isTv ? admin.sonarrProfiles : admin.radarrProfiles);
 
@@ -204,133 +219,205 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
         : (item.seasonScope.isNotEmpty ? item.seasonScope : SeasonScope.all);
     chosenScope = _approvalSelections[item.id]?.scope ?? chosenScope;
     int? chosenProfile = _approvalSelections[item.id]?.profile;
+    final checkDestination = (item.isTv || item.mediaType == 'movie') &&
+        ref
+                .read(authProvider)
+                .valueOrNull
+                ?.connection
+                ?.supportsDestinations(item.isTv ? 'sonarr' : 'radarr') ==
+            true;
+    Future<DestinationOptions>? review;
+    String? replacement;
+    DestinationSelection? destination;
 
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) {
         return StatefulBuilder(
           builder: (dialogContext, setDialogState) {
-            return AlertDialog(
-              backgroundColor: AppTheme.surface,
-              title: Text(
-                'Approve ${item.title}',
-                style: const TextStyle(color: AppTheme.textPrimary),
-              ),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    item.requestedByLabel,
-                    style: const TextStyle(
-                      color: AppTheme.textSecondary,
-                      fontSize: 13,
-                    ),
+            if (checkDestination) {
+              review ??= _service.reviewDestinations(item.id, item.instanceId);
+            }
+            return FutureBuilder<DestinationOptions>(
+              future: review,
+              builder: (context, snapshot) {
+                final verified =
+                    snapshot.connectionState == ConnectionState.done
+                        ? snapshot.data
+                        : null;
+                final canApprove = !checkDestination ||
+                    (verified != null &&
+                        (verified.blocker == null || replacement != null));
+                return AlertDialog(
+                  scrollable: true,
+                  backgroundColor: AppTheme.surface,
+                  title: Text(
+                    context.l10n
+                        .settingsMessageApproveValue1((item.title).toString()),
+                    style: const TextStyle(color: AppTheme.textPrimary),
                   ),
-                  const SizedBox(height: 16),
-                  if (item.isTv) ...[
-                    const Text(
-                      'Season scope',
-                      style: TextStyle(
-                          color: AppTheme.textSecondary, fontSize: 13),
-                    ),
-                    const SizedBox(height: 4),
-                    DropdownButtonFormField<String>(
-                      initialValue: chosenScope,
-                      dropdownColor: AppTheme.surfaceVariant,
-                      style: const TextStyle(color: AppTheme.textPrimary),
-                      decoration: const InputDecoration(
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                      items: [
-                        if (isExplicit)
-                          DropdownMenuItem<String>(
-                            value: _keepRequestedScope,
-                            child: Text(
-                                'Keep requested (${SeasonScope.describe(item.seasonScope)})'),
-                          ),
-                        ...SeasonScope.choices.map((c) =>
-                            DropdownMenuItem<String>(
-                                value: c.value, child: Text(c.label))),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) {
-                          setDialogState(() => chosenScope = v);
-                        }
-                      },
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-                  if (item.isBook) ...[
-                    const Text(
-                      'Requested format',
-                      style: TextStyle(
-                          color: AppTheme.textSecondary, fontSize: 13),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      requestedBookFormat!.label,
-                      style: const TextStyle(
-                        color: AppTheme.textPrimary,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    if (item.instanceName.isNotEmpty) ...[
-                      const SizedBox(height: 14),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
                       Text(
-                        'Library: ${item.instanceName}',
+                        settingsPendingRequestedBy(context, item),
                         style: const TextStyle(
                           color: AppTheme.textSecondary,
-                          fontSize: 14,
+                          fontSize: 13,
                         ),
                       ),
-                    ],
-                  ] else ...[
-                    const Text(
-                      'Quality profile',
-                      style: TextStyle(
-                          color: AppTheme.textSecondary, fontSize: 13),
-                    ),
-                    const SizedBox(height: 4),
-                    DropdownButtonFormField<int?>(
-                      initialValue: chosenProfile,
-                      dropdownColor: AppTheme.surfaceVariant,
-                      style: const TextStyle(color: AppTheme.textPrimary),
-                      decoration: const InputDecoration(
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                      items: [
-                        const DropdownMenuItem<int?>(
-                          value: null,
-                          child: Text('Default'),
+                      RequestIntentSummary(
+                          requestMode: item.requestMode,
+                          sourceSeasons: item.sourceSeasons),
+                      if (item.requestScope case final scope?)
+                        RequestScopeSummary(scope: scope),
+                      if (checkDestination)
+                        _DestinationReview(
+                          item: item,
+                          options: verified,
+                          loading: snapshot.connectionState ==
+                              ConnectionState.waiting,
+                          replacement: replacement,
+                          select: (value) =>
+                              setDialogState(() => replacement = value),
+                          reload: () => setDialogState(() {
+                            replacement = null;
+                            review = _service.reviewDestinations(
+                                item.id, item.instanceId);
+                          }),
                         ),
-                        ...profiles.map((p) => DropdownMenuItem<int?>(
-                              value: p.id,
-                              child: Text(p.name),
-                            )),
+                      const SizedBox(height: 16),
+                      if (item.isTv && item.requestScope == null) ...[
+                        Text(
+                          context.l10n.settingsSeasonScope,
+                          style: TextStyle(
+                              color: AppTheme.textSecondary, fontSize: 13),
+                        ),
+                        const SizedBox(height: 4),
+                        DropdownButtonFormField<String>(
+                          isExpanded: true,
+                          initialValue: chosenScope,
+                          dropdownColor: AppTheme.surfaceVariant,
+                          style: const TextStyle(color: AppTheme.textPrimary),
+                          decoration: const InputDecoration(
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                          items: [
+                            if (isExplicit)
+                              DropdownMenuItem<String>(
+                                value: _keepRequestedScope,
+                                child: Text(context.l10n
+                                    .settingsMessageKeepRequestedValue1(
+                                        (browseLabel(
+                                                context,
+                                                SeasonScope.describe(
+                                                    item.seasonScope)))
+                                            .toString())),
+                              ),
+                            ...SeasonScope.choices.map((c) =>
+                                DropdownMenuItem<String>(
+                                    value: c.value,
+                                    child:
+                                        Text(browseLabel(context, c.label)))),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) {
+                              setDialogState(() => chosenScope = v);
+                            }
+                          },
+                        ),
+                        const SizedBox(height: 16),
                       ],
-                      onChanged: (v) => setDialogState(() => chosenProfile = v),
+                      if (item.isBook) ...[
+                        Text(
+                          context.l10n.settingsRequestedFormat,
+                          style: TextStyle(
+                              color: AppTheme.textSecondary, fontSize: 13),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          browseLabel(context, requestedBookFormat!.label),
+                          style: const TextStyle(
+                            color: AppTheme.textPrimary,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (item.instanceName.isNotEmpty) ...[
+                          const SizedBox(height: 14),
+                          Text(
+                            context.l10n.settingsMessageLibraryValue1(
+                                (item.instanceName).toString()),
+                            style: const TextStyle(
+                              color: AppTheme.textSecondary,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ],
+                      ] else if (item.profileRestricted)
+                        Text(item.isTv
+                            ? context.l10n.settingsTvKeepSavedProfile
+                            : context.l10n.settingsMovieKeepSavedProfile)
+                      else ...[
+                        Text(
+                          context.l10n.settingsQualityProfile,
+                          style: TextStyle(
+                              color: AppTheme.textSecondary, fontSize: 13),
+                        ),
+                        const SizedBox(height: 4),
+                        DropdownButtonFormField<int?>(
+                          isExpanded: true,
+                          initialValue: chosenProfile,
+                          dropdownColor: AppTheme.surfaceVariant,
+                          style: const TextStyle(color: AppTheme.textPrimary),
+                          decoration: const InputDecoration(
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                          items: [
+                            DropdownMenuItem<int?>(
+                              value: null,
+                              child: Text(context.l10n.settingsDefault),
+                            ),
+                            ...profiles.map((p) => DropdownMenuItem<int?>(
+                                  value: p.id,
+                                  child: Text(p.name),
+                                )),
+                          ],
+                          onChanged: (v) =>
+                              setDialogState(() => chosenProfile = v),
+                        ),
+                      ],
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(dialogContext).pop(false),
+                      child: Text(context.l10n.settingsCancel),
+                    ),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppTheme.available,
+                        foregroundColor: AppTheme.background,
+                      ),
+                      onPressed: !canApprove
+                          ? null
+                          : () {
+                              if (replacement != null &&
+                                  verified?.revision != null) {
+                                destination = DestinationSelection(
+                                    verified!.revision!,
+                                    key: replacement);
+                              }
+                              Navigator.of(dialogContext).pop(true);
+                            },
+                      child: Text(context.l10n.settingsApprove),
                     ),
                   ],
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(false),
-                  child: const Text('Cancel'),
-                ),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.available,
-                    foregroundColor: AppTheme.background,
-                  ),
-                  onPressed: () => Navigator.of(dialogContext).pop(true),
-                  child: const Text('Approve'),
-                ),
-              ],
+                );
+              },
             );
           },
         );
@@ -340,15 +427,19 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     if (confirmed != true) return;
     if (!mounted) return;
     try {
-      _approvalSelections[item.id] = (scope: chosenScope, profile: chosenProfile);
+      _approvalSelections[item.id] =
+          (scope: chosenScope, profile: chosenProfile);
       final result = await _service.approve(
         item.id,
         // The "keep requested" sentinel sends no override, so the server keeps
         // the explicit season list the user picked.
-        seasonScope: item.isTv
+        seasonScope: item.isTv && item.requestScope == null
             ? (chosenScope == _keepRequestedScope ? null : chosenScope)
             : null,
-        qualityProfileId: item.isBook || item.isMusic ? null : chosenProfile,
+        qualityProfileId: item.isBook || item.isMusic || item.profileRestricted
+            ? null
+            : chosenProfile,
+        destination: destination,
       );
       if (!mounted) return;
       _approvalSelections.remove(item.id);
@@ -359,8 +450,32 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
       );
     } catch (e) {
       if (!mounted) return;
+      final staleDestination = destinationErrorCode(e) != null;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(_friendlyError(e))),
+        SnackBar(
+          content: Text(staleDestination
+              ? context.l10n.destinationChanged
+              : _friendlyError(e)),
+          action: staleDestination
+              ? SnackBarAction(
+                  label: context.l10n.destinationRefresh,
+                  onPressed: () => _approve(item))
+              : null,
+        ),
+      );
+    }
+  }
+
+  Future<void> _retryRequestProfile(int id) async {
+    try {
+      await _service.retryRequestProfile(id);
+      if (mounted) await _load();
+    } catch (e) {
+      if (!mounted) return;
+      final data = e is DioException ? e.response?.data : null;
+      final message = data is Map ? data['error'] as String? : null;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message ?? _friendlyError(e))),
       );
     }
   }
@@ -377,7 +492,9 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
         SnackBar(
           content: Text(message.isNotEmpty
               ? message
-              : 'The library has this author now — ${item.title} went through.'),
+              : context.l10n
+                  .settingsMessageTheLibraryHasThisAuthorNowValue1Went(
+                      (item.title).toString())),
         ),
       );
     } catch (e) {
@@ -396,15 +513,15 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
         return AlertDialog(
           backgroundColor: AppTheme.surface,
           title: Text(
-            'Deny ${item.title}',
+            context.l10n.settingsMessageDenyValue1((item.title).toString()),
             style: const TextStyle(color: AppTheme.textPrimary),
           ),
           content: TextField(
             controller: controller,
             autofocus: true,
             style: const TextStyle(color: AppTheme.textPrimary),
-            decoration: const InputDecoration(
-              labelText: 'Reason (optional)',
+            decoration: InputDecoration(
+              labelText: context.l10n.settingsReasonOptional,
               labelStyle: TextStyle(color: AppTheme.textSecondary),
               border: OutlineInputBorder(),
             ),
@@ -412,7 +529,7 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Cancel'),
+              child: Text(context.l10n.settingsCancel),
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(
@@ -420,7 +537,7 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
                 foregroundColor: AppTheme.background,
               ),
               onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('Deny'),
+              child: Text(context.l10n.settingsDeny),
             ),
           ],
         );
@@ -437,7 +554,9 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
       await _load();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Denied ${item.title}')),
+        SnackBar(
+            content: Text(context.l10n
+                .settingsMessageDeniedValue1((item.title).toString()))),
       );
     } catch (e) {
       if (!mounted) return;
@@ -459,11 +578,11 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     final children = <Widget>[];
 
     if (pending.isEmpty && _waiting.isEmpty && !_waitingBlind) {
-      return const [
+      return [
         SizedBox(height: 120),
         Center(
           child: Text(
-            'No pending requests.',
+            context.l10n.settingsNoPendingRequests,
             style: TextStyle(color: AppTheme.textSecondary),
           ),
         ),
@@ -471,8 +590,8 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
     }
 
     if (pending.isNotEmpty) {
-      children.add(const _SectionHeader(
-        title: 'Needs approval',
+      children.add(_SectionHeader(
+        title: context.l10n.settingsNeedsApproval,
         caption: null,
       ));
       for (var i = 0; i < pending.length; i++) {
@@ -484,21 +603,24 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
           item: item,
           onApprove: () => _approve(item),
           onDeny: () => _deny(item),
-          onWait: () => _wait(item),
+          onWait: item.profileBlockCode != null
+              ? () => _retryRequestProfile(item.id)
+              : () => _wait(item),
         ));
       }
     }
 
     if (_waiting.isNotEmpty || _waitingBlind) {
-      children.add(const _SectionHeader(
-        title: 'Saved requests',
-        caption: 'Delivery progress and requests that need attention.',
+      children.add(_SectionHeader(
+        title: context.l10n.settingsSavedRequests,
+        caption:
+            context.l10n.settingsDeliveryProgressAndRequestsThatNeedAttention,
       ));
       if (_waitingBlind) {
-        children.add(const Padding(
+        children.add(Padding(
           padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
           child: Text(
-            'Couldn’t check what the server is retrying. Pull to refresh.',
+            context.l10n.settingsCouldnTCheckWhatTheServerIsRetrying,
             style: TextStyle(color: AppTheme.error, fontSize: 12),
           ),
         ));
@@ -518,12 +640,12 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Approvals'),
+        title: Text(context.l10n.settingsApprovals),
         actions: [
           TextButton.icon(
             onPressed: () => context.push('/approvals/history'),
             icon: const Icon(Icons.history),
-            label: const Text('History'),
+            label: Text(context.l10n.settingsHistory),
           ),
           const SizedBox(width: 8),
         ],
@@ -549,7 +671,7 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
                                 const SizedBox(height: 12),
                                 ElevatedButton(
                                     onPressed: _load,
-                                    child: const Text('Retry')),
+                                    child: Text(context.l10n.settingsRetry)),
                               ],
                             ),
                           ),
@@ -578,6 +700,81 @@ class _PendingRequestsScreenState extends ConsumerState<PendingRequestsScreen> {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _DestinationReview extends StatelessWidget {
+  const _DestinationReview({
+    required this.item,
+    required this.options,
+    required this.loading,
+    required this.replacement,
+    required this.select,
+    required this.reload,
+  });
+
+  final PendingRequestItem item;
+  final DestinationOptions? options;
+  final bool loading;
+  final String? replacement;
+  final ValueChanged<String?> select;
+  final VoidCallback reload;
+
+  @override
+  Widget build(BuildContext context) {
+    final view = options;
+    final original = view?.original ?? item.originalDestination;
+    final alternatives = view?.choices
+            .where((root) =>
+                original?.available != true || root.path != original?.path)
+            .toList() ??
+        [];
+    final l10n = context.l10n;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 12),
+        Text(l10n.settingsMessageLibraryValue1(
+          item.instanceName.isEmpty ? item.instanceId : item.instanceName,
+        )),
+        if (original != null) ...[
+          Text(l10n.destinationRequested,
+              style: Theme.of(context).textTheme.labelMedium),
+          Text(original.available == false
+              ? '${original.displayName} (${l10n.destinationUnavailable})'
+              : original.displayName),
+        ],
+        if (loading)
+          const LinearProgressIndicator()
+        else if (view == null) ...[
+          Text(l10n.destinationReviewFailed),
+          TextButton(onPressed: reload, child: Text(l10n.destinationRefresh)),
+        ] else ...[
+          if (view.blocker != null && replacement == null)
+            Text(l10n.destinationUnavailableDefault),
+          if (alternatives.isNotEmpty)
+            DropdownButtonFormField<String>(
+              key: ValueKey(view.revision),
+              initialValue: replacement ?? '',
+              isExpanded: true,
+              decoration: InputDecoration(labelText: l10n.destinationDeliverTo),
+              items: [
+                DropdownMenuItem(
+                    value: '', child: Text(l10n.destinationKeepRequested)),
+                for (final root in alternatives)
+                  DropdownMenuItem(
+                      value: root.key,
+                      child: Text(root.displayName,
+                          overflow: TextOverflow.ellipsis)),
+              ],
+              onChanged: (value) => select(value == '' ? null : value),
+            )
+          else if (view.applicable)
+            Text(
+                '${l10n.destinationDeliverTo}: ${l10n.destinationKeepRequested}'),
+        ],
+      ],
     );
   }
 }
@@ -630,13 +827,14 @@ class _WaitingTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final detailRoute = item.detailRoute;
-    final waited = _relativeTime(item.requestedAt);
+    final waited = _relativeTime(context, item.requestedAt);
     // Absent is not "never tried" — the server restarted and cannot vouch for
     // the attempt its predecessor made. Say that, rather than leaving a blank
     // that reads as nothing having happened.
     final lastTried = item.lastAttemptAt == null
-        ? 'last attempt unknown'
-        : 'last tried ${_relativeTime(item.lastAttemptAt)}';
+        ? context.l10n.settingsLastAttemptUnknown
+        : context.l10n.settingsMessageLastTriedValue1(
+            (_relativeTime(context, item.lastAttemptAt)).toString());
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       onTap: detailRoute == null ? null : () => context.push(detailRoute),
@@ -670,7 +868,7 @@ class _WaitingTile extends StatelessWidget {
         children: [
           const SizedBox(height: 2),
           Text(
-            item.requestedByLabel,
+            settingsPendingRequestedBy(context, item),
             style: const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
           ),
           const SizedBox(height: 4),
@@ -683,7 +881,11 @@ class _WaitingTile extends StatelessWidget {
                 const SizedBox(width: 5),
                 Expanded(
                   child: Text(
-                    item.waitDescription ?? 'Waiting for the library',
+                    (item.waitDescription == null
+                            ? null
+                            : settingsModelLabel(
+                                context, item.waitDescription!)) ??
+                        context.l10n.settingsWaitingForTheLibrary,
                     style: const TextStyle(
                       color: AppTheme.requested,
                       fontSize: 12,
@@ -710,13 +912,19 @@ class _WaitingTile extends StatelessWidget {
             spacing: 6,
             runSpacing: 6,
             children: [
-              _waitingChip(item.mediaLabel),
+              _waitingChip(settingsModelLabel(context, item.mediaLabel)),
               if (item.isBook && item.bookFormat.isNotEmpty)
-                _waitingChip(
-                    item.requestedBookFormat?.label ?? 'Unsupported format'),
+                _waitingChip((item.requestedBookFormat == null
+                        ? null
+                        : browseLabel(
+                            context, item.requestedBookFormat!.label)) ??
+                    context.l10n.settingsUnsupportedFormat),
               if (item.isBook && item.instanceName.isNotEmpty)
-                _waitingChip('Library: ${item.instanceName}'),
-              if (waited.isNotEmpty) _waitingChip('Waiting since $waited'),
+                _waitingChip(context.l10n.settingsMessageLibraryValue1(
+                    (item.instanceName).toString())),
+              if (waited.isNotEmpty)
+                _waitingChip(context.l10n
+                    .settingsMessageWaitingSinceValue1((waited).toString())),
               _waitingChip(lastTried),
             ],
           ),
@@ -725,6 +933,14 @@ class _WaitingTile extends StatelessWidget {
     );
   }
 }
+
+String _profileAttentionMessage(BuildContext context, String code) =>
+    switch (code) {
+      'missing_tv_profile_restricted' =>
+        context.l10n.settingsMissingTvProfileRestricted,
+      'tv_profile_unavailable' => context.l10n.settingsTvProfileNeedsAttention,
+      _ => context.l10n.settingsMovieProfileNeedsAttention,
+    };
 
 Widget _waitingChip(String label) {
   return Container(
@@ -745,13 +961,15 @@ Widget _waitingChip(String label) {
   );
 }
 
-String _relativeTime(DateTime? date) {
+String _relativeTime(BuildContext context, DateTime? date) {
   if (date == null) return '';
   final diff = DateTime.now().difference(date.toLocal());
-  if (diff.inMinutes < 1) return 'just now';
-  if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
-  if (diff.inHours < 24) return '${diff.inHours}h ago';
-  return '${diff.inDays}d ago';
+  if (diff.inMinutes < 1) return context.l10n.settingsJustNow;
+  if (diff.inMinutes < 60)
+    return context.l10n.settingsMessageValue1MAgo((diff.inMinutes).toString());
+  if (diff.inHours < 24)
+    return context.l10n.settingsMessageValue1HAgo((diff.inHours).toString());
+  return context.l10n.settingsMessageValue1DAgo((diff.inDays).toString());
 }
 
 class _PendingTile extends StatelessWidget {
@@ -810,15 +1028,17 @@ class _PendingTile extends StatelessWidget {
         children: [
           const SizedBox(height: 2),
           Text(
-            item.requestedByLabel,
+            settingsPendingRequestedBy(context, item),
             style: const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
           ),
+          RequestIntentSummary(
+              requestMode: item.requestMode, sourceSeasons: item.sourceSeasons),
           // Most rows are a plain yes/no and say nothing here. A row whose add
           // already failed is not one, and without this it looked identical —
           // so Approve got pressed, failed, and left no idea what to do next.
           if (item.isCatalogRetired) ...[
             const SizedBox(height: 4),
-            const Text('Needs attention',
+            Text(context.l10n.settingsNeedsAttention,
                 style: TextStyle(color: AppTheme.requested)),
             CatalogRequestPanel(
                 mediaType: item.mediaType,
@@ -829,6 +1049,12 @@ class _PendingTile extends StatelessWidget {
                 sourceId: item.catalogId,
                 requestId: item.id,
                 progressOnly: true),
+          ],
+          if (item.profileBlockCode case final code?) ...[
+            const SizedBox(height: 4),
+            Text(context.l10n.settingsNeedsAttention,
+                style: const TextStyle(color: AppTheme.requested)),
+            Text(_profileAttentionMessage(context, code)),
           ],
           if (item.addFailure case final failure?) ...[
             const SizedBox(height: 4),
@@ -843,7 +1069,7 @@ class _PendingTile extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        failure.reason,
+                        settingsModelLabel(context, failure.reason),
                         style: const TextStyle(
                           color: AppTheme.requested,
                           fontSize: 12,
@@ -851,7 +1077,7 @@ class _PendingTile extends StatelessWidget {
                         ),
                       ),
                       Text(
-                        failure.action,
+                        settingsModelLabel(context, failure.action),
                         style: const TextStyle(
                           color: AppTheme.textSecondary,
                           fontSize: 12,
@@ -869,12 +1095,19 @@ class _PendingTile extends StatelessWidget {
             spacing: 6,
             runSpacing: 6,
             children: [
-              _chip(item.mediaLabel),
-              if (showScope) _chip(SeasonScope.describe(item.seasonScope)),
+              _chip(settingsModelLabel(context, item.mediaLabel)),
+              if (showScope)
+                _chip(browseLabel(
+                    context, SeasonScope.describe(item.seasonScope))),
               if (showBookFormat)
-                _chip(item.requestedBookFormat?.label ?? 'Unsupported format'),
+                _chip((item.requestedBookFormat == null
+                        ? null
+                        : browseLabel(
+                            context, item.requestedBookFormat!.label)) ??
+                    context.l10n.settingsUnsupportedFormat),
               if ((item.isBook || item.isMusic) && item.instanceName.isNotEmpty)
-                _chip('Library: ${item.instanceName}'),
+                _chip(context.l10n.settingsMessageLibraryValue1(
+                    (item.instanceName).toString())),
             ],
           ),
         ],
@@ -888,11 +1121,11 @@ class _PendingTile extends StatelessWidget {
           // spot if the author has landed since.
           if (item.isCatalogRetired)
             const SizedBox.shrink()
-          else if (item.isImportWait)
+          else if (item.isImportWait || item.profileBlockCode != null)
             IconButton(
               icon: const Icon(Icons.replay),
               color: AppTheme.requested,
-              tooltip: 'Try again',
+              tooltip: context.l10n.settingsTryAgain,
               onPressed: onWait,
             )
           else
@@ -900,8 +1133,8 @@ class _PendingTile extends StatelessWidget {
               icon: const Icon(Icons.check_circle_outline),
               color: AppTheme.available,
               tooltip: item.isBook && item.requestedBookFormat == null
-                  ? 'Unsupported book format'
-                  : 'Approve',
+                  ? context.l10n.settingsUnsupportedBookFormat
+                  : context.l10n.settingsApprove,
               onPressed: item.isBook && item.requestedBookFormat == null
                   ? null
                   : onApprove,
@@ -909,7 +1142,7 @@ class _PendingTile extends StatelessWidget {
           IconButton(
             icon: const Icon(Icons.cancel_outlined),
             color: AppTheme.error,
-            tooltip: 'Deny',
+            tooltip: context.l10n.settingsDeny,
             onPressed: onDeny,
           ),
         ],

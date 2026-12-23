@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/windoze95/cantinarr-server/internal/hardcover"
 )
 
 // coverUpstream stands in for assets.hardcover.app. The relay's client holds an
@@ -108,8 +109,8 @@ func TestCoverImageRelaysHardcoverAssets(t *testing.T) {
 		}
 
 		hit := upstream.hit(t, i)
-		if hit.URL.Host != hardcoverAssetHost {
-			t.Errorf("upstream host = %s, want %s", hit.URL.Host, hardcoverAssetHost)
+		if hit.URL.Host != hardcover.CoverAssetHost {
+			t.Errorf("upstream host = %s, want %s", hit.URL.Host, hardcover.CoverAssetHost)
 		}
 		if hit.URL.Path != path {
 			t.Errorf("upstream path = %s, want %s verbatim", hit.URL.Path, path)

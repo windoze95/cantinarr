@@ -216,18 +216,22 @@ var (
 )
 
 func (s *PrefsStore) checkMasters(userID int64) error {
-	p, err := s.Policy()
+	return checkMasters(s.db, userID)
+}
+
+func checkMasters(reader policyReader, userID int64) error {
+	p, err := readPolicy(reader)
 	if err != nil {
 		return err
 	}
 	if !p.Enabled {
 		return errPushDisabledByServer
 	}
-	prefs, err := s.Get(userID)
-	if err != nil {
+	var enabled bool
+	if err := reader.QueryRow(`SELECT COALESCE(p.push_enabled,1) FROM users u LEFT JOIN notification_prefs p ON p.user_id=u.id WHERE u.id=?`, userID).Scan(&enabled); err != nil {
 		return err
 	}
-	if !prefs.PushEnabled {
+	if !enabled {
 		return errPushDisabledForUser
 	}
 	return nil

@@ -31,7 +31,7 @@ Use the [run template](../run-template.md) to record executions of these cases.
 
 ## Importing
 
-- [ ] `MSRV-021` · P1 · UI/LIVE — From Users, import two accounts that exist only on the server (one of them switched off there) plus the server's administrator (ticked by hand, since Select all skips it); verify a Cantinarr user of each exact name appears granted and linked (`created_by_cantinarr=0`), each new user's connect link redeems, the accounts' policies on the server are untouched, including the switched-off account when management is unchecked, an account already linked to someone cannot be picked, an account whose name matches an existing Cantinarr user is attached to that user without a new link, and importing the same accounts again answers "already linked" for each and creates nothing. Repeat on Emby.
+- [ ] `MSRV-021` · P1 · UI/LIVE — From Users, import two accounts that exist only on the server (one of them switched off there) plus the server's administrator (ticked by hand, since Select all skips it); verify a Cantinarr user of each exact name appears granted and linked (`created_by_cantinarr=0`), each new user's connect link redeems, the accounts' policies on the server are untouched, including the switched-off account when management is unchecked, an account already linked to someone cannot be picked, an account whose name matches an existing Cantinarr user requires an explicit mapping before linking without a new invitation, and importing the same accounts again answers "already linked" for each and creates nothing. Repeat on Emby and Audiobookshelf.
 
 ## Access off and on
 
@@ -57,6 +57,10 @@ Use the [run template](../run-template.md) to record executions of these cases.
 
 - [ ] `MSRV-028` · P0 · UI/LIVE — On one disposable ABS server with two scanned libraries, use Cantinarr’s instance editor to assign one library to Julian and the other to Yana before they create accounts. Create both accounts through the guide. Sign in freshly as each recipient and verify their catalog contains only their assigned library, direct access to the other library is refused, and exact Listen links show only permitted copies. Change the server default and confirm individual selections remain unchanged. Remove and restore a grant, restart Cantinarr, and verify the same selection persists. With ABS stopped, save a different selection, confirm pending status, restart ABS and wait for maintenance to apply it; repeat with stopping management/unlinking before recovery and verify the canceled change does not apply.
 
+
+## Library availability
+
+- [ ] `MSRV-031` · P1 · UI/LIVE — In a disposable Plex, Jellyfin, and Emby lab, scan real playable files that have no Radarr/Sonarr records. Verify movie availability and a partial season through both a restricted linked recipient and a household library-only association. Confirm adding a scan library does not expand saved household access, and linked-account adoption retires household access. Leave an ongoing show unrequested through a maintenance interval and verify no acquisition. Then explicitly request its missing episodes: verify only those episode IDs are sent to the disposable Sonarr, add a newly aired episode, and verify one follow-up. Stop following and observe a full interval without new scheduling. Record provider versions, actual recipient catalogs, native file/episode identities, and separate UI/API evidence; do not use production libraries or download clients.
 
 ## Apple TV / Infuse handoff
 

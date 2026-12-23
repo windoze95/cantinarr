@@ -22,7 +22,9 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/mcp"
 	"github.com/windoze95/cantinarr-server/internal/mcpserver"
 	"github.com/windoze95/cantinarr-server/internal/mediaaccess"
+	"github.com/windoze95/cantinarr-server/internal/mediaavailability"
 	"github.com/windoze95/cantinarr-server/internal/mediafiles"
+	"github.com/windoze95/cantinarr-server/internal/mediametadata"
 	"github.com/windoze95/cantinarr-server/internal/musicdiscovery"
 	"github.com/windoze95/cantinarr-server/internal/proxy"
 	"github.com/windoze95/cantinarr-server/internal/push"
@@ -67,10 +69,21 @@ func NewRouter(
 	contentPolicyHandler *contentpolicy.Handler,
 	discordNotifications *discordnotify.Service,
 	seerrHandler *seerrcompat.Handler,
+	availabilityHandlers ...*mediaavailability.Handler,
 ) http.Handler {
+	var availabilityHandler *mediaavailability.Handler
+	if len(availabilityHandlers) > 0 {
+		availabilityHandler = availabilityHandlers[0]
+	}
 	configChanged := func() {
+		if availabilityHandler != nil {
+			availabilityHandler.Invalidate()
+		}
 		if wsHub != nil {
 			wsHub.Broadcast(ws.Event{Type: "config_changed"})
+			if availabilityHandler != nil {
+				wsHub.Broadcast(ws.Event{Type: "media_availability_changed"})
+			}
 		}
 	}
 	if instanceHandler != nil {
@@ -87,6 +100,9 @@ func NewRouter(
 	if mediaAccessHandler != nil {
 		mediaAccessHandler.SetConfigChangedObserver(configChanged)
 	}
+	if availabilityHandler != nil {
+		availabilityHandler.SetConfigChangedObserver(configChanged)
+	}
 	r := chi.NewRouter()
 	musicDiscovery := musicdiscovery.NewHandlerWithService(instanceStore, requestHandler.MusicCatalog())
 	// Hardcover trending for the Books tab, read with the token connected to
@@ -100,9 +116,12 @@ func NewRouter(
 
 	// Middleware
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	// Keep RemoteAddr as the TCP peer. RealIP accepts client-supplied
+	// X-Forwarded-For/X-Real-IP without a trusted-proxy boundary, which lets a
+	// direct caller rotate the address used by the public auth rate limit.
 	r.Use(safeRequestLogger)
 	r.Use(middleware.Recoverer)
+	r.Use(requestBodyBounds(serverRequestMaxBytes, serverRequestReadWindow))
 
 	oauthHandler := auth.NewOAuthHandler(authService, cfg.OAuthIssuer)
 	r.Get("/.well-known/oauth-protected-resource", oauthHandler.ProtectedResourceMetadata)
@@ -119,14 +138,14 @@ func NewRouter(
 	// metadata endpoints above and the GET authorize form stay unlimited —
 	// they attempt no credential and MCP client discovery depends on them.
 	oauthLimiter := auth.NewRateLimiter(10, 1*time.Minute)
-	r.With(oauthLimiter.Middleware).Post("/oauth/register", oauthHandler.RegisterClient)
+	r.With(oauthLimiter.Middleware, publicRequestBounds).Post("/oauth/register", oauthHandler.RegisterClient)
 	r.Get("/oauth/authorize", oauthHandler.Authorize)
-	r.With(oauthLimiter.Middleware).Post("/oauth/authorize", oauthHandler.Authorize)
-	r.With(oauthLimiter.Middleware).Post("/oauth/passkey/login/begin", oauthHandler.BeginOAuthPasskeyLogin)
-	r.With(oauthLimiter.Middleware).Post("/oauth/passkey/login/finish", oauthHandler.FinishOAuthPasskeyLogin)
-	r.With(oauthLimiter.Middleware).Post("/oauth/token", oauthHandler.Token)
-	r.With(oauthLimiter.Middleware).Post("/api/auth/oidc/mcp/begin", oauthHandler.BeginOIDC)
-	r.With(oauthLimiter.Middleware).Post("/api/auth/plex/mcp/begin", oauthHandler.BeginPlex)
+	r.With(oauthLimiter.Middleware, publicRequestBounds).Post("/oauth/authorize", oauthHandler.Authorize)
+	r.With(oauthLimiter.Middleware, publicRequestBounds).Post("/oauth/passkey/login/begin", oauthHandler.BeginOAuthPasskeyLogin)
+	r.With(oauthLimiter.Middleware, publicRequestBounds).Post("/oauth/passkey/login/finish", oauthHandler.FinishOAuthPasskeyLogin)
+	r.With(oauthLimiter.Middleware, publicRequestBounds).Post("/oauth/token", oauthHandler.Token)
+	r.With(oauthLimiter.Middleware, publicRequestBounds).Post("/api/auth/oidc/mcp/begin", oauthHandler.BeginOIDC)
+	r.With(oauthLimiter.Middleware, publicRequestBounds).Post("/api/auth/plex/mcp/begin", oauthHandler.BeginPlex)
 	r.Get("/passkeys/setup", oauthHandler.PasskeySetup)
 	r.Get("/passkeys/create", oauthHandler.PasskeyCreate)
 
@@ -135,7 +154,7 @@ func NewRouter(
 	// session API's, and /api/v1 is a prefix nothing else uses. Mounted ahead
 	// of /api so chi routes the deeper prefix here.
 	if seerrHandler != nil {
-		r.Mount("/api/v1", seerrHandler.Routes())
+		r.Mount("/api/v1", publicRequestBounds(seerrHandler.Routes()))
 	}
 
 	r.Route("/api", func(r chi.Router) {
@@ -147,6 +166,12 @@ func NewRouter(
 		// clients.) Previously an empty go-chi/cors allowlist sat here, which
 		// that library treats as allow-all — the opposite of this intent.
 		r.Use(middleware.SetHeader("Content-Type", "application/json"))
+		if pushHandler != nil {
+			limiter := auth.NewRateLimiter(60, time.Minute)
+			r.With(limiter.Middleware).Put("/devices/push-registration/subscription", pushHandler.Maintain)
+			r.With(limiter.Middleware).Post("/devices/push-registration/confirm", pushHandler.Maintain)
+			r.With(limiter.Middleware).Delete("/devices/push-registration/binding", pushHandler.Maintain)
+		}
 
 		// WebSocket (auth handled via subprotocol header)
 		r.Get("/ws", wsHub.ServeWS)
@@ -167,10 +192,13 @@ func NewRouter(
 		// Arr webhook receiver (Sonarr/Radarr → Connect → Webhook). No session:
 		// the server-only per-instance credential is supplied through Basic Auth;
 		// query-string credentials are rejected so access logs cannot retain them.
-		r.Post("/webhooks/arr/{instanceID}", webhookHandler.HandleArr)
+		r.With(publicRequestBounds).Post("/webhooks/arr/{instanceID}", webhookHandler.HandleArr)
 
 		// Rate limiter for public auth endpoints: 10 requests per minute per IP
 		authLimiter := auth.NewRateLimiter(10, 1*time.Minute)
+		// Token refresh has its own budget so login attempts cannot starve
+		// established sessions behind the same reverse proxy.
+		refreshLimiter := auth.NewRateLimiter(30, time.Minute)
 		plexPollLimiter := auth.NewRateLimiter(120, time.Minute)
 		// Keep authenticated ChatGPT/xAI device-flow churn from consuming the
 		// public password/passkey budget for everyone behind the same household
@@ -179,6 +207,7 @@ func NewRouter(
 
 		// Auth routes (public)
 		r.Route("/auth", func(r chi.Router) {
+			r.Use(publicRequestBounds)
 			r.Get("/status", authHandler.AuthStatus)
 			r.With(authLimiter.Middleware).Post("/plex/begin", authHandler.PlexBegin)
 			r.With(plexPollLimiter.Middleware).Post("/plex/check", authHandler.PlexCheck)
@@ -190,7 +219,7 @@ func NewRouter(
 			r.With(authLimiter.Middleware).Post("/oidc/exchange", authHandler.OIDCExchange)
 			r.With(authLimiter.Middleware).Post("/setup", authHandler.HandleSetup)
 			r.With(authLimiter.Middleware).Post("/login", authHandler.Login)
-			r.Post("/refresh", authHandler.Refresh)
+			r.With(refreshLimiter.Middleware).Post("/refresh", authHandler.Refresh)
 			r.With(authLimiter.Middleware).Post("/connect", authHandler.HandleRedeemConnectToken)
 
 			// Passkey login (public, rate-limited)
@@ -233,12 +262,24 @@ func NewRouter(
 			r.Use(authService.AuthMiddleware)
 			r.With(auth.RequirePermission(auth.PermissionAdmin)).Get("/push-notifications", pushHandler.ServerPolicy)
 			r.With(auth.RequirePermission(auth.PermissionAdmin)).Put("/push-notifications", pushHandler.ServerPolicy)
+			r.With(auth.RequirePermission(auth.PermissionAdmin)).Get("/push-notifications/unifiedpush", pushHandler.UnifiedPushSettings)
+			r.With(auth.RequirePermission(auth.PermissionAdmin)).Put("/push-notifications/unifiedpush", pushHandler.UnifiedPushSettings)
 			discordHandler := discordNotifications.Handler
 			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Get("/discord-notifications", discordHandler)
 			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Put("/discord-notifications", discordHandler)
 			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Delete("/discord-notifications", discordHandler)
 			discordTestLimiter := auth.NewRateLimiter(3, time.Minute)
 			r.With(auth.RequirePermission(auth.PermissionCredentialsManage), discordTestLimiter.Middleware).Post("/discord-notifications/test", discordHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Get("/telegram-notifications", discordNotifications.TelegramHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Put("/telegram-notifications", discordNotifications.TelegramHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Delete("/telegram-notifications", discordNotifications.TelegramHandler)
+			telegramTestLimiter := auth.NewRateLimiter(3, time.Minute)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage), telegramTestLimiter.Middleware).Post("/telegram-notifications/test", discordNotifications.TelegramHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Get("/webhook-notifications", discordNotifications.WebhookHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Put("/webhook-notifications", discordNotifications.WebhookHandler)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage)).Delete("/webhook-notifications", discordNotifications.WebhookHandler)
+			webhookTestLimiter := auth.NewRateLimiter(3, time.Minute)
+			r.With(auth.RequirePermission(auth.PermissionCredentialsManage), webhookTestLimiter.Middleware).Post("/webhook-notifications/test", discordNotifications.WebhookHandler)
 			r.With(auth.RequirePermission(auth.PermissionUsersManage)).Post("/connect-token", authHandler.HandleCreateConnectToken)
 			// The origin invite/passkey links are built from. Lives beside
 			// connect-token because that is the surface it exists for.
@@ -278,7 +319,7 @@ func NewRouter(
 
 			// Setup checklist: which features are configured, derived live on
 			// every request (drives the app's setup wizard + reminders).
-			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Get("/setup-status", setupStatusHandler(cfg, instanceStore, creds, aiHandler, serverSettings, remediationService))
+			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Get("/setup-status", setupStatusHandler(cfg, instanceStore, creds, aiHandler, serverSettings, remediationService, authService, pushHandler))
 			r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Put("/setup-status/skips", setupSkipHandler(serverSettings))
 
 			// Update availability + the admin-configured management-portal URL the
@@ -320,6 +361,13 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionUsersManage)).Put("/users/{userID}/media-servers/{instanceID}/account", mediaAccessHandler.LinkAccount)
 			r.With(auth.RequirePermission(auth.PermissionUsersManage)).Delete("/users/{userID}/media-servers/{instanceID}/account", mediaAccessHandler.UnlinkAccount)
 			r.With(auth.RequirePermission(auth.PermissionUsersManage)).Patch("/users/{userID}/media-servers/{instanceID}/account/management", mediaAccessHandler.SetManagement)
+			if availabilityHandler != nil {
+				r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Get("/media-availability/{instanceID}/libraries", availabilityHandler.Libraries)
+				r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Get("/media-availability/{instanceID}/status", availabilityHandler.Status)
+				r.With(auth.RequirePermission(auth.PermissionInstancesManage)).Post("/media-availability/{instanceID}/scan", availabilityHandler.Scan)
+				r.With(auth.RequirePermission(auth.PermissionUsersManage)).Get("/users/{userID}/media-availability", availabilityHandler.Household)
+				r.With(auth.RequirePermission(auth.PermissionUsersManage)).Put("/users/{userID}/media-availability", availabilityHandler.Household)
+			}
 
 			// Per-user default *arr instance overrides (admin-managed). Pins which
 			// instance is a given user's default source per service type, and —
@@ -380,6 +428,7 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/requests/history", requestHandler.ListHistory)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/requests/{requestID}/tags/retry", requestHandler.RetryRequesterTag)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/requests/{id}/approve", requestHandler.Approve)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/requests/{id}/destinations", requestHandler.ReviewDestinations)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/requests/{id}/deny", requestHandler.Deny)
 			// "Try again" on a demoted author-import book request: resume the
 			// watch instead of deciding it.
@@ -391,6 +440,8 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-quotas", requestHandler.AdminQuotas)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/users/{userID}/request-quotas/reset", requestHandler.ResetQuotas)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/request-settings", requestHandler.UpdateSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/request-settings/{service}/{instanceID}/destinations", requestHandler.DestinationSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/request-settings/{service}/{instanceID}/destinations", requestHandler.DestinationSettings)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/tv-matches", requestHandler.ListTVMatches)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/tv-matches/candidates", requestHandler.TVMatchCandidates)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/tv-matches/{tmdb_id}", requestHandler.GetTVMatch)
@@ -400,6 +451,12 @@ func NewRouter(
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Post("/requests/{id}/repair-tv-match", requestHandler.RepairTVMatch)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings", requestHandler.GetUserSettings)
 			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings", requestHandler.UpdateUserSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings/radarr/{instanceID}/profiles", requestHandler.GetMovieProfileSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings/radarr/{instanceID}/profiles", requestHandler.UpdateMovieProfileSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings/sonarr/{instanceID}/profiles", requestHandler.GetTVProfileSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings/sonarr/{instanceID}/profiles", requestHandler.UpdateTVProfileSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Get("/users/{userID}/request-settings/{service}/{instanceID}/destinations", requestHandler.DestinationSettings)
+			r.With(auth.RequirePermission(auth.PermissionRequestsManage)).Put("/users/{userID}/request-settings/{service}/{instanceID}/destinations", requestHandler.DestinationSettings)
 
 			// AI remediation: issue queue + dismissal + global settings (Wave 1).
 			r.With(auth.RequirePermission(auth.PermissionRemediationManage)).Get("/issues", remediationHandler.ListAdmin)
@@ -494,6 +551,9 @@ func NewRouter(
 		r.Group(func(r chi.Router) {
 			r.Use(authService.AuthMiddleware)
 			r.Post("/devices/push-token", pushHandler.Register)
+			r.Get("/devices/push-registration", pushHandler.Registration)
+			r.Put("/devices/push-registration", pushHandler.Registration)
+			r.Delete("/devices/push-registration", pushHandler.Registration)
 			r.Delete("/devices/push-token/{deviceID}", pushHandler.Delete)
 			r.Get("/notifications/preferences", pushHandler.GetPreferences)
 			r.Put("/notifications/preferences", pushHandler.UpdatePreferences)
@@ -513,7 +573,10 @@ func NewRouter(
 			r.Get("/requests/tv-library", requestHandler.GetTVLibrary)
 			r.Post("/requests/tv-library", requestHandler.CreateTVLibraryRequest)
 			r.Post("/requests/{id}/delivery", requestHandler.UpdateDelivery)
+			r.Post("/requests/{requestID}/follow/stop", requestHandler.StopTVFollow)
 			r.Get("/requests/book-status", requestHandler.GetBookStatus)
+			r.Get("/requests/book-narrations", requestHandler.Narrations)
+			r.Post("/requests/book-narrations", requestHandler.Narrations)
 			r.Get("/requests/book-library", requestHandler.GetBookLibrary)
 			r.Get("/requests/book-recent", requestHandler.GetBookRecent)
 			r.Get("/requests/book-authors", requestHandler.GetBookAuthors)
@@ -547,6 +610,7 @@ func NewRouter(
 			r.Use(auth.RequirePermission(auth.PermissionMediaDiscover))
 
 			// Discover
+			r.Post("/metadata/presentation", requestHandler.GetPresentations)
 			books := bookdiscovery.NewHandler()
 			r.Get("/discover/books/search", books.Search)
 			// The one live book feed: Hardcover's trending list, read with
@@ -761,6 +825,9 @@ func NewRouter(
 	// MCP endpoint (authenticated, separate CORS for external MCP clients)
 	mcpHandler := mcpserver.NewMCPHandler(toolServer)
 	r.Route("/mcp", func(r chi.Router) {
+		// The MCP transport reads the complete JSON request into memory.
+		// Bound that read before authentication and preserve long responses.
+		r.Use(publicRequestBounds)
 		r.Use(requireValidMCPOrigin(cfg))
 		r.Use(cors.Handler(cors.Options{
 			AllowedMethods: []string{"GET", "POST", "DELETE", "OPTIONS"},
@@ -1010,19 +1077,25 @@ func configHandler(cfg *config.Config, store configInstanceStore, creds *credent
 			"allow_reporting": remSettings.AllowReporting,
 			// True when a Plex server exists at all, so a user without the
 			// grant can still ask for access from the guide.
-			"plex_access_requestable":  plexRequestable,
-			"admin_catalog_browsing":   true,
-			"request_quotas":           true,
-			"requester_tagging":        true,
-			"instance_assignments":     true,
-			"initial_instance_setup":   initialInstanceSetup,
-			"tv_match_corrections":     true,
-			"tv_library_navigation":    true,
-			"downloads_activity":       true,
-			"downloads_user_scope":     downloadsUserScope,
-			"apple_tv_remote":          len(appleTVCapability) > 0 && appleTVCapability[0](),
-			"media_account_management": true,
-			"hidden_discover_tabs":     hiddenTabs,
+			"plex_access_requestable":            plexRequestable,
+			"admin_catalog_browsing":             true,
+			"metadata_languages":                 mediametadata.SupportedLanguages,
+			"metadata_language_tags":             true,
+			"request_quotas":                     true,
+			"requester_tagging":                  true,
+			"radarr_request_destinations":        true,
+			"sonarr_request_destinations":        true,
+			"instance_assignments":               true,
+			"initial_instance_setup":             initialInstanceSetup,
+			"tv_match_corrections":               true,
+			"tv_library_navigation":              true,
+			"downloads_activity":                 true,
+			"downloads_user_scope":               downloadsUserScope,
+			"apple_tv_remote":                    len(appleTVCapability) > 0 && appleTVCapability[0](),
+			"media_account_management":           true,
+			"media_user_import_explicit_linking": true,
+			"media_library_availability":         true,
+			"hidden_discover_tabs":               hiddenTabs,
 			// An admin choice for every cover on this server; see the
 			// status route's include_4k for how shows are answered.
 			"cover_4k_badges": cover4KBadges,

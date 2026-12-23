@@ -75,7 +75,8 @@ jobs:
     env:
       SOURCE_JSON: ${{ needs.source.outputs.source }}
       GH_TOKEN: ${{ github.token }}
-    runs-on: macos-26
+    # This runner label is outside actionlint's built-in list.
+    runs-on: ${{ 'xcode-27' }}
 
     outputs:
       version: ${{ steps.build_number.outputs.version }}
@@ -107,6 +108,10 @@ jobs:
           PREVIEW_READY: ${{ vars.MOBILE_PREVIEW_READY }}
         run: test "$PREVIEW_READY" = 'true'
 
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
       - name: Calculate build number
         id: build_number
         env:
@@ -117,13 +122,25 @@ jobs:
           VERSION=$(grep '^version:' pubspec.yaml | sed 's/version: //' | sed 's/+.*//')
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           cd ios
-          gem install fastlane
+          gem install fastlane --version 2.241.2 --no-document
           APP_VERSION=$VERSION fastlane next_build_number
 
-      - name: Setup Xcode 26
+      - name: Setup Xcode 27.2
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          xcode-version: '27.2'
+
+      - name: Verify Xcode version and build
+        run: |
+          if ! actual=$(xcodebuild -version); then
+            echo "Could not read the active Xcode version and build." >&2
+            exit 1
+          fi
+          printf '%s\n' "$actual"
+          if [[ "$actual" != $'Xcode 27.2\nBuild version 27B52' ]]; then
+            echo "Expected Xcode 27.2 (build 27B52)." >&2
+            exit 1
+          fi
 
       - name: Read Flutter version
         id: flutter-version
@@ -209,12 +226,54 @@ jobs:
           </plist>
           EOF
 
+      - name: Prepare this build's test notes
+        env:
+          BUILD_CHANNEL: ${{ needs.source.outputs.channel }}
+          PREVIEW_PR: ${{ inputs.preview_pr }}
+          BUILD_SHA: ${{ needs.source.outputs.sha }}
+          APP_VERSION: ${{ steps.build_number.outputs.version }}
+          APP_BUILD_NUMBER: ${{ steps.build_number.outputs.build_number }}
+        run: |
+          python3 ../.release-policy/scripts/mobile_release_notes.py \
+            --platform ios --source-root .. \
+            --version "$APP_VERSION" --build "$APP_BUILD_NUMBER" \
+            --channel "$BUILD_CHANNEL" --pr "$PREVIEW_PR" --sha "$BUILD_SHA" \
+            --output "$RUNNER_TEMP/testflight-notes.txt"
+
       - name: Build IPA
         run: |
           flutter build ipa --no-pub \
             --build-number=${{ steps.build_number.outputs.build_number }} \
             --build-name=${{ steps.build_number.outputs.version }} \
             --export-options-plist=ios/ExportOptions.plist
+
+      - name: Verify exported IPA device SDK
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          import re
+          import zipfile
+
+          ipa = "build/ios/ipa/Cantinarr.ipa"
+          try:
+              with zipfile.ZipFile(ipa) as archive:
+                  plists = [
+                      entry for entry in archive.infolist()
+                      if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", entry.orig_filename)
+                  ]
+                  if len(plists) != 1:
+                      raise SystemExit(
+                          f"{ipa}: expected one top-level app Info.plist, found {len(plists)}."
+                      )
+                  info = plistlib.loads(archive.read(plists[0]))
+          except Exception as error:
+              raise SystemExit(f"{ipa}: could not read the exported app Info.plist ({type(error).__name__}).")
+
+          sdk = info.get("DTSDKName") if isinstance(info, dict) else None
+          print(f"{ipa}: DTSDKName={sdk!r}")
+          if sdk != "iphoneos27.2":
+              raise SystemExit("Expected the exported app DTSDKName to be iphoneos27.2.")
+          PY
 
       - name: Recheck source before upload
         id: publish
@@ -224,12 +283,12 @@ jobs:
         id: upload
         if: steps.publish.outputs.enabled == 'true'
         env:
-          BUILD_TEST_NOTES: ${{ format('{0} | PR {1} | commit {2}', needs.source.outputs.channel, inputs.preview_pr || 'merged', needs.source.outputs.sha) }}
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_API_KEY_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_B64 }}
         run: |
           cd ios
+          export BUILD_TEST_NOTES="$(cat "$RUNNER_TEMP/testflight-notes.txt")"
           fastlane beta
 
       - name: Record uploaded build identity
@@ -284,7 +343,8 @@ jobs:
           fetch-depth: 1
 
       - name: Install dependencies
-        run: pip install --quiet "pyjwt[crypto]>=2.8"
+        run: |
+          pip install --quiet --only-binary=:all: "pyjwt[crypto]==2.15.1" "cryptography==50.0.2"
 
       - name: Recheck public beta ownership
         id: publish

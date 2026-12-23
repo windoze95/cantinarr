@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/auth"
+	"github.com/windoze95/cantinarr-server/internal/mediametadata"
 	"github.com/windoze95/cantinarr-server/internal/sonarr"
 )
 
@@ -325,6 +326,9 @@ type TVLibraryRequestResult struct {
 // source request then uses the existing approval, quota and durable dispatch
 // path. Multi-source submission is explicitly not an atomic transaction.
 func (s *Service) RequestTVLibrary(userID int64, req TVLibraryRequest) (*TVLibraryRequestResult, error) {
+	if err := checkDestinationAssignment(s.db, userID, strings.TrimSpace(req.InstanceID), tvDestinationService); err != nil {
+		return nil, err
+	}
 	detail, err := s.TVLibraryDetail(userID, req.InstanceID, req.SeriesID)
 	if err != nil {
 		return nil, err
@@ -449,6 +453,9 @@ func (h *Handler) GetTVLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := h.service.TVLibraryDetail(claims.UserID, instanceID, id)
+	if err == nil {
+		err = h.service.localizeTVLibrary(r.Context(), claims.UserID, out, mediametadata.Language(r))
+	}
 	tvMatchReply(w, out, err)
 }
 
@@ -459,7 +466,10 @@ func (h *Handler) CreateTVLibraryRequest(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req TVLibraryRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil || req.SeriesID <= 0 || strings.TrimSpace(req.InstanceID) == "" || req.Revision == "" {
+	if err := DecodeDestinationBody(http.MaxBytesReader(w, r.Body, 64<<10), &req, false, false); err != nil || req.SeriesID <= 0 || strings.TrimSpace(req.InstanceID) == "" || req.Revision == "" {
+		if writeDestinationError(w, err) {
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid TV library request"})
 		return
 	}

@@ -5,10 +5,12 @@ import (
 	"net/http"
 
 	"github.com/windoze95/cantinarr-server/internal/ai"
+	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/config"
 	"github.com/windoze95/cantinarr-server/internal/credentials"
 	"github.com/windoze95/cantinarr-server/internal/downloads"
 	"github.com/windoze95/cantinarr-server/internal/instance"
+	"github.com/windoze95/cantinarr-server/internal/push"
 	"github.com/windoze95/cantinarr-server/internal/remediation"
 	"github.com/windoze95/cantinarr-server/internal/serversettings"
 )
@@ -43,6 +45,7 @@ type setupFacts struct {
 	HasWatchHistory   bool
 	HasTdarr          bool
 	HasMediaServer    bool
+	HasUsers          bool
 	TMDB              bool
 	Trakt             bool
 	AI                bool
@@ -71,7 +74,7 @@ func remediationDescription(f setupFacts) string {
 	if f.RemediationEnabled && !f.AI {
 		return "Remediation is ON but no shared AI provider is configured — detected problems wait instead of being investigated. Add a provider under Providers & Credentials."
 	}
-	return "Decide whether Cantinarr should detect and investigate stuck downloads on its own. On or off — deciding is the step."
+	return "Persistent queue problems alert administrators. Choose whether AI should also investigate them."
 }
 
 // discoveryDescription explains the discovery-rows step in terms of what is
@@ -111,14 +114,20 @@ func buildSetupItems(f setupFacts) []setupItem {
 		{
 			Key:         "push",
 			Title:       "Push notifications",
-			Description: "For device alerts, set CANTINARR_PUSH_GATEWAY_URL on the server to https://push.cantinarr.com. It's free to use.",
+			Description: "For APNs or Firebase alerts, set CANTINARR_PUSH_GATEWAY_URL to https://push.cantinarr.com. It's free to use. For Android without Google Play Services, configure ntfy in Push Notifications.",
 			Configured:  f.Push,
 		},
 		{
 			Key:         "media_servers",
 			Title:       "Media server access",
-			Description: "Connect Plex, Jellyfin, or Emby so users can get access from the app: a Plex invite, or an account they create themselves.",
+			Description: "Connect Plex, Jellyfin, Emby, or Audiobookshelf so users can get library access from the app.",
 			Configured:  f.HasMediaServer,
+		},
+		{
+			Key:         "users",
+			Title:       "Add people",
+			Description: "Import people from a media server or invite them to Cantinarr, then choose what they can request.",
+			Configured:  f.HasUsers,
 		},
 		{
 			Key:         "trakt",
@@ -178,7 +187,7 @@ func buildSetupItems(f setupFacts) []setupItem {
 		},
 		{
 			Key:         "remediation",
-			Title:       "Automatic problem detection",
+			Title:       "Automatic investigation",
 			Description: remediationDescription(f),
 			Configured:  f.RemediationDecided,
 		},
@@ -191,9 +200,17 @@ func buildSetupItems(f setupFacts) []setupItem {
 
 // setupStatusHandler answers the admin setup checklist: which features are
 // configured right now. Everything is re-derived per request.
-func setupStatusHandler(cfg *config.Config, store *instance.Store, creds *credentials.Registry, aiHandler *ai.Handler, serverSettings *serversettings.Service, remediationSvc *remediation.Service) http.HandlerFunc {
+func setupStatusHandler(cfg *config.Config, store *instance.Store, creds *credentials.Registry, aiHandler *ai.Handler, serverSettings *serversettings.Service, remediationSvc *remediation.Service, authService *auth.Service, notifications *push.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var facts setupFacts
+		if authService != nil {
+			var err error
+			facts.HasUsers, err = authService.HasNonAdminUsers()
+			if err != nil {
+				http.Error(w, `{"error":"could not read user setup status"}`, http.StatusInternalServerError)
+				return
+			}
+		}
 		if instances, err := store.ListAll(); err == nil {
 			for _, inst := range instances {
 				if inst.MediaDownloadsConfigured(cfg.MediaDownloadRoots) {
@@ -231,7 +248,7 @@ func setupStatusHandler(cfg *config.Config, store *instance.Store, creds *creden
 		if aiHandler != nil {
 			facts.AI = aiHandler.ProviderConfigured()
 		}
-		facts.Push = cfg.PushGatewayURL != ""
+		facts.Push = cfg.PushGatewayURL != "" || notifications.DirectEnabled()
 		if serverSettings != nil {
 			facts.DiscoveryChosen = serverSettings.DiscoveryChosen()
 			facts.DiscoverySource = serverSettings.Get().DiscoverySource

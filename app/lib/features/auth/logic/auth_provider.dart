@@ -225,14 +225,25 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         plexAccessRequestable:
             meta['plex_access_requestable'] as bool? ?? false,
         adminCatalogBrowsing: meta['admin_catalog_browsing'] as bool? ?? false,
+        metadataLanguageTags: meta['metadata_language_tags'] == true,
+        metadataLanguages: (meta['metadata_languages'] as List?)
+                ?.whereType<String>()
+                .toList() ??
+            const [],
         mediaAccountManagement:
             meta['media_account_management'] as bool? ?? false,
+        mediaUserImportExplicitLinking:
+            meta['media_user_import_explicit_linking'] as bool? ?? false,
+        mediaLibraryAvailability:
+            meta['media_library_availability'] as bool? ?? false,
         appleTvRemote: meta['apple_tv_remote'] as bool? ?? false,
         tvMatchCorrections: meta['tv_match_corrections'] as bool? ?? false,
         tvLibraryNavigation: meta['tv_library_navigation'] as bool? ?? false,
         requestQuotas: meta['request_quotas'] as bool? ?? false,
         requesterTagging: meta['requester_tagging'] as bool? ?? false,
         instanceAssignments: meta['instance_assignments'] as bool? ?? false,
+        radarrRequestDestinations: meta['radarr_request_destinations'] == true,
+        sonarrRequestDestinations: meta['sonarr_request_destinations'] == true,
         initialInstanceSetup: meta['initial_instance_setup'] as bool? ?? false,
         downloadsActivity: meta['downloads_activity'] as bool? ?? false,
         downloadsUserScope: meta['downloads_user_scope'] as String? ?? 'all',
@@ -283,8 +294,7 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         if (e.response?.statusCode == 401) {
           // The server rejected the refresh token: the session is truly dead.
           _stopReconnect();
-          await _clearStorage();
-          state = const AsyncData(AuthState());
+          await onAuthExpired();
         } else {
           // Server unreachable or faulting: keep the user in and keep trying.
           debugPrint('Session validation deferred (server unreachable): $e');
@@ -315,13 +325,19 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
           allowReporting: config.allowReporting,
           plexAccessRequestable: config.plexAccessRequestable,
           adminCatalogBrowsing: config.adminCatalogBrowsing,
+          metadataLanguages: config.metadataLanguages,
+          metadataLanguageTags: config.metadataLanguageTags,
           mediaAccountManagement: config.mediaAccountManagement,
+          mediaUserImportExplicitLinking: config.mediaUserImportExplicitLinking,
+          mediaLibraryAvailability: config.mediaLibraryAvailability,
           appleTvRemote: config.appleTvRemote,
           tvMatchCorrections: config.tvMatchCorrections,
           tvLibraryNavigation: config.tvLibraryNavigation,
           requestQuotas: config.requestQuotas,
           requesterTagging: config.requesterTagging,
           instanceAssignments: config.instanceAssignments,
+          radarrRequestDestinations: config.radarrRequestDestinations,
+          sonarrRequestDestinations: config.sonarrRequestDestinations,
           initialInstanceSetup: config.initialInstanceSetup,
           downloadsActivity: config.downloadsActivity,
           downloadsUserScope: config.downloadsUserScope,
@@ -382,6 +398,11 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
       // returns — the snapshot written on the first success fixes that.)
       if (e.response?.statusCode == 401) {
         debugPrint('Session restore rejected by server (401); clearing.');
+        try {
+          await ref.read(pushServiceProvider).invalidateAndroid();
+        } catch (_) {
+          // A native storage failure must not keep a rejected login.
+        }
         await _clearStorage();
       } else {
         debugPrint('Session restore deferred (server unreachable): $e');
@@ -410,13 +431,19 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         allowReporting: config.allowReporting,
         plexAccessRequestable: config.plexAccessRequestable,
         adminCatalogBrowsing: config.adminCatalogBrowsing,
+        metadataLanguages: config.metadataLanguages,
+        metadataLanguageTags: config.metadataLanguageTags,
         mediaAccountManagement: config.mediaAccountManagement,
+        mediaUserImportExplicitLinking: config.mediaUserImportExplicitLinking,
+        mediaLibraryAvailability: config.mediaLibraryAvailability,
         appleTvRemote: config.appleTvRemote,
         tvMatchCorrections: config.tvMatchCorrections,
         tvLibraryNavigation: config.tvLibraryNavigation,
         requestQuotas: config.requestQuotas,
         requesterTagging: config.requesterTagging,
         instanceAssignments: config.instanceAssignments,
+        radarrRequestDestinations: config.radarrRequestDestinations,
+        sonarrRequestDestinations: config.sonarrRequestDestinations,
         initialInstanceSetup: config.initialInstanceSetup,
         downloadsActivity: config.downloadsActivity,
         downloadsUserScope: config.downloadsUserScope,
@@ -486,47 +513,14 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
 
   /// Check server status (needs setup, webauthn available).
   ///
-  /// A bare address (no scheme) is probed over https first; when https is
-  /// unreachable at the transport level the probe retries over http. Returns
-  /// the status together with the URL that actually answered so callers keep
-  /// using that exact scheme. An explicit scheme is never second-guessed.
+  /// A bare address uses HTTPS. A failed TLS or network probe must not turn a
+  /// later credential exchange into plaintext HTTP; LAN servers without TLS
+  /// require an explicitly entered `http://` address.
   Future<({String serverUrl, ServerStatus status})> checkServer(
       String serverUrl) async {
-    final schemeProbe = serverUrl.trim().toLowerCase();
-    final hasScheme = schemeProbe.startsWith('http://') ||
-        schemeProbe.startsWith('https://');
     final normalizedUrl = normalizeServerUrl(serverUrl);
-    try {
-      final status = await _authService.getServerStatus(normalizedUrl);
-      return (serverUrl: normalizedUrl, status: status);
-    } on DioException catch (e) {
-      if (hasScheme || !_httpsUnreachable(e)) rethrow;
-      final httpUrl = 'http://${normalizedUrl.substring('https://'.length)}';
-      final status = await _authService.getServerStatus(httpUrl);
-      return (serverUrl: httpUrl, status: status);
-    }
-  }
-
-  /// True when the https probe failed before any HTTP exchange happened —
-  /// connection refused/timeout, a TLS handshake against a plaintext port, or
-  /// a certificate failure. An answer with any status code means https IS
-  /// available and the real error must surface instead of an http retry.
-  bool _httpsUnreachable(DioException e) {
-    switch (e.type) {
-      case DioExceptionType.connectionError:
-      case DioExceptionType.connectionTimeout:
-      case DioExceptionType.badCertificate:
-        return true;
-      case DioExceptionType.unknown:
-        // dart:io surfaces TLS/socket failures as `unknown`; match by name
-        // because dart:io types can't be imported in web-compatible code.
-        final err = e.error?.toString() ?? '';
-        return err.contains('HandshakeException') ||
-            err.contains('SocketException') ||
-            err.contains('CERTIFICATE');
-      default:
-        return false;
-    }
+    final status = await _authService.getServerStatus(normalizedUrl);
+    return (serverUrl: normalizedUrl, status: status);
   }
 
   /// Create admin account during first-run setup.
@@ -561,13 +555,19 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         allowReporting: config.allowReporting,
         plexAccessRequestable: config.plexAccessRequestable,
         adminCatalogBrowsing: config.adminCatalogBrowsing,
+        metadataLanguages: config.metadataLanguages,
+        metadataLanguageTags: config.metadataLanguageTags,
         mediaAccountManagement: config.mediaAccountManagement,
+        mediaUserImportExplicitLinking: config.mediaUserImportExplicitLinking,
+        mediaLibraryAvailability: config.mediaLibraryAvailability,
         appleTvRemote: config.appleTvRemote,
         tvMatchCorrections: config.tvMatchCorrections,
         tvLibraryNavigation: config.tvLibraryNavigation,
         requestQuotas: config.requestQuotas,
         requesterTagging: config.requesterTagging,
         instanceAssignments: config.instanceAssignments,
+        radarrRequestDestinations: config.radarrRequestDestinations,
+        sonarrRequestDestinations: config.sonarrRequestDestinations,
         initialInstanceSetup: config.initialInstanceSetup,
         downloadsActivity: config.downloadsActivity,
         downloadsUserScope: config.downloadsUserScope,
@@ -606,15 +606,18 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
       final normalized = normalizeServerUrl(server);
       if (purpose != 'login' &&
           (current.connection == null ||
-              normalizeServerUrl(current.connection!.serverUrl) != normalized)) {
-        throw StateError('Sign in to this server before linking or testing single sign-on.');
+              normalizeServerUrl(current.connection!.serverUrl) !=
+                  normalized)) {
+        throw StateError(
+            'Sign in to this server before linking or testing single sign-on.');
       }
       final identity = await ref.read(deviceIdentityProvider).resolve();
       await ref.read(oidcServiceProvider).start(normalized,
           purpose: purpose,
           invitation: invitation,
           externalOrigin: externalOrigin,
-          accessToken: purpose == 'login' ? null : current.connection?.accessToken,
+          accessToken:
+              purpose == 'login' ? null : current.connection?.accessToken,
           deviceName: identity.displayName,
           hardwareId: identity.hardwareId);
       state = AsyncData(current.copyWith(isLoading: false, clearError: true));
@@ -700,7 +703,9 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
     final service = ref.read(plexAuthServiceProvider);
     final generation = service.epoch;
     final identity = await ref.read(deviceIdentityProvider).resolve();
-    if (generation != service.epoch) throw StateError('Plex sign-in cancelled.');
+    if (generation != service.epoch) {
+      throw StateError('Plex sign-in cancelled.');
+    }
     final pending = await service.start(normalized,
         purpose: purpose,
         accessToken: current.connection?.accessToken,
@@ -759,13 +764,19 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         allowReporting: config.allowReporting,
         plexAccessRequestable: config.plexAccessRequestable,
         adminCatalogBrowsing: config.adminCatalogBrowsing,
+        metadataLanguages: config.metadataLanguages,
+        metadataLanguageTags: config.metadataLanguageTags,
         mediaAccountManagement: config.mediaAccountManagement,
+        mediaUserImportExplicitLinking: config.mediaUserImportExplicitLinking,
+        mediaLibraryAvailability: config.mediaLibraryAvailability,
         appleTvRemote: config.appleTvRemote,
         tvMatchCorrections: config.tvMatchCorrections,
         tvLibraryNavigation: config.tvLibraryNavigation,
         requestQuotas: config.requestQuotas,
         requesterTagging: config.requesterTagging,
         instanceAssignments: config.instanceAssignments,
+        radarrRequestDestinations: config.radarrRequestDestinations,
+        sonarrRequestDestinations: config.sonarrRequestDestinations,
         initialInstanceSetup: config.initialInstanceSetup,
         downloadsActivity: config.downloadsActivity,
         downloadsUserScope: config.downloadsUserScope,
@@ -823,7 +834,8 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
   /// current session intact until the browser sign-in succeeds. The old
   /// session's teardown mirrors [logout] and is best-effort — an unreachable
   /// old server never blocks the switch.
-  Future<ServerSwitchResult> switchServer(String serverUrl, String token) async {
+  Future<ServerSwitchResult> switchServer(
+      String serverUrl, String token) async {
     final oldConn = state.valueOrNull?.connection;
 
     final String normalizedUrl;
@@ -911,13 +923,19 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
       allowReporting: config.allowReporting,
       plexAccessRequestable: config.plexAccessRequestable,
       adminCatalogBrowsing: config.adminCatalogBrowsing,
+      metadataLanguages: config.metadataLanguages,
+      metadataLanguageTags: config.metadataLanguageTags,
       mediaAccountManagement: config.mediaAccountManagement,
+      mediaUserImportExplicitLinking: config.mediaUserImportExplicitLinking,
+      mediaLibraryAvailability: config.mediaLibraryAvailability,
       appleTvRemote: config.appleTvRemote,
       tvMatchCorrections: config.tvMatchCorrections,
       tvLibraryNavigation: config.tvLibraryNavigation,
       requestQuotas: config.requestQuotas,
       requesterTagging: config.requesterTagging,
       instanceAssignments: config.instanceAssignments,
+      radarrRequestDestinations: config.radarrRequestDestinations,
+      sonarrRequestDestinations: config.sonarrRequestDestinations,
       initialInstanceSetup: config.initialInstanceSetup,
       downloadsActivity: config.downloadsActivity,
       downloadsUserScope: config.downloadsUserScope,
@@ -1003,13 +1021,19 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         allowReporting: config.allowReporting,
         plexAccessRequestable: config.plexAccessRequestable,
         adminCatalogBrowsing: config.adminCatalogBrowsing,
+        metadataLanguages: config.metadataLanguages,
+        metadataLanguageTags: config.metadataLanguageTags,
         mediaAccountManagement: config.mediaAccountManagement,
+        mediaUserImportExplicitLinking: config.mediaUserImportExplicitLinking,
+        mediaLibraryAvailability: config.mediaLibraryAvailability,
         appleTvRemote: config.appleTvRemote,
         tvMatchCorrections: config.tvMatchCorrections,
         tvLibraryNavigation: config.tvLibraryNavigation,
         requestQuotas: config.requestQuotas,
         requesterTagging: config.requesterTagging,
         instanceAssignments: config.instanceAssignments,
+        radarrRequestDestinations: config.radarrRequestDestinations,
+        sonarrRequestDestinations: config.sonarrRequestDestinations,
         initialInstanceSetup: config.initialInstanceSetup,
         downloadsActivity: config.downloadsActivity,
         downloadsUserScope: config.downloadsUserScope,
@@ -1241,13 +1265,19 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         allowReporting: config.allowReporting,
         plexAccessRequestable: config.plexAccessRequestable,
         adminCatalogBrowsing: config.adminCatalogBrowsing,
+        metadataLanguages: config.metadataLanguages,
+        metadataLanguageTags: config.metadataLanguageTags,
         mediaAccountManagement: config.mediaAccountManagement,
+        mediaUserImportExplicitLinking: config.mediaUserImportExplicitLinking,
+        mediaLibraryAvailability: config.mediaLibraryAvailability,
         appleTvRemote: config.appleTvRemote,
         tvMatchCorrections: config.tvMatchCorrections,
         tvLibraryNavigation: config.tvLibraryNavigation,
         requestQuotas: config.requestQuotas,
         requesterTagging: config.requesterTagging,
         instanceAssignments: config.instanceAssignments,
+        radarrRequestDestinations: config.radarrRequestDestinations,
+        sonarrRequestDestinations: config.sonarrRequestDestinations,
         initialInstanceSetup: config.initialInstanceSetup,
         downloadsActivity: config.downloadsActivity,
         downloadsUserScope: config.downloadsUserScope,
@@ -1317,6 +1347,11 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
   /// next time APNs reports it unregistered. Push deregistration belongs to an
   /// explicit, deliberate logout (token still valid) — not to session expiry.
   Future<void> onAuthExpired() async {
+    try {
+      await ref.read(pushServiceProvider).invalidateAndroid();
+    } catch (_) {
+      // Expiry must clear the login even if native storage is unavailable.
+    }
     await _clearStorage();
     state = const AsyncData(AuthState());
   }
@@ -1424,13 +1459,20 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         'issues_enabled': conn.issuesEnabled,
         'allow_reporting': conn.allowReporting,
         'admin_catalog_browsing': conn.adminCatalogBrowsing,
+        'metadata_languages': conn.metadataLanguages,
+        'metadata_language_tags': conn.metadataLanguageTags,
         'media_account_management': conn.mediaAccountManagement,
+        'media_user_import_explicit_linking':
+            conn.mediaUserImportExplicitLinking,
+        'media_library_availability': conn.mediaLibraryAvailability,
         'apple_tv_remote': conn.appleTvRemote,
         'tv_match_corrections': conn.tvMatchCorrections,
         'tv_library_navigation': conn.tvLibraryNavigation,
         'request_quotas': conn.requestQuotas,
         'requester_tagging': conn.requesterTagging,
         'instance_assignments': conn.instanceAssignments,
+        'radarr_request_destinations': conn.radarrRequestDestinations,
+        'sonarr_request_destinations': conn.sonarrRequestDestinations,
         'initial_instance_setup': conn.initialInstanceSetup,
         'downloads_activity': conn.downloadsActivity,
         'downloads_user_scope': conn.downloadsUserScope,

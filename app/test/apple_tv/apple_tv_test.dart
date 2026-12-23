@@ -20,6 +20,20 @@ class _Service extends AppleTVService {
   final calls = <String>[];
   bool failList = false;
   bool failOpen = false;
+  bool failGrants = false;
+  @override
+  Future<Set<int>> grants(String id) async => {};
+  @override
+  Future<void> update(String id, String name, String address) async {
+    calls.add('update:$id:$name');
+  }
+
+  @override
+  Future<void> saveGrants(String id, Set<int> users) async {
+    calls.add('grants:$id:${users.single}');
+    if (failGrants) throw Exception('unavailable');
+  }
+
   @override
   Future<AppleTVList> list() async {
     calls.add('list');
@@ -51,6 +65,11 @@ class _Auth extends AuthNotifier {
   final AuthState initial;
   @override
   Future<AuthState> build() async => initial;
+  @override
+  Future<List<UserSummary>> listUsers() async => List.generate(
+      14,
+      (i) => UserSummary.fromJson(
+          {'id': i + 2, 'username': 'Viewer $i', 'role': 'user'}));
 }
 
 Future<void> _pump(WidgetTester tester, _Service service, {bool child = false,
@@ -70,6 +89,39 @@ Future<void> _pump(WidgetTester tester, _Service service, {bool child = false,
 }
 
 void main() {
+  testWidgets('TV sheet retries just the failed grants write from its own Save',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 740);
+    addTearDown(tester.view.reset);
+    final service = _Service()..failGrants = true;
+    await _pump(tester, service, admin: true, setup: true);
+    final save = find.widgetWithText(FilledButton, 'Save').hitTestable();
+    expect(save, findsNothing);
+    await tester.tap(find.text('Living room'));
+    await tester.pumpAndSettle();
+    expect(save, findsNothing);
+    await tester.enterText(find.byType(TextField).first, 'Den');
+    await tester.pumpAndSettle();
+    expect(save, findsOneWidget);
+    final first = find.text('Viewer 0');
+    await tester.ensureVisible(first);
+    await tester.tap(first);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(service.calls.where((c) => c.startsWith('update')),
+        ['update:tv-1:Den']);
+    expect(save, findsOneWidget);
+    service.failGrants = false;
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(service.calls.where((c) => c.startsWith('update')).length, 1);
+    expect(service.calls.where((c) => c.startsWith('grants')),
+        ['grants:tv-1:2', 'grants:tv-1:2']);
+    expect(save, findsNothing);
+  });
+
   test('optional config capability defaults off and survives token refresh', () {
     expect(ServerConfig.fromJson({}).appleTvRemote, isFalse);
     expect(ServerConfig.fromJson({'apple_tv_remote': true}).appleTvRemote, isTrue);

@@ -1,1 +1,7 @@
-Browse and request movies, shows, books, and music from your Cantinarr server. Admins can review requests, manage connected services, and investigate stuck downloads.
+Cantinarr 1.4.0
+
+When folder choice is enabled, you can pick an allowed folder for a new movie or series. Admins can set a default folder for each library.
+
+If a requested folder becomes unavailable, Cantinarr won't switch folders automatically. Before approving, an admin must choose an allowed replacement in the same library.
+
+When season status is available, only the requested TV seasons show Pending.

@@ -121,6 +121,21 @@ func stampTVMatch(m *TVMatch, localRevision int64) {
 	m.Revision = fmt.Sprintf("%x", sha256.Sum256(data))[:24]
 }
 
+// The provider-verified season map is already captured. Under the decision
+// transaction, fence it against administrator edits without provider I/O.
+func checkTVMatchRevision(q tvMatchQuerier, match TVMatch) error {
+	_, revision, err := configuredTVMatch(q, match.TmdbID)
+	if err != nil {
+		return err
+	}
+	expected := match.Revision
+	stampTVMatch(&match, revision)
+	if match.Revision != expected {
+		return ErrTVMatchStale
+	}
+	return nil
+}
+
 func (s *Service) tvSource(tmdbID int) (*tmdb.TVDetails, error) {
 	if tmdbID <= 0 || s.bridge == nil || s.bridge.TMDB() == nil {
 		return nil, tvMatchFailure("tv_metadata_unavailable")

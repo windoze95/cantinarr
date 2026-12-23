@@ -86,7 +86,7 @@ func (s *Service) parentRequesterTag(ctx context.Context, r *resolvedRequest, re
 		return apply, check, nil
 	}
 	native, fingerprint, e := s.registry.GetFreshChaptarrClient(r.instanceID)
-	if e != nil {
+	if e != nil || (r.narration != nil && r.narration.revision != fingerprint) {
 		return nil, nil, errRequesterTagStopped
 	}
 	native = native.WithContext(ctx)

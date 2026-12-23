@@ -7,12 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/windoze95/cantinarr-server/internal/arr"
 	"github.com/windoze95/cantinarr-server/internal/auth"
+	"github.com/windoze95/cantinarr-server/internal/chaptarr"
+	"github.com/windoze95/cantinarr-server/internal/contentnotify"
 	"github.com/windoze95/cantinarr-server/internal/discordnotify"
+	"github.com/windoze95/cantinarr-server/internal/hardcover"
+	"github.com/windoze95/cantinarr-server/internal/musicdiscovery"
 	"github.com/windoze95/cantinarr-server/internal/sonarr"
 )
 
@@ -20,6 +26,10 @@ import (
 // Channel publication is an explicit administrator-controlled disclosure, as
 // with submission alerts; a mention additionally requires this current grant.
 func (s *Service) DiscordAuthorize(ctx context.Context, userID int64, subject discordnotify.Subject) (bool, error) {
+	return s.authorizeContentRecipient(ctx, userID, subject)
+}
+
+func (s *Service) authorizeContentRecipient(ctx context.Context, userID int64, subject contentnotify.Subject) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -65,7 +75,11 @@ func (s *Service) DiscordAuthorize(ctx context.Context, userID int64, subject di
 // DiscordAvailability reads the exact saved request. The cross-library Seerr
 // ledger and the aggregate user history are intentionally unsuitable here.
 func (s *Service) DiscordAvailability(ctx context.Context, id int64, fresh bool) (discordnotify.Availability, error) {
-	out := discordnotify.Availability{Units: []discordnotify.Unit{}}
+	return s.requestContentAvailability(ctx, id, &contentAvailabilityRead{freshEpisodes: fresh})
+}
+
+func (s *Service) requestContentAvailability(ctx context.Context, id int64, read *contentAvailabilityRead) (contentnotify.Availability, error) {
+	out := contentnotify.Availability{Units: []contentnotify.Unit{}}
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
@@ -73,7 +87,7 @@ func (s *Service) DiscordAvailability(ctx context.Context, id int64, fresh bool)
 	if err != nil {
 		return out, err
 	}
-	out.Subject = discordnotify.Subject{RequestID: id, Title: r.title, MediaType: r.mediaType, TmdbID: r.tmdbID, ForeignID: r.foreignID, InstanceID: r.instanceID}
+	out.Subject = contentnotify.Subject{RequestID: id, Title: r.title, MediaType: r.mediaType, TmdbID: r.tmdbID, ForeignID: r.foreignID, InstanceID: r.instanceID}
 	if r.instanceID == "" || s.registry == nil {
 		return out, fmt.Errorf("request has no verifiable library")
 	}
@@ -99,11 +113,11 @@ func (s *Service) DiscordAvailability(ctx context.Context, id int64, fresh bool)
 		if !accepted[""] {
 			return out, nil
 		}
-		digest, known := s.movieAvailabilityDigestForInstance(r.instanceID)
-		if !known {
-			return out, fmt.Errorf("movie library could not be read")
+		available, err := s.contentMovieAvailable(r.instanceID, r.tmdbID, read)
+		if err != nil {
+			return out, err
 		}
-		if digest[r.tmdbID].HasFile {
+		if available {
 			out.Units = append(out.Units, discordnotify.Unit{Key: "movie", Label: "Ready to watch"})
 		}
 	case "tv":
@@ -120,25 +134,43 @@ func (s *Service) DiscordAvailability(ctx context.Context, id int64, fresh bool)
 			return out, nil
 		}
 		out.Baseline = repairOf > 0
-		return s.discordTVAvailability(ctx, id, r, out, fresh)
+		return s.requestTVAvailability(ctx, id, r, out, read)
 	case "book":
+		if r.narration != nil {
+			if !accepted[BookFormatAudiobook] {
+				return out, nil
+			}
+			status, err := s.liveNarration(ctx, r.userID, id, r.instanceID, r.foreignID, *r.narration)
+			if err != nil {
+				return out, err
+			}
+			if status == StatusAvailable {
+				var target int
+				if err := s.db.QueryRowContext(ctx, `SELECT book_record_id FROM request_dispatch WHERE request_id=? AND format='audiobook' AND state='complete'`, id).Scan(&target); err != nil {
+					return out, err
+				}
+				out.Units = append(out.Units, contentnotify.Unit{Key: "narration:" + r.narration.Key, Label: "Recording available: " + r.narration.Label, Format: BookFormatAudiobook, ForeignID: r.foreignID, BookID: target})
+			}
+			return out, nil
+		}
 		client, err := s.registry.GetChaptarrClient(r.instanceID)
 		if err != nil {
 			return out, err
 		}
-		projection, err := s.liveBookProjectionCached(client, r.instanceID)
+		projection, err := s.contentBookProjection(client, r.instanceID, read)
 		if err != nil {
 			return out, err
 		}
 		var live map[string]string
+		var liveID string
 		resolved := false
 		for _, format := range expandBookFormat(r.bookFormat) {
 			if !accepted[""] && !accepted[format] {
 				continue
 			}
 			state := StatusUnavailable
-			var recordID int
-			err = s.db.QueryRow(`SELECT COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0) FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id AND d.format=? WHERE r.id=?`, format, id).Scan(&recordID)
+			unitForeignID := r.foreignID
+			recordID, err := s.bookNotificationRecordID(ctx, id, format)
 			if err != nil {
 				return out, err
 			}
@@ -146,23 +178,25 @@ func (s *Service) DiscordAvailability(ctx context.Context, id int64, fresh bool)
 				state = record.Status
 				if state == StatusAvailable {
 					out.Subject.ForeignID = record.ForeignID
+					unitForeignID = record.ForeignID
 				}
 			} else {
 				if !resolved {
-					live, _, err = projection.resolveFormatsWithLookup(client, r.foreignID, nil)
+					live, liveID, err = projection.resolveFormatsWithLookup(client, r.foreignID, nil)
 					if err != nil {
 						return out, err
 					}
 					resolved = true
 				}
 				state = live[format]
+				unitForeignID = liveID
 			}
 			if state == StatusAvailable {
 				label := "eBook ready"
 				if format == BookFormatAudiobook {
 					label = "Audiobook ready"
 				}
-				out.Units = append(out.Units, discordnotify.Unit{Key: format, Label: label, Format: format})
+				out.Units = append(out.Units, discordnotify.Unit{Key: format, Label: label, Format: format, ForeignID: unitForeignID})
 			}
 		}
 	case "music":
@@ -173,7 +207,7 @@ func (s *Service) DiscordAvailability(ctx context.Context, id int64, fresh bool)
 		if err != nil {
 			return out, err
 		}
-		projection, err := s.liveMusicProjectionCached(client, r.instanceID)
+		projection, err := s.contentMusicProjection(client, r.instanceID, read)
 		if err != nil {
 			return out, err
 		}
@@ -200,7 +234,7 @@ func (s *Service) DiscordAvailability(ctx context.Context, id int64, fresh bool)
 	return out, nil
 }
 
-func (s *Service) discordTVAvailability(ctx context.Context, id int64, r *resolvedRequest, out discordnotify.Availability, fresh bool) (discordnotify.Availability, error) {
+func (s *Service) requestTVAvailability(ctx context.Context, id int64, r *resolvedRequest, out contentnotify.Availability, read *contentAvailabilityRead) (contentnotify.Availability, error) {
 	s.tvMatchMu.Lock()
 	defer s.tvMatchMu.Unlock()
 	client, err := s.registry.GetSonarrClient(r.instanceID)
@@ -255,14 +289,10 @@ func (s *Service) discordTVAvailability(ctx context.Context, id int64, r *resolv
 	}
 	// Delivery can share a brief snapshot; observation must read fresh episode
 	// state after its digest check. Recipients are rechecked after either read.
-	type snapshot struct {
-		Series   *sonarr.Series   `json:"series"`
-		Episodes []sonarr.Episode `json:"episodes"`
-	}
-	var snap snapshot
+	var snap contentTVSnapshot
 	key := "discord-tv:" + r.instanceID + ":" + strconv.Itoa(m.TVDBID)
-	cached := false
-	if s.libraryCache != nil && !fresh {
+	snap, cached := read.tv[key]
+	if !cached && s.libraryCache != nil && !read.freshEpisodes {
 		if data, ok := s.libraryCache.Get(key); ok {
 			cached = json.Unmarshal(data, &snap) == nil
 		}
@@ -283,15 +313,23 @@ func (s *Service) discordTVAvailability(ctx context.Context, id int64, r *resolv
 			s.libraryCache.Set(key, raw, 10*time.Second)
 		}
 	}
+	if read.tv == nil {
+		read.tv = map[string]contentTVSnapshot{}
+	}
+	read.tv[key] = snap
 	if snap.Series == nil {
 		return out, nil
 	}
 	if err = validateTVSeasons(selectedMapping, target.SourceSeasons, snap.Series.Seasons); err != nil {
 		return out, err
 	}
+	selectedEpisodes, err := s.requestedTVEpisodeIDs(id, target, snap.Series.ID, snap.Episodes)
+	if err != nil {
+		return out, err
+	}
 	imports := []sonarr.ImportedEpisode{}
 	for _, ep := range snap.Episodes {
-		if _, ok := scopes[ep.SeasonNumber]; ok && ep.HasFile {
+		if _, ok := scopes[ep.SeasonNumber]; ok && ep.HasFile && (selectedEpisodes == nil || selectedEpisodes[ep.ID]) {
 			imports = append(imports, sonarr.ImportedEpisode{EpisodeID: ep.ID, SeasonNumber: ep.SeasonNumber})
 		}
 	}
@@ -320,14 +358,66 @@ func (s *Service) discordTVAvailability(ctx context.Context, id int64, r *resolv
 			}
 		}
 	}
+	requested := func(ep sonarr.Episode) bool {
+		_, ok := scopes[ep.SeasonNumber]
+		return ok && ep.ID > 0 && (!target.Pilot || ep.EpisodeNumber == 1) && (selectedEpisodes == nil || selectedEpisodes[ep.ID])
+	}
+	// Count the full mapped season, including unaired episodes, so covering
+	// every requested episode does not make a partial request a whole season.
+	sizes := map[int]int{}
 	for _, ep := range snap.Episodes {
-		source, ok := scopes[ep.SeasonNumber]
-		if !ok || !ep.HasFile || ep.ID <= 0 || (target.Pilot && ep.EpisodeNumber != 1) {
+		if source, ok := scopes[ep.SeasonNumber]; ok && ep.ID > 0 {
+			sizes[source]++
+		}
+	}
+	pending := &contentnotify.PendingTVImports{SeriesID: snap.Series.ID, EpisodeIDs: map[int]bool{}}
+	for _, ep := range snap.Episodes {
+		if !requested(ep) {
 			continue
 		}
-		out.Units = append(out.Units, discordnotify.Unit{Key: fmt.Sprintf("episode:%d:%d", snap.Series.ID, ep.ID), Label: fmt.Sprintf("S%02dE%02d", source, ep.EpisodeNumber)})
+		if !ep.HasFile {
+			pending.EpisodeIDs[ep.ID] = true
+			continue
+		}
+		source := scopes[ep.SeasonNumber]
+		out.Units = append(out.Units, discordnotify.Unit{Key: fmt.Sprintf("episode:%d:%d", snap.Series.ID, ep.ID), Label: fmt.Sprintf("S%02dE%02d", source, ep.EpisodeNumber),
+			Season: source, Episode: ep.EpisodeNumber, SeasonEpisodes: sizes[source]})
+	}
+	if len(pending.EpisodeIDs) > 0 {
+		out.PendingTV = pending
 	}
 	return out, ctx.Err()
+}
+
+// DiscordDownloading holds only for a progressing download of a missing
+// episode within the verified request scope. Unidentified queue rows do not
+// prove a match, and stalled or failed items cannot hold a notification.
+func (s *Service) DiscordDownloading(ctx context.Context, snapshot contentnotify.Availability) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	pending := snapshot.PendingTV
+	if snapshot.Subject.MediaType != "tv" || pending == nil || pending.SeriesID <= 0 ||
+		len(pending.EpisodeIDs) == 0 || snapshot.Subject.InstanceID == "" || s.registry == nil {
+		return false, nil
+	}
+	client, err := s.registry.GetSonarrClient(snapshot.Subject.InstanceID)
+	if err != nil {
+		return false, err
+	}
+	queue, err := client.GetQueueDetailed()
+	if err != nil {
+		return false, err
+	}
+	for _, item := range queue {
+		if item.SeriesID != pending.SeriesID || !pending.EpisodeIDs[item.EpisodeID] {
+			continue
+		}
+		if d := item.QueueObservation().Diagnosis; d.Severity == arr.SeverityOK || d.Problem == arr.ProblemWaitingToImport {
+			return true, ctx.Err()
+		}
+	}
+	return false, ctx.Err()
 }
 
 // discordTVMatchError treats a paused TV match as an administrator's decision,
@@ -415,10 +505,33 @@ func (s *Service) wakeDiscordAvailability() {
 	}
 }
 
-// DiscordPoster reuses the bounded metadata lookup. Only TMDB CDN artwork is
-// handed to Discord; private arr URLs and credentials are never exposed.
-func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subject) string {
-	if ctx.Err() != nil || (subject.MediaType != "movie" && subject.MediaType != "tv") {
+// bookNotificationRecordID prefers the saved per-format delivery. Older
+// requests only have a single record, so callers still verify its format.
+func (s *Service) bookNotificationRecordID(ctx context.Context, requestID int64, format string) (int, error) {
+	var id int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(NULLIF(d.book_record_id, 0), r.book_record_id, 0)
+		FROM request_log r
+		LEFT JOIN request_dispatch d ON d.request_id = r.id AND d.format = ?
+		WHERE r.id = ?`, format, requestID).Scan(&id)
+	return id, err
+}
+
+// DiscordPoster supplies optional artwork to Discord, Telegram, and webhooks.
+// Availability uses verified units; other events use the displayed book format.
+// For music, delivery first matches the queued, saved, and live release-group
+// identities after filtering recipients.
+func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subject, units []discordnotify.Unit, requestIDs []int64, bookFormat string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	if subject.MediaType == "book" {
+		return s.bookPoster(ctx, subject, units, requestIDs, bookFormat)
+	}
+	if subject.MediaType == "music" && len(units) == 1 && units[0].Key == "album" {
+		return s.musicPoster(ctx, subject)
+	}
+	if subject.MediaType != "movie" && subject.MediaType != "tv" {
 		return ""
 	}
 	items := []PendingRequest{{MediaType: subject.MediaType, TmdbID: subject.TmdbID}}
@@ -428,4 +541,111 @@ func (s *Service) DiscordPoster(ctx context.Context, subject discordnotify.Subje
 		return ""
 	}
 	return "https://image.tmdb.org/t/p/w500" + path
+}
+
+func (s *Service) musicPoster(ctx context.Context, subject discordnotify.Subject) string {
+	cover := musicdiscovery.ReleaseGroupArtworkURL(subject.ForeignID)
+	if cover == "" || s.MusicCatalog == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, posterLookupBudget)
+	defer cancel()
+
+	var library string
+	if err := s.db.QueryRowContext(ctx, `SELECT url FROM service_instances WHERE id=? AND service_type='lidarr'`, subject.InstanceID).Scan(&library); err != nil {
+		return ""
+	}
+	u, err := url.Parse(cover)
+	if err != nil || coverUsesLibraryHost(u.Hostname(), library) {
+		return ""
+	}
+	image, err := s.MusicCatalog.Artwork(ctx, subject.ForeignID)
+	if err != nil || ctx.Err() != nil || len(image) == 0 {
+		return ""
+	}
+	return cover
+}
+
+func (s *Service) bookPoster(ctx context.Context, subject discordnotify.Subject, units []discordnotify.Unit, requestIDs []int64, bookFormat string) string {
+	if s.registry == nil {
+		return ""
+	}
+	if len(requestIDs) == 0 {
+		requestIDs = []int64{subject.RequestID}
+	}
+	if len(units) == 0 {
+		for _, format := range expandBookFormat(bookFormat) {
+			units = append(units, discordnotify.Unit{Format: format})
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, posterLookupBudget)
+	defer cancel()
+	var library string
+	if err := s.db.QueryRowContext(ctx, `SELECT url FROM service_instances WHERE id=?`, subject.InstanceID).Scan(&library); err != nil {
+		return ""
+	}
+	client, err := s.registry.GetChaptarrClient(subject.InstanceID)
+	if err != nil {
+		return ""
+	}
+
+	// A legacy record may match a later unit, even if it did not match the first.
+	books := make(map[int]*chaptarr.Book)
+	for _, unit := range units {
+		var records []int
+		if unit.BookID > 0 {
+			records = []int{unit.BookID}
+		} else {
+			for _, id := range requestIDs {
+				if recordID, err := s.bookNotificationRecordID(ctx, id, unit.Format); err == nil && recordID > 0 {
+					records = append(records, recordID)
+				}
+			}
+		}
+		for _, id := range records {
+			book, found := books[id]
+			if !found {
+				book, err = client.GetBookContext(ctx, id)
+				if err != nil {
+					book = nil
+				}
+				books[id] = book
+			}
+			if book == nil || recordFormat(*book) != unit.Format {
+				continue
+			}
+			for _, img := range book.Images {
+				if cover := publicCoverURL(img.RemoteURL, library); cover != "" {
+					return cover
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// A URL from Chaptarr metadata is not necessarily public. Only known cover
+// CDN hosts may be passed to external destinations; unrecognized art is optional.
+func publicCoverURL(raw, library string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Port() != "" ||
+		u.Path == "" || u.Path == "/" {
+		return ""
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	switch host {
+	case hardcover.CoverAssetHost, "m.media-amazon.com", "images-na.ssl-images-amazon.com":
+	default:
+		return ""
+	}
+	if coverUsesLibraryHost(host, library) {
+		return ""
+	}
+	return raw
+}
+
+func coverUsesLibraryHost(host, library string) bool {
+	origin, err := url.Parse(library)
+	return err == nil && strings.TrimSuffix(strings.ToLower(origin.Hostname()), ".") == host
 }

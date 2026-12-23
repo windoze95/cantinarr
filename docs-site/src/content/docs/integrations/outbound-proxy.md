@@ -17,7 +17,7 @@ Use **Test**. The test requests TMDB's configuration through the proposed proxy.
 
 ## Which traffic uses it
 
-Internet-bound services include metadata providers, hosted AI providers, plex.tv, the GitHub release check, and the push relay. The in-app proxy setting applies to this traffic without a bypass list.
+Internet-bound services include metadata providers, hosted AI providers, plex.tv, the GitHub release check, the push relay, and the Telegram Bot API. The in-app proxy setting applies to this traffic without a bypass list.
 
 Library managers, download clients, media-server instances, monitoring instances, and the default Local AI connection use direct transport. Standard `HTTP_PROXY` settings do not force these internal connections through a proxy.
 
@@ -28,6 +28,8 @@ The distinction is based on the service's purpose, not a guess about whether its
 A Local AI endpoint can opt into external proxy routing with **Route through the outbound proxy**. Use that when an admin-entered endpoint is an internet-hosted model service.
 
 An external OIDC provider has its own **Use outbound proxy** choice. It covers discovery, key retrieval, token exchange, and UserInfo. It starts off so self-hosted identity providers remain directly reachable.
+
+Notification webhooks connect directly by default. For an internet receiver, choose **Route through the outbound proxy** in **Settings > Notifications > Webhooks**.
 
 ## Environment variables
 

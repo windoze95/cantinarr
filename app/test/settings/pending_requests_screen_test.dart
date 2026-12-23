@@ -21,8 +21,95 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../support/destination_evidence.dart';
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('unavailable A requires explicit B, even with one alternative',
+      (tester) async {
+    if (destinationEvidenceEnabled) {
+      tester.view.physicalSize = const Size(440, 820);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+    }
+    final adapter = _ApprovalsAdapter(pending: const [
+      {
+        'id': 7,
+        'username': 'Alex',
+        'media_type': 'movie',
+        'title': 'Fixture Movie',
+        'instance_id': 'radarr-hd',
+        'instance_name': 'Movies HD',
+        'original_destination': {'label': 'Family', 'path': '/fixture/family'},
+      },
+    ], destinationReview: const {
+      'request_destinations': true,
+      'destination_applicable': true,
+      'destination_instance_id': 'radarr-hd',
+      'destination_revision': 'review-b',
+      'destination_blocker': 'The saved destination is unavailable.',
+      'original_destination': {'label': 'Family', 'available': false},
+      'destinations': [{'key': 'b', 'label': 'Archive'}],
+    });
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+      ..httpClientAdapter = adapter;
+    await loadDestinationEvidenceFont(tester);
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(_DestinationAuthNotifier.new),
+      backendClientProvider.overrideWithValue(dio),
+      realtimeEventsProvider.overrideWithValue(const Stream<WsEvent>.empty()),
+    ], child: destinationEvidenceFrame(MaterialApp(
+      theme: destinationEvidenceTheme(),
+      debugShowCheckedModeBanner: false,
+      home: const PendingRequestsScreen(),
+    ))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.check_circle_outline));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Family'), findsWidgets);
+    final approve = find.widgetWithText(ElevatedButton, 'Approve');
+    expect(tester.widget<ElevatedButton>(approve).onPressed, isNull);
+    expect(adapter.approvalBodies, isEmpty);
+    await captureDestinationEvidence(tester, '08-pending-unavailable-a');
+    await tester.tap(find.text('Keep requested'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Archive').last);
+    await tester.pumpAndSettle();
+    await captureDestinationEvidence(tester, '09-pending-explicit-b');
+    adapter.approvalStatusCode = 409;
+    adapter.approvalResponse = const {'code': 'destination_changed'};
+    await tester.tap(approve);
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.single, {
+      'destination_key': 'b',
+      'destination_revision': 'review-b',
+    });
+    adapter.destinationReview = {...adapter.destinationReview,
+      'destination_revision': 'review-b-refreshed'};
+    adapter.destinationReviewStatus = 403;
+    await tester.tap(find.text('Reload options'));
+    await tester.pumpAndSettle();
+    expect(find.text('Could not verify the destinations for the original requester.'),
+        findsOneWidget);
+    expect(tester.widget<ElevatedButton>(approve).onPressed, isNull);
+    expect(adapter.approvalBodies, hasLength(1));
+    adapter.destinationReviewStatus = 200;
+    await tester.tap(find.widgetWithText(TextButton, 'Reload options'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<ElevatedButton>(approve).onPressed, isNull);
+    await tester.tap(find.text('Keep requested'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Archive').last);
+    await tester.pumpAndSettle();
+    adapter.approvalStatusCode = 200;
+    await tester.tap(approve);
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.last, {
+      'destination_key': 'b',
+      'destination_revision': 'review-b-refreshed',
+    });
+  });
 
   testWidgets('History stays available when the approval queue is empty', (tester) async {
     final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
@@ -42,6 +129,42 @@ void main() {
     await tester.tap(find.text('History'));
     await tester.pumpAndSettle();
     expect(find.text('History destination'), findsOneWidget);
+  });
+
+  testWidgets('approval reviews the saved missing episode scope without broadening seasons', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final adapter = _ApprovalsAdapter(pending: [
+      {'id': 7, 'username': 'reader', 'media_type': 'tv', 'title': 'Saved series',
+        'season_scope': '[1]', 'request_mode': 'missing', 'source_seasons': [1],
+        'request_scope': {
+          'missing_episodes': [for (final n in [2, 4, 5]) {'tmdb_id': n, 'season_number': 1, 'episode_number': n}],
+          'initially_satisfied_episodes': [{'tmdb_id': 1, 'season_number': 1, 'episode_number': 1}],
+        },
+        'availability': {'status': 'available'},
+      },
+    ]);
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))..httpClientAdapter = adapter;
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(_FakeAuthNotifier.new),
+      backendClientProvider.overrideWithValue(dio),
+      realtimeEventsProvider.overrideWithValue(const Stream<WsEvent>.empty()),
+    ], child: const MaterialApp(home: PendingRequestsScreen())));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.check_circle_outline));
+    await tester.pumpAndSettle();
+    expect(find.text('Missing when requested: 3 episodes'), findsOneWidget);
+    expect(find.text('Season 1: episodes 2, 4-5'), findsOneWidget);
+    expect(find.text('Already available and excluded: 1 episode'), findsOneWidget);
+    expect(find.text('Season 1: episodes 1'), findsOneWidget);
+    expect(find.byType(DropdownButtonFormField<String>), findsNothing);
+    expect(find.byType(DropdownButtonFormField<int?>), findsOneWidget);
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Approve'));
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.single, isNot(contains('season_scope')));
+    expect(tester.takeException(), isNull);
   });
 
   test('blank requester names use safe, trimmed approval copy', () {
@@ -111,6 +234,8 @@ void main() {
         'title': 'House of the Dragon',
         'poster_path': '/hotd.jpg',
         'season_scope': 'latest',
+        'request_mode': 'library_copy',
+        'source_seasons': [2, 3],
       },
     ]);
     final container = ProviderContainer(
@@ -148,6 +273,16 @@ void main() {
     // The server sends a bare TMDB path; the row composes a thumbnail-width URL.
     final image = tester.widget<CachedImage>(find.byType(CachedImage));
     expect(image.url, 'https://image.tmdb.org/t/p/w185/hotd.jpg');
+
+    expect(find.text('Request in library'), findsOneWidget);
+    expect(find.text('Selected seasons: 2, 3'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.check_circle_outline));
+    await tester.pumpAndSettle();
+    final dialog = find.byType(AlertDialog);
+    expect(find.descendant(of: dialog, matching: find.text('Request in library')), findsOneWidget);
+    expect(find.descendant(of: dialog, matching: find.text('Selected seasons: 2, 3')), findsOneWidget);
+    Navigator.of(tester.element(dialog)).pop();
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('House of the Dragon'));
     await tester.pumpAndSettle();
@@ -197,6 +332,103 @@ void main() {
     expect(find.byTooltip('Approve'), findsNothing);
     expect(adapter.approvalBodies, isEmpty);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a revoked movie profile needs attention until retry restores approval',
+      (tester) async {
+    final row = <String, dynamic>{
+      'id': 7,
+      'media_type': 'movie',
+      'title': 'Selected movie',
+      'movie_profile_restricted': true,
+      'quality_profile_id': 8,
+      'delivery': [
+        {'state': 'attention', 'code': 'movie_profile_unavailable'}
+      ],
+    };
+    final adapter = _ApprovalsAdapter(pending: [row]);
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(_FakeAuthNotifier.new),
+      backendClientProvider.overrideWithValue(
+          Dio(BaseOptions(baseUrl: 'http://localhost'))
+            ..httpClientAdapter = adapter),
+      realtimeEventsProvider.overrideWithValue(const Stream<WsEvent>.empty()),
+    ], child: const MaterialApp(home: PendingRequestsScreen())));
+    await tester.pumpAndSettle();
+    expect(find.text('Needs attention'), findsOneWidget);
+    expect(find.textContaining('The saved movie quality profile'), findsOneWidget);
+    expect(find.byTooltip('Approve'), findsNothing);
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(adapter.deliveryActions.single, {'action': 'retry'});
+    expect(find.text('Needs attention'), findsOneWidget);
+    expect(adapter.approvalBodies, isEmpty);
+
+    // The server still requires a separate approval after the profile returns.
+    row['delivery'] = [{'state': 'approval'}];
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(find.text('Needs attention'), findsNothing);
+    await tester.tap(find.byTooltip('Approve'));
+    await tester.pumpAndSettle();
+    expect(find.text('This request will use the saved movie quality profile.'),
+        findsOneWidget);
+    expect(find.byType(DropdownButtonFormField<int?>), findsNothing);
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Approve'));
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.single, isEmpty);
+  });
+
+  testWidgets('approval of a removed Missing TV profile shows attention and retries',
+      (tester) async {
+    final row = <String, dynamic>{
+      'id': 7,
+      'media_type': 'tv',
+      'title': 'Saved series',
+      'instance_name': 'TV HD',
+      'season_scope': '[1]',
+      'request_mode': 'missing',
+      'source_seasons': [1],
+      'tv_profile_restricted': true,
+      'quality_profile_id': 8,
+      'delivery': [{'state': 'approval'}],
+    };
+    const blocked = [
+      {'state': 'attention', 'code': 'tv_profile_unavailable'}
+    ];
+    final adapter = _ApprovalsAdapter(pending: [row],
+        approvalResponse: const {'status': 'pending', 'delivery': blocked});
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(_FakeAuthNotifier.new),
+      backendClientProvider.overrideWithValue(
+          Dio(BaseOptions(baseUrl: 'http://localhost'))
+            ..httpClientAdapter = adapter),
+      realtimeEventsProvider.overrideWithValue(const Stream<WsEvent>.empty()),
+    ], child: const MaterialApp(home: PendingRequestsScreen())));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Approve'));
+    await tester.pumpAndSettle();
+    expect(find.text('This request will use the saved TV quality profile.'),
+        findsOneWidget);
+    expect(find.byType(DropdownButtonFormField<int?>), findsNothing);
+    row['delivery'] = blocked;
+    await tester.tap(find.widgetWithText(ElevatedButton, 'Approve'));
+    await tester.pumpAndSettle();
+    expect(adapter.approvalBodies.single, isEmpty);
+    expect(find.text('Needs attention'), findsOneWidget);
+    expect(find.byTooltip('Approve'), findsNothing);
+
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(adapter.deliveryActions.single, {'action': 'retry'});
+    expect(find.text('Needs attention'), findsOneWidget);
+
+    row['delivery'] = [{'state': 'approval'}];
+    await tester.tap(find.byTooltip('Try again'));
+    await tester.pumpAndSettle();
+    expect(find.text('Needs attention'), findsNothing);
+    expect(find.byTooltip('Approve'), findsOneWidget);
+    expect(adapter.approvalBodies, hasLength(1));
   });
 
   testWidgets('saved delivery shows its actual blocker without a waiting claim',
@@ -935,13 +1167,29 @@ class _FakeAuthNotifier extends AuthNotifier {
       );
 }
 
+class _DestinationAuthNotifier extends _FakeAuthNotifier {
+  @override
+  Future<AuthState> build() async => const AuthState(
+        connection: BackendConnection(
+          serverUrl: 'http://localhost',
+          accessToken: 'access',
+          refreshToken: 'refresh',
+          radarrRequestDestinations: true,
+        ),
+        user: UserProfile(id: 1, username: 'admin', role: 'admin'),
+      );
+}
+
 class _ApprovalsAdapter implements HttpClientAdapter {
   final int deliveryStatusCode;
   final List<Map<String, dynamic>> pending;
   final List<Map<String, dynamic>> delivery;
   Map<String, dynamic> approvalResponse;
-  final int approvalStatusCode;
+  int approvalStatusCode;
   final List<Map<String, dynamic>> approvalBodies = [];
+  Map<String, dynamic> destinationReview;
+  int destinationReviewStatus = 200;
+  final List<Map<String, dynamic>> deliveryActions = [];
 
   /// Rows the server is retrying itself, and the status it answers the waiting
   /// endpoint with. 404 stands in for a server that predates the endpoint.
@@ -958,6 +1206,7 @@ class _ApprovalsAdapter implements HttpClientAdapter {
     this.delivery = const [],
     this.approvalResponse = const {},
     this.approvalStatusCode = 200,
+    this.destinationReview = const {},
     this.waiting = const [],
     this.waitingStatusCode = 200,
   });
@@ -968,6 +1217,10 @@ class _ApprovalsAdapter implements HttpClientAdapter {
     Stream<Uint8List>? requestStream,
     Future<void>? cancelFuture,
   ) async {
+    if (options.method == 'POST' && options.uri.path == '/api/requests/7/delivery') {
+      final bytes = await requestStream!.expand((chunk) => chunk).toList();
+      deliveryActions.add(jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>);
+    }
     if (options.method == 'POST' &&
         options.uri.path == '/api/admin/requests/7/approve') {
       final bytes = <int>[];
@@ -1001,6 +1254,7 @@ class _ApprovalsAdapter implements HttpClientAdapter {
       '/api/admin/requests/waiting' =>
         waitingStatusCode == 200 ? waiting : const <String, dynamic>{},
       '/api/admin/requests/7/approve' => approvalResponse,
+      '/api/admin/requests/7/destinations' => destinationReview,
       '/api/admin/request-settings' => {
           'settings': const <String, dynamic>{},
           'radarr_profiles': const <dynamic>[],
@@ -1011,6 +1265,7 @@ class _ApprovalsAdapter implements HttpClientAdapter {
     final statusCode = switch (options.uri.path) {
       '/api/requests/delivery-status' => deliveryStatusCode,
       '/api/admin/requests/7/approve' => approvalStatusCode,
+      '/api/admin/requests/7/destinations' => destinationReviewStatus,
       '/api/admin/requests/waiting' => waitingStatusCode,
       _ => 200,
     };

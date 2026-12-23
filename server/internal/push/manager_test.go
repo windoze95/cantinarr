@@ -204,7 +204,7 @@ func TestManagerExplicitKeySkipsEnrollmentAndAuthenticatesSend(t *testing.T) {
 	if client.apiKey != "pgk_explicit" {
 		t.Errorf("client key = %q, want pgk_explicit", client.apiKey)
 	}
-	resp, err := client.Send(context.Background(), []int64{42}, "Test", "Body", map[string]any{"type": "test"})
+	resp, err := client.Send(context.Background(), []string{"device"}, "Test", "Body", map[string]any{"type": "test"})
 	if err != nil {
 		t.Fatalf("send with explicit key: %v", err)
 	}
@@ -301,6 +301,9 @@ func TestManagerEnsureReconcilesStoredTokens(t *testing.T) {
 	seedDeviceToken(t, database, 2, "dev-b", "tok-b")
 
 	mgr := NewManager(database, cipher, url, "pgk_explicit", "", "Cantinarr", nil)
+	if err := mgr.MigrateLegacyBindings(); err != nil {
+		t.Fatal(err)
+	}
 	if mgr.Ensure(context.Background()) == nil {
 		t.Fatal("Ensure returned nil")
 	}
@@ -309,8 +312,8 @@ func TestManagerEnsureReconcilesStoredTokens(t *testing.T) {
 	for _, id := range g.registeredIDs() {
 		got[id] = true
 	}
-	if len(got) != 2 || !got["dev-a"] || !got["dev-b"] {
-		t.Errorf("reconciled device ids = %v, want dev-a and dev-b", g.registeredIDs())
+	if len(got) != 2 || got["dev-a"] || got["dev-b"] {
+		t.Errorf("reconciled device ids = %v, want two generation-specific IDs", g.registeredIDs())
 	}
 }
 
@@ -403,6 +406,9 @@ func TestManagerReenrollsWhenStoredKeyRefused(t *testing.T) {
 	g.acceptKeys("pgk_stale", "pgk_enrolled")
 	mgr := NewManager(database, cipher, url, "", "", "Cantinarr", nil)
 	mgr.retryInterval = 10 * time.Millisecond
+	if err := mgr.MigrateLegacyBindings(); err != nil {
+		t.Fatal(err)
+	}
 	stale := mgr.Ensure(context.Background())
 	if stale == nil || stale.apiKey != "pgk_stale" {
 		t.Fatalf("Ensure = %+v, want a client carrying pgk_stale", stale)
@@ -439,7 +445,8 @@ func TestManagerReenrollsWhenStoredKeyRefused(t *testing.T) {
 		for _, id := range g.registeredIDsWith("pgk_enrolled") {
 			got[id] = true
 		}
-		return got["dev-a"] && got["dev-b"]
+		prior := g.registeredIDsWith("pgk_stale")
+		return len(prior) == 2 && len(got) == 2 && got[prior[0]] && got[prior[1]]
 	})
 	// The refused send still counts toward the delivery-health run: the
 	// notification it carried is gone whatever happens next.
@@ -466,6 +473,7 @@ func TestManagerExplicitKeyRefusedNeverReenrolls(t *testing.T) {
 	}
 	g, url := newMockGatewayServer(t)
 	g.acceptKeys("pgk_enrolled") // the operator's key is not one the gateway knows
+	seedAudienceDevices(t, database)
 
 	mgr := NewManager(database, testCipher(t), url, "pgk_explicit", "", "Cantinarr", nil)
 	mgr.retryInterval = 10 * time.Millisecond
@@ -560,6 +568,7 @@ func TestManagerReenrollBacksOff(t *testing.T) {
 	}
 
 	// The gateway loses the tenant and, for now, refuses new enrollments too.
+	seedAudienceDevices(t, database)
 	g.acceptKeys("pgk_enrolled")
 	g.setEnrollFails(true)
 	ctx, cancel := context.WithCancel(context.Background())

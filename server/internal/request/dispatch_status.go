@@ -69,6 +69,7 @@ func (s *Service) overlayDeliveryTruth(userID int64, mediaType, foreignID string
 			out.CanonicalForeignID = canonicalID
 		}
 		known = true
+		out.NarrationBookID = projection.NarrationSources[foreignID]
 		out.StatusUnknownReason = ""
 		if out.BookFormats == nil {
 			out.BookFormats = map[string]string{}

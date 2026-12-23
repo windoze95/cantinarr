@@ -1,6 +1,8 @@
+import '../../media_availability/data/request_episode_scope.dart';
 import 'package:dio/dio.dart';
 
 import '../../request/data/request_service.dart';
+import '../../request/data/request_destination.dart';
 
 class RequesterTagReceipt {
   final String username;
@@ -60,6 +62,8 @@ class HistoryRequester {
 }
 
 class RequestHistoryItem {
+  final DestinationChoice? originalDestination;
+  final DestinationChoice? effectiveDestination;
   final int id;
   final int tmdbId;
   final String foreignId;
@@ -70,6 +74,9 @@ class RequestHistoryItem {
   final String instanceId;
   final String instanceName;
   final String seasonScope;
+  final String requestMode;
+  final List<int> sourceSeasons;
+  final RequestEpisodeScope? requestScope;
   final String bookFormat;
   final String decision;
   final String decidedBy;
@@ -80,7 +87,9 @@ class RequestHistoryItem {
   final RequesterTagStatus? requesterTagging;
 
   RequestHistoryItem.fromJson(Map<String, dynamic> json)
-      : id = json['id'] as int,
+      : originalDestination = DestinationChoice.optional(json['original_destination']),
+        effectiveDestination = DestinationChoice.optional(json['effective_destination']),
+        id = json['id'] as int,
         tmdbId = json['tmdb_id'] as int? ?? 0,
         foreignId = json['foreign_id'] as String? ?? '',
         catalogProvider = json['catalog_provider'] as String? ?? '',
@@ -90,6 +99,10 @@ class RequestHistoryItem {
         instanceId = json['instance_id'] as String? ?? '',
         instanceName = json['instance_name'] as String? ?? '',
         seasonScope = json['season_scope'] as String? ?? '',
+        requestMode = json['request_mode'] as String? ?? '',
+        requestScope = json['request_scope'] is Map
+            ? RequestEpisodeScope.fromJson(Map<String, dynamic>.from(json['request_scope'] as Map)) : null,
+        sourceSeasons = [for (final n in (json['source_seasons'] as List?) ?? const []) (n as num).toInt()],
         bookFormat = json['book_format'] as String? ?? '',
         decision = json['decision'] as String? ?? 'unknown',
         decidedBy = (json['decided_by'] as String? ?? '').trim(),
@@ -104,7 +117,9 @@ class RequestHistoryItem {
             : null;
 
   RequestHistoryItem.withTagging(RequestHistoryItem item, RequesterTagStatus tagging)
-      : id = item.id,
+      : originalDestination = item.originalDestination,
+        effectiveDestination = item.effectiveDestination,
+        id = item.id,
         tmdbId = item.tmdbId,
         foreignId = item.foreignId,
         catalogProvider = item.catalogProvider,
@@ -114,6 +129,9 @@ class RequestHistoryItem {
         instanceId = item.instanceId,
         instanceName = item.instanceName,
         seasonScope = item.seasonScope,
+        requestMode = item.requestMode,
+        requestScope = item.requestScope,
+        sourceSeasons = item.sourceSeasons,
         bookFormat = item.bookFormat,
         decision = item.decision,
         decidedBy = item.decidedBy,

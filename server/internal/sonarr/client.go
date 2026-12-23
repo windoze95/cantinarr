@@ -25,10 +25,52 @@ import (
 // rather than diagnose one.
 var ErrCustomFormatsNotFound = errors.New("sonarr: the custom format endpoint returned 404")
 
+const maxJSONResponseBytes int64 = 32 << 20
+
+var errResponseTooLarge = errors.New("sonarr response exceeds 32 MiB")
+
+// decodeResponse bounds decoded arr data even when the upstream response is
+// chunked or decompressed by the transport and has no Content-Length.
+func decodeResponse(resp *http.Response, out any) error {
+	return decodeBoundedResponse(resp, out, maxJSONResponseBytes)
+}
+
+func decodeBoundedResponse(resp *http.Response, out any, maxBytes int64) error {
+	if resp.ContentLength > maxBytes {
+		return errResponseTooLarge
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: maxBytes + 1}
+	err := json.NewDecoder(limited).Decode(out)
+	if limited.N == 0 {
+		return errResponseTooLarge
+	}
+	return err
+}
+
+func decodeSingleResponse(resp *http.Response, out any) error {
+	if resp.ContentLength > maxJSONResponseBytes {
+		return errResponseTooLarge
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: maxJSONResponseBytes + 1}
+	decoder := json.NewDecoder(limited)
+	if err := decoder.Decode(out); err != nil {
+		return err
+	}
+	err := decoder.Decode(new(json.RawMessage))
+	if limited.N == 0 {
+		return errResponseTooLarge
+	}
+	if err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
 type Client struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
+	baseURL        string
+	apiKey         string
+	httpClient     *http.Client
+	seriesLocation *SeriesLocation
 }
 
 func NewClient(baseURL, apiKey string) *Client {
@@ -57,25 +99,41 @@ type mutationGuard struct {
 	check func() error
 }
 
+// Keep local guard decisions distinguishable from upstream transport errors.
+type mutationGuardError struct{ cause error }
+
+func (e *mutationGuardError) Error() string { return e.cause.Error() }
+func (e *mutationGuardError) Unwrap() error { return e.cause }
+
+// IsMutationBlocked reports that a local guard rejected a write before it
+// reached Sonarr. A failed upstream response cannot prove this.
+func IsMutationBlocked(err error) bool {
+	var guard *mutationGuardError
+	return errors.As(err, &guard)
+}
+
 func (g mutationGuard) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if err := g.check(); err != nil {
-			return nil, err
+			return nil, &mutationGuardError{cause: err}
 		}
 	}
 	return g.base.RoundTrip(r)
 }
 
 type Series struct {
-	ID         int           `json:"id"`
-	Title      string        `json:"title"`
-	TvdbID     int           `json:"tvdbId"`
-	TmdbID     int           `json:"tmdbId"`
-	Year       int           `json:"year"`
-	Overview   string        `json:"overview,omitempty"`
-	FirstAired string        `json:"firstAired,omitempty"`
-	ImdbID     string        `json:"imdbId,omitempty"`
-	Images     []SeriesImage `json:"images,omitempty"`
+	ID               int           `json:"id"`
+	Title            string        `json:"title"`
+	TvdbID           int           `json:"tvdbId"`
+	QualityProfileID int           `json:"qualityProfileId"`
+	TmdbID           int           `json:"tmdbId"`
+	Certification    string        `json:"certification"`
+	Genres           []string      `json:"genres"`
+	Year             int           `json:"year"`
+	Overview         string        `json:"overview,omitempty"`
+	FirstAired       string        `json:"firstAired,omitempty"`
+	ImdbID           string        `json:"imdbId,omitempty"`
+	Images           []SeriesImage `json:"images,omitempty"`
 	// Sonarr clears addOptions only after its initial refresh and post-add
 	// monitoring have finished. Episode-only corrections wait for that fence.
 	AddOptions json.RawMessage `json:"addOptions"`
@@ -174,11 +232,12 @@ type AddSeriesRequest struct {
 }
 
 type QueueItem struct {
-	SeriesID int     `json:"seriesId"`
-	Title    string  `json:"title"`
-	Status   string  `json:"status"`
-	Sizeleft float64 `json:"sizeleft"`
-	Size     float64 `json:"size"`
+	SeriesID  int     `json:"seriesId"`
+	EpisodeID int     `json:"episodeId"`
+	Title     string  `json:"title"`
+	Status    string  `json:"status"`
+	Sizeleft  float64 `json:"sizeleft"`
+	Size      float64 `json:"size"`
 }
 
 // do executes a request with an optional JSON body, fails on non-2xx status,
@@ -207,6 +266,10 @@ func (c *Client) doWith(client *http.Client, method, path string, body, out any)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		var guard *mutationGuardError
+		if errors.As(err, &guard) {
+			return guard
+		}
 		// Transport errors embed the full request URL (and DNS failures repeat
 		// the hostname). These errors surface beyond admins — e.g. in request
 		// failures — so summarize them host-free like the status branch below.
@@ -219,7 +282,7 @@ func (c *Client) doWith(client *http.Client, method, path string, body, out any)
 		return fmt.Errorf("sonarr %s %s returned status %d", method, requestPath, resp.StatusCode)
 	}
 	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		if err := decodeResponse(resp, out); err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}
 	}
@@ -281,23 +344,54 @@ func (c *Client) LookupByTitle(title string) ([]LookupResult, error) {
 }
 
 func (c *Client) GetSeries(id int) (*Series, error) {
-	resp, err := c.doRequest("GET", fmt.Sprintf("/api/v3/series/%d", id))
+	return c.GetSeriesContext(context.Background(), id)
+}
+
+// GetSeriesContext bounds optional presentation reads to the caller's lifetime.
+func (c *Client) GetSeriesContext(ctx context.Context, id int) (*Series, error) {
+	resp, err := c.doRequestContext(ctx, "GET", fmt.Sprintf("/api/v3/series/%d", id))
 	if err != nil {
 		return nil, fmt.Errorf("sonarr get series: %w", err)
 	}
 	defer resp.Body.Close()
 
 	var series Series
-	if err := json.NewDecoder(resp.Body).Decode(&series); err != nil {
+	if err := decodeResponse(resp, &series); err != nil {
 		return nil, fmt.Errorf("decode sonarr series: %w", err)
 	}
 	return &series, nil
 }
 
 func (c *Client) GetSeriesByTVDB(tvdbID int) (*Series, error) {
-	var series []Series
-	if err := c.do("GET", fmt.Sprintf("/api/v3/series?tvdbId=%d", tvdbID), nil, &series); err != nil {
+	series, err := c.GetSeriesLocationByTVDB(tvdbID)
+	if series == nil || err != nil {
 		return nil, err
+	}
+	return &series.Series, nil
+}
+
+// SeriesLocation is only used by the server when verifying or preserving a
+// title's filesystem location. The general series projection omits its path.
+type SeriesLocation struct {
+	Series
+	Path string `json:"path"`
+}
+
+func (c *Client) GetSeriesLocationByTVDB(tvdbID int) (*SeriesLocation, error) {
+	resp, err := c.doRequest("GET", fmt.Sprintf("/api/v3/series?tvdbId=%d", tvdbID))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("sonarr GET /api/v3/series returned status %d", resp.StatusCode)
+	}
+	var series []SeriesLocation
+	if err := decodeSingleResponse(resp, &series); err != nil {
+		return nil, err
+	}
+	if series == nil {
+		return nil, fmt.Errorf("library did not return a series list")
 	}
 	if len(series) == 0 {
 		return nil, nil
@@ -316,7 +410,7 @@ func (c *Client) GetQualityProfiles() ([]QualityProfile, error) {
 	defer resp.Body.Close()
 
 	var profiles []QualityProfile
-	if err := json.NewDecoder(resp.Body).Decode(&profiles); err != nil {
+	if err := decodeResponse(resp, &profiles); err != nil {
 		return nil, fmt.Errorf("decode quality profiles: %w", err)
 	}
 	return profiles, nil
@@ -340,7 +434,7 @@ func (c *Client) GetQualityProfilesRawContext(ctx context.Context) ([]json.RawMe
 		return nil, fmt.Errorf("sonarr GET /api/v3/qualityprofile returned status %d", resp.StatusCode)
 	}
 	var profiles []json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&profiles); err != nil {
+	if err := decodeResponse(resp, &profiles); err != nil {
 		return nil, fmt.Errorf("decode quality profiles: %w", err)
 	}
 	return profiles, nil
@@ -370,7 +464,7 @@ func (c *Client) GetLanguagesRawContext(ctx context.Context) ([]json.RawMessage,
 		return nil, fmt.Errorf("sonarr GET /api/v3/language returned status %d", resp.StatusCode)
 	}
 	var languages []json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&languages); err != nil {
+	if err := decodeResponse(resp, &languages); err != nil {
 		return nil, fmt.Errorf("decode sonarr languages: %w", err)
 	}
 	return languages, nil
@@ -397,7 +491,7 @@ func (c *Client) GetCustomFormatsRawContext(ctx context.Context) ([]json.RawMess
 		return nil, fmt.Errorf("sonarr GET /api/v3/customformat returned status %d", resp.StatusCode)
 	}
 	var formats []json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&formats); err != nil {
+	if err := decodeResponse(resp, &formats); err != nil {
 		return nil, fmt.Errorf("decode custom formats: %w", err)
 	}
 	return formats, nil
@@ -432,23 +526,25 @@ func (c *Client) GetRootFolders() ([]RootFolder, error) {
 		return nil, fmt.Errorf("sonarr root folders: %w", err)
 	}
 	defer resp.Body.Close()
-
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("sonarr GET /api/v3/rootfolder returned status %d", resp.StatusCode)
+	}
 	var folders []RootFolder
-	if err := json.NewDecoder(resp.Body).Decode(&folders); err != nil {
+	if err := decodeSingleResponse(resp, &folders); err != nil {
 		return nil, fmt.Errorf("decode root folders: %w", err)
 	}
 	return folders, nil
 }
 
-func (c *Client) AddSeries(addReq *AddSeriesRequest) error {
+func (c *Client) AddSeries(addReq *AddSeriesRequest) (*SeriesLocation, error) {
 	body, err := json.Marshal(addReq)
 	if err != nil {
-		return fmt.Errorf("marshal add series: %w", err)
+		return nil, fmt.Errorf("marshal add series: %w", err)
 	}
 
 	req, err := http.NewRequest("POST", c.baseURL+"/api/v3/series", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("create add request: %w", err)
+		return nil, fmt.Errorf("create add request: %w", err)
 	}
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -456,14 +552,24 @@ func (c *Client) AddSeries(addReq *AddSeriesRequest) error {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		// Host-free: this error reaches requesters through request failures.
-		return fmt.Errorf("sonarr add series: %s", transporterr.Summarize(err))
+		var guard *mutationGuardError
+		if errors.As(err, &guard) {
+			return nil, guard
+		}
+		return nil, fmt.Errorf("sonarr add series: %s", transporterr.Summarize(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("sonarr add series returned status %d", resp.StatusCode)
+		return nil, fmt.Errorf("sonarr add series returned status %d", resp.StatusCode)
 	}
-	return nil
+	var series SeriesLocation
+	if err := decodeSingleResponse(resp, &series); err != nil || series.ID <= 0 || series.TvdbID != addReq.TvdbID {
+		// A successful add can return without a usable representation.
+		// The caller can still reconcile it via the live parent.
+		return nil, nil
+	}
+	return &series, nil
 }
 
 // UpdateSeriesMonitoring sets a series' monitored flag and the monitored flag
@@ -481,6 +587,19 @@ func (c *Client) UpdateSeriesMonitoring(seriesID int, seriesMonitored bool, seas
 	var raw map[string]json.RawMessage
 	if err := c.do("GET", fmt.Sprintf("/api/v3/series/%d", seriesID), nil, &raw); err != nil {
 		return fmt.Errorf("sonarr get series: %w", err)
+	}
+	if expected := c.seriesLocation; expected != nil {
+		payload, err := json.Marshal(raw)
+		if err != nil {
+			return err
+		}
+		var location SeriesLocation
+		if err := json.Unmarshal(payload, &location); err != nil {
+			return err
+		}
+		if !expected.SameLocation(&location) {
+			return ErrSeriesLocationChanged
+		}
 	}
 	monitored, err := json.Marshal(seriesMonitored)
 	if err != nil {
@@ -518,6 +637,22 @@ func (c *Client) UpdateSeriesMonitoring(seriesID int, seriesMonitored bool, seas
 		return fmt.Errorf("sonarr update series: %w", err)
 	}
 	return nil
+}
+
+var ErrSeriesLocationChanged = errors.New("series location or identity changed before monitoring")
+
+func (s *SeriesLocation) SameLocation(other *SeriesLocation) bool {
+	return other != nil && s.ID == other.ID && s.TvdbID == other.TvdbID &&
+		s.Path == other.Path && s.RootFolderPath == other.RootFolderPath
+}
+
+// WithSeriesLocation preserves the location in a full-object monitoring PUT.
+// The request mutation guard separately verifies this identity against Sonarr
+// again immediately before sending that payload.
+func (c *Client) WithSeriesLocation(expected *SeriesLocation) *Client {
+	clone := *c
+	clone.seriesLocation = expected
+	return &clone
 }
 
 // SetEpisodesMonitored sets the monitored flag on the given episodes. A no-op
@@ -575,6 +710,43 @@ type EpisodeContext struct {
 	HasFile       *bool      `json:"hasFile"`
 	Title         string     `json:"title"`
 	AirDateUtc    *time.Time `json:"airDateUtc,omitempty"`
+}
+
+// Season zero is specials; missing season metadata must not identify a pack
+// of specials. This lean type is used only for embedded provider evidence.
+func (e *EpisodeContext) UnmarshalJSON(data []byte) error {
+	type episode EpisodeContext
+	value := episode{SeasonNumber: -1}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*e = EpisodeContext(value)
+	return nil
+}
+
+// QueueObservation is shared by the poller and synchronous recovery preflight.
+func (item DetailedQueueItem) QueueObservation() arrcommon.QueueObservation {
+	media := arrcommon.QueueMediaContext{QueueID: item.ID, Title: item.Title}
+	if item.Series != nil {
+		media.Title, media.TmdbID, media.TvdbID = item.Series.Title, item.Series.TmdbID, item.Series.TvdbID
+	}
+	if ep := item.Episode; ep != nil {
+		media.SeasonNumber, media.EpisodeNumber = ep.SeasonNumber, ep.EpisodeNumber
+		if item.SeriesID > 0 && item.Series != nil && item.Series.ID == item.SeriesID &&
+			ep.SeriesID == item.SeriesID && ep.ID > 0 && ep.ID == item.EpisodeID && ep.SeasonNumber >= 0 && ep.EpisodeNumber > 0 {
+			media.SeriesID, media.EpisodeID = item.SeriesID, item.EpisodeID
+			media.DownloadClient = item.DownloadClient
+		}
+	}
+	var messages []arrcommon.StatusMessage
+	for _, m := range item.StatusMessages {
+		messages = append(messages, arrcommon.StatusMessage{Title: m.Title, Messages: m.Messages})
+	}
+	signal := arrcommon.QueueSignal{Status: item.Status, TrackedDownloadStatus: item.TrackedDownloadStatus,
+		TrackedDownloadState: item.TrackedDownloadState, ErrorMessage: item.ErrorMessage, StatusMessages: messages,
+		Size: item.Size, SizeLeft: item.Sizeleft, Protocol: item.Protocol, MediaFileID: item.FileIDAtSnapshot(), EpisodeAirsAt: item.AirTimeAtSnapshot()}
+	return arrcommon.QueueObservation{DownloadID: item.DownloadID, Media: media, Signal: signal, Diagnosis: arrcommon.Diagnose(signal),
+		FileIDAtSnapshot: signal.MediaFileID, AddedAt: item.Added}
 }
 
 type DetailedQueueItem struct {
@@ -641,7 +813,7 @@ const queueMaxRecords = 1000
 // series/episode context. A server that clamps/truncates it fails closed.
 func (c *Client) GetQueueDetailed() ([]DetailedQueueItem, error) {
 	var resp struct {
-		TotalRecords int                 `json:"totalRecords"`
+		TotalRecords *int                `json:"totalRecords"`
 		Records      []DetailedQueueItem `json:"records"`
 	}
 	// includeUnknownSeriesItems: without it Sonarr silently drops queue rows it
@@ -651,11 +823,11 @@ func (c *Client) GetQueueDetailed() ([]DetailedQueueItem, error) {
 	if err := c.do("GET", path, nil, &resp); err != nil {
 		return nil, fmt.Errorf("sonarr queue: %w", err)
 	}
-	if resp.TotalRecords < 0 || resp.TotalRecords > queueMaxRecords {
-		return nil, fmt.Errorf("sonarr queue snapshot incomplete: invalid or oversized total %d (safety cap %d)", resp.TotalRecords, queueMaxRecords)
+	if resp.TotalRecords == nil || resp.Records == nil {
+		return nil, fmt.Errorf("sonarr queue snapshot incomplete: missing count or records")
 	}
-	if len(resp.Records) != resp.TotalRecords {
-		return nil, fmt.Errorf("sonarr queue snapshot incomplete: received %d of %d records in bounded page", len(resp.Records), resp.TotalRecords)
+	if *resp.TotalRecords < 0 || *resp.TotalRecords > queueMaxRecords || len(resp.Records) != *resp.TotalRecords {
+		return nil, fmt.Errorf("sonarr queue snapshot incomplete: received %d of %d records in bounded page", len(resp.Records), *resp.TotalRecords)
 	}
 	seenIDs := make(map[int]struct{})
 	for _, item := range resp.Records {
@@ -746,7 +918,7 @@ func (c *Client) GetSeriesHistory(seriesID, seasonNumber, pageSize int) ([]Histo
 
 func (c *Client) GetImportHistory(episodeID int, downloadID string, pageSize int) ([]HistoryRecord, error) {
 	var resp struct {
-		TotalRecords int             `json:"totalRecords"`
+		TotalRecords *int            `json:"totalRecords"`
 		Records      []HistoryRecord `json:"records"`
 	}
 	path := fmt.Sprintf("/api/v3/history?page=1&pageSize=%d&sortKey=date&sortDirection=descending&includeSeries=true&includeEpisode=true&eventType=3&episodeId=%d&downloadId=%s",
@@ -754,8 +926,8 @@ func (c *Client) GetImportHistory(episodeID int, downloadID string, pageSize int
 	if err := c.do("GET", path, nil, &resp); err != nil {
 		return nil, fmt.Errorf("sonarr import history: %w", err)
 	}
-	if resp.TotalRecords > pageSize {
-		return nil, fmt.Errorf("sonarr import history incomplete: %d records exceeds bound %d", resp.TotalRecords, pageSize)
+	if resp.TotalRecords == nil || resp.Records == nil || *resp.TotalRecords > pageSize || *resp.TotalRecords != len(resp.Records) {
+		return nil, fmt.Errorf("sonarr import history incomplete: expected a complete bounded page")
 	}
 	return resp.Records, nil
 }
@@ -1055,6 +1227,7 @@ func (c *Client) GetHealth() ([]HealthCheck, error) {
 
 type Episode struct {
 	ID            int        `json:"id"`
+	TVDBID        int        `json:"tvdbId"`
 	SeriesID      int        `json:"seriesId"`
 	SeasonNumber  int        `json:"seasonNumber"`
 	EpisodeNumber int        `json:"episodeNumber"`
@@ -1063,6 +1236,17 @@ type Episode struct {
 	HasFile       bool       `json:"hasFile"`
 	EpisodeFileID int        `json:"episodeFileId"`
 	Monitored     bool       `json:"monitored"`
+}
+
+// As with embedded queue episodes, JSON omission is not the Specials season.
+func (e *Episode) UnmarshalJSON(data []byte) error {
+	type episode Episode
+	value := episode{SeasonNumber: -1}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*e = Episode(value)
+	return nil
 }
 
 // EpisodeFile is Sonarr's metadata for one completed episode file on disk.
@@ -1178,6 +1362,24 @@ func (c *Client) GetAllEpisodes(seriesID int) ([]Episode, error) {
 	path := fmt.Sprintf("/api/v3/episode?seriesId=%d", seriesID)
 	if err := c.do("GET", path, nil, &episodes); err != nil {
 		return nil, fmt.Errorf("sonarr episodes: %w", err)
+	}
+	return episodes, nil
+}
+
+// GetAllEpisodesContext reads the native episode identities once for a bounded
+// presentation batch. It never scans catalog seasons or searches by title.
+func (c *Client) GetAllEpisodesContext(ctx context.Context, seriesID int) ([]Episode, error) {
+	resp, err := c.doRequestContext(ctx, http.MethodGet, fmt.Sprintf("/api/v3/episode?seriesId=%d", seriesID))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("sonarr episodes: status %d", resp.StatusCode)
+	}
+	var episodes []Episode
+	if err = decodeResponse(resp, &episodes); err != nil {
+		return nil, fmt.Errorf("decode sonarr episodes: %w", err)
 	}
 	return episodes, nil
 }

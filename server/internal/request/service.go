@@ -43,6 +43,11 @@ var (
 	ErrArrInstanceForbidden      = errors.New("that library is not available to you")
 	ErrArrInstanceInvalid        = errors.New("unknown library for this media type")
 	ErrBookFormatUnresolved      = errors.New("book format is unsupported or ambiguous")
+	// ErrBookAddUnconfirmed means Chaptarr acknowledged an add request but did
+	// not return a persisted library record. Async author refreshes can return a
+	// successful response before the selected work exists; that is not a fulfilled
+	// request and must be retried instead of reported as requested.
+	ErrBookAddUnconfirmed = errors.New("chaptarr did not confirm a persisted book record")
 	// ErrBookMetadataUnresolved means no Chaptarr metadata record could be found
 	// for the requested foreignBookId, so there is nothing to add a book from.
 	// It is the one add failure that says nothing about the requester, the
@@ -214,6 +219,9 @@ type Notifier interface {
 }
 
 type Service struct {
+	metadata                PresentationSource
+	mediaAvailability       MediaAvailabilitySource
+	tvFollowMu              sync.Mutex
 	Quotas                  *requestquota.Service
 	tvMatchMu               sync.Mutex
 	MusicCatalog            musicdiscovery.Catalog
@@ -561,6 +569,11 @@ func (s *Service) resolveSonarr(userID int64, instanceID string) (*sonarr.Client
 }
 
 type CreateRequest struct {
+	ExistingTitleRevision string           `json:"existing_title_revision,omitempty"`
+	DestinationKey        string           `json:"destination_key,omitempty"`
+	DestinationRevision   string           `json:"destination_revision,omitempty"`
+	narration             *narrationChoice // populated only by the native narration endpoint
+	RequestMode           string           `json:"request_mode,omitempty"`
 	// Only the library-series intake can set this proof. Public catalog
 	// requests cannot bypass season-choice policy or supply native IDs.
 	tvLibraryScope *tvLibraryScope
@@ -624,17 +637,24 @@ type BookFormatWait struct {
 }
 
 type CreateResponse struct {
-	QuotaPreview        *requestquota.Preview `json:"quota_preview,omitempty"`
-	Match               *TVMatch              `json:"match,omitempty"`
-	StatusUnknownReason string                `json:"status_unknown_reason,omitempty"`
-	StatusKnown         *bool                 `json:"status_known,omitempty"`
-	RequestID           int64                 `json:"request_id,omitempty"`
-	CatalogRef          *CatalogRef           `json:"catalog_ref,omitempty"`
-	Delivery            []DeliveryState       `json:"delivery,omitempty"`
-	Success             bool                  `json:"success"`
-	Status              string                `json:"status"`
-	Title               string                `json:"title"`
-	BookFormats         map[string]string     `json:"book_formats,omitempty"`
+	HasNarrationRequests bool                  `json:"has_narration_requests,omitempty"`
+	NarrationBookID      int                   `json:"narration_book_id,omitempty"`
+	RequestScope         *TVEpisodeScope       `json:"request_scope,omitempty"`
+	RequestMode          string                `json:"request_mode,omitempty"`
+	SourceSeasons        []int                 `json:"source_seasons,omitempty"`
+	Availability         *Availability         `json:"availability,omitempty"`
+	Following            []TVFollowStatus      `json:"following,omitempty"`
+	QuotaPreview         *requestquota.Preview `json:"quota_preview,omitempty"`
+	Match                *TVMatch              `json:"match,omitempty"`
+	StatusUnknownReason  string                `json:"status_unknown_reason,omitempty"`
+	StatusKnown          *bool                 `json:"status_known,omitempty"`
+	RequestID            int64                 `json:"request_id,omitempty"`
+	CatalogRef           *CatalogRef           `json:"catalog_ref,omitempty"`
+	Delivery             []DeliveryState       `json:"delivery,omitempty"`
+	Success              bool                  `json:"success"`
+	Status               string                `json:"status"`
+	Title                string                `json:"title"`
+	BookFormats          map[string]string     `json:"book_formats,omitempty"`
 	// BookFormatWaits explains, per format, a book_formats entry that reads
 	// "requested" only because the server is finishing it unattended.
 	BookFormatWaits map[string]BookFormatWait `json:"book_format_waits,omitempty"`
@@ -653,14 +673,17 @@ type CreateResponse struct {
 }
 
 type StatusResponse struct {
-	Match               *TVMatch        `json:"match,omitempty"`
-	StatusUnknownReason string          `json:"status_unknown_reason,omitempty"`
-	RequestID           int64           `json:"request_id,omitempty"`
-	CatalogRef          *CatalogRef     `json:"catalog_ref,omitempty"`
-	Delivery            []DeliveryState `json:"delivery,omitempty"`
-	Status              string          `json:"status"`
-	Progress            float64         `json:"progress"`
-	StatusKnown         *bool           `json:"status_known,omitempty"`
+	NarrationBookID     int              `json:"narration_book_id,omitempty"`
+	Availability        *Availability    `json:"availability,omitempty"`
+	Following           []TVFollowStatus `json:"following,omitempty"`
+	Match               *TVMatch         `json:"match,omitempty"`
+	StatusUnknownReason string           `json:"status_unknown_reason,omitempty"`
+	RequestID           int64            `json:"request_id,omitempty"`
+	CatalogRef          *CatalogRef      `json:"catalog_ref,omitempty"`
+	Delivery            []DeliveryState  `json:"delivery,omitempty"`
+	Status              string           `json:"status"`
+	Progress            float64          `json:"progress"`
+	StatusKnown         *bool            `json:"status_known,omitempty"`
 	// Seasons carries per-season availability for TV titles (omitted for
 	// movies and for series not yet in the library). Season 0 / Specials are
 	// excluded, matching the rest of the app's season handling.
@@ -759,20 +782,25 @@ type SeasonStatus struct {
 }
 
 type RequestLog struct {
-	Match       *TVMatch        `json:"match,omitempty"`
-	RequestID   int64           `json:"request_id,omitempty"`
-	CatalogRef  *CatalogRef     `json:"catalog_ref,omitempty"`
-	Delivery    []DeliveryState `json:"delivery,omitempty"`
-	TmdbID      int             `json:"tmdb_id"`
-	ForeignID   string          `json:"foreign_id,omitempty"`
-	BookFormat  string          `json:"book_format,omitempty"`
-	InstanceID  string          `json:"instance_id,omitempty"`
-	MediaType   string          `json:"media_type"`
-	Title       string          `json:"title"`
-	Status      string          `json:"status"`
-	StatusKnown bool            `json:"status_known"`
-	DenyReason  string          `json:"deny_reason,omitempty"`
-	RequestedAt time.Time       `json:"requested_at"`
+	RequestScope  *TVEpisodeScope  `json:"request_scope,omitempty"`
+	RequestMode   string           `json:"request_mode,omitempty"`
+	SourceSeasons []int            `json:"source_seasons,omitempty"`
+	Availability  *Availability    `json:"availability,omitempty"`
+	Following     []TVFollowStatus `json:"following,omitempty"`
+	Match         *TVMatch         `json:"match,omitempty"`
+	RequestID     int64            `json:"request_id,omitempty"`
+	CatalogRef    *CatalogRef      `json:"catalog_ref,omitempty"`
+	Delivery      []DeliveryState  `json:"delivery,omitempty"`
+	TmdbID        int              `json:"tmdb_id"`
+	ForeignID     string           `json:"foreign_id,omitempty"`
+	BookFormat    string           `json:"book_format,omitempty"`
+	InstanceID    string           `json:"instance_id,omitempty"`
+	MediaType     string           `json:"media_type"`
+	Title         string           `json:"title"`
+	Status        string           `json:"status"`
+	StatusKnown   bool             `json:"status_known"`
+	DenyReason    string           `json:"deny_reason,omitempty"`
+	RequestedAt   time.Time        `json:"requested_at"`
 	// BookFormatWait explains a history row reading "requested" only because the
 	// server owns it and is retrying it. History rows are already one format
 	// each, so this is a single wait rather than the per-format map the detail
@@ -782,13 +810,18 @@ type RequestLog struct {
 
 // PendingRequest is one row of the admin approval queue.
 type PendingRequest struct {
-	CatalogRef *CatalogRef     `json:"catalog_ref,omitempty"`
-	Delivery   []DeliveryState `json:"delivery,omitempty"`
-	ID         int64           `json:"id"`
-	UserID     int64           `json:"user_id"`
-	Username   string          `json:"username"`
-	TmdbID     int             `json:"tmdb_id"`
-	TvdbID     int             `json:"tvdb_id"`
+	OriginalDestination  *DestinationSummary `json:"original_destination,omitempty"`
+	EffectiveDestination *DestinationSummary `json:"effective_destination,omitempty"`
+	RequestScope         *TVEpisodeScope     `json:"request_scope,omitempty"`
+	RequestMode          string              `json:"request_mode,omitempty"`
+	SourceSeasons        []int               `json:"source_seasons,omitempty"`
+	CatalogRef           *CatalogRef         `json:"catalog_ref,omitempty"`
+	Delivery             []DeliveryState     `json:"delivery,omitempty"`
+	ID                   int64               `json:"id"`
+	UserID               int64               `json:"user_id"`
+	Username             string              `json:"username"`
+	TmdbID               int                 `json:"tmdb_id"`
+	TvdbID               int                 `json:"tvdb_id"`
 	// ForeignID is the Chaptarr identity a book row is addressed by; movie and
 	// TV rows are addressed by TmdbID and leave it empty.
 	ForeignID string `json:"foreign_id,omitempty"`
@@ -796,14 +829,16 @@ type PendingRequest struct {
 	Title     string `json:"title"`
 	// PosterPath is a TMDB artwork path (never a full URL), best-effort: empty
 	// means this load resolved none, not that the title has none. See poster.go.
-	PosterPath       string    `json:"poster_path,omitempty"`
-	BookFormat       string    `json:"book_format"`
-	InstanceID       string    `json:"instance_id,omitempty"`
-	InstanceName     string    `json:"instance_name,omitempty"`
-	RequesterCount   int       `json:"requester_count"`
-	SeasonScope      string    `json:"season_scope"`
-	QualityProfileID int       `json:"quality_profile_id"`
-	RequestedAt      time.Time `json:"requested_at"`
+	PosterPath             string    `json:"poster_path,omitempty"`
+	BookFormat             string    `json:"book_format"`
+	InstanceID             string    `json:"instance_id,omitempty"`
+	InstanceName           string    `json:"instance_name,omitempty"`
+	RequesterCount         int       `json:"requester_count"`
+	SeasonScope            string    `json:"season_scope"`
+	QualityProfileID       int       `json:"quality_profile_id"`
+	MovieProfileRestricted bool      `json:"movie_profile_restricted,omitempty"`
+	TVProfileRestricted    bool      `json:"tv_profile_restricted,omitempty"`
+	RequestedAt            time.Time `json:"requested_at"`
 	// WaitReason and LastAttemptAt are populated only for rows served by
 	// ListWaiting — the requests the server owns and retries itself. They are
 	// absent from the approval queue, whose rows are by definition waiting on a
@@ -825,17 +860,20 @@ type QualityProfile struct {
 
 // RequestOptions tells the client what the current user may choose for a request.
 type RequestOptions struct {
-	Quotas             *requestquota.View `json:"request_quotas,omitempty"`
-	CanChooseSeason    bool               `json:"can_choose_season"`
-	CanChooseQuality   bool               `json:"can_choose_quality"`
-	DefaultSeasonScope string             `json:"default_season_scope"`
-	QualityProfiles    []QualityProfile   `json:"quality_profiles"`
+	*DestinationOptions
+	Quotas              *requestquota.View `json:"request_quotas,omitempty"`
+	CanChooseSeason     bool               `json:"can_choose_season"`
+	CanChooseQuality    bool               `json:"can_choose_quality"`
+	DefaultSeasonScope  string             `json:"default_season_scope"`
+	QualityProfiles     []QualityProfile   `json:"quality_profiles"`
+	TVProfileRestricted bool               `json:"tv_profile_restricted,omitempty"`
 }
 
 // DecisionOverride lets an admin tweak supported TV/movie options when
 // approving. BookFormat remains in the wire shape for compatibility but is
 // immutable: a non-empty different value is rejected.
 type DecisionOverride struct {
+	destinationSelection
 	Seasons          []int  `json:"seasons,omitempty"`
 	SeasonScope      string `json:"season_scope"`
 	QualityProfileID int    `json:"quality_profile_id"`
@@ -875,9 +913,11 @@ type UserSettingsDTO struct {
 // AdminSettingsView is the global-settings editor payload: the current
 // defaults plus the arr quality profiles an admin chooses among.
 type AdminSettingsView struct {
-	Settings       GlobalSettings   `json:"settings"`
-	RadarrProfiles []QualityProfile `json:"radarr_profiles"`
-	SonarrProfiles []QualityProfile `json:"sonarr_profiles"`
+	Settings                  GlobalSettings   `json:"settings"`
+	RadarrProfiles            []QualityProfile `json:"radarr_profiles"`
+	SonarrProfiles            []QualityProfile `json:"sonarr_profiles"`
+	RadarrRequestDestinations bool             `json:"radarr_request_destinations"`
+	SonarrRequestDestinations bool             `json:"sonarr_request_destinations"`
 }
 
 // effective is the resolved option set for one user: global default, then the
@@ -893,24 +933,32 @@ type effective struct {
 
 // resolvedRequest is a request whose options have all been resolved server-side.
 type resolvedRequest struct {
-	tvLibraryScope       *tvLibraryScope
-	quotaPreview         *requestquota.Preview
-	previewOnly          bool
-	authority            string
-	beforeMutation       func() error
-	newSubmission        bool // public intake only; approval replays never emit creation
-	newWork              bool // a new arr record or genuinely revived monitoring
-	userID               int64
-	actorID              int64 // optional execution authority; history remains userID-owned
-	tmdbID               int
-	tvdbID               int
-	foreignID            string // Chaptarr foreignBookId (book requests)
-	bookFormat           string
-	requestedBookFormats string
-	searchTerm           string // the requester's own search text (book requests)
-	parkReason           string // why a pending row is server-owned (see bookParkReasonAuthorImport)
-	addFailure           string // the add that already ran and failed (see bookAddFailureMetadataUnresolved)
-	instanceID           string
+	existingTitleRevision string
+	movieDestination      *savedDestination
+	tvDestination         *savedDestination
+	tvPreviousDestination *savedDestination
+	narration             *narrationChoice
+	requestMode           string
+	mediaCoverageRequired bool
+	mediaScope            string
+	tvLibraryScope        *tvLibraryScope
+	quotaPreview          *requestquota.Preview
+	previewOnly           bool
+	authority             string
+	beforeMutation        func() error
+	beforeMovieMutation   func(path string, prepare func() error, checkProfile func(qualityProfilePolicy) error) error
+	newSubmission         bool // public intake only; approval replays never emit creation
+	newWork               bool // a new arr record or genuinely revived monitoring
+	userID                int64
+	actorID               int64 // optional execution authority; history remains userID-owned
+	tmdbID                int
+	tvdbID                int
+	foreignID             string // Chaptarr foreignBookId (book requests)
+	bookFormat            string
+	searchTerm            string // the requester's own search text (book requests)
+	parkReason            string // why a pending row is server-owned (see bookParkReasonAuthorImport)
+	addFailure            string // the add that already ran and failed (see bookAddFailureMetadataUnresolved)
+	instanceID            string
 	// instanceIsUserDefault marks a movie/TV request whose resolved instance is
 	// the requester's effective default, which is the only target allowed to
 	// absorb legacy pending rows written before instances were stamped.
@@ -929,6 +977,9 @@ type resolvedRequest struct {
 	title              string
 	seasonScope        string
 	qualityProfileID   int
+	movieProfilePinned bool
+	tvProfilePinned    bool
+	explicitMissingTV  bool
 	// seasonNumbers, when non-empty, is an explicit set of seasons to monitor
 	// (overrides seasonScope). It round-trips through the approval flow by
 	// being JSON-encoded into the season_scope column.
@@ -1125,6 +1176,18 @@ func (s *Service) effectiveSettings(userID int64, isAdmin bool) (effective, erro
 }
 
 func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateResponse, error) {
+	destination := destinationSelection{req.DestinationKey, req.DestinationRevision}
+	existing := req.ExistingTitleRevision != ""
+	if !destination.valid() || (existing && (!validDestinationToken(req.ExistingTitleRevision) || destination.supplied())) ||
+		((destination.supplied() || existing) && (destinationService(req.MediaType) == "" || strings.TrimSpace(req.InstanceID) == "")) {
+		return nil, errInvalidDestination
+	}
+	if req.RequestMode != "" && req.RequestMode != RequestModeMissing && req.RequestMode != RequestModeLibraryCopy {
+		return nil, errors.New("request_mode must be missing or library_copy")
+	}
+	if req.RequestMode != "" && req.MediaType != "movie" && req.MediaType != "tv" {
+		return nil, errors.New("request_mode applies only to movies and TV")
+	}
 	req.quotaFree, req.quotaKey, req.quotaPreview = nil, "", nil
 	var authErr error
 	req.authority, authErr = requestAuthority(s.db, userID)
@@ -1171,18 +1234,20 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 	}
 
 	resolved := &resolvedRequest{
-		tvLibraryScope: req.tvLibraryScope,
-		previewOnly:    req.previewOnly,
-		authority:      req.authority,
-		newSubmission:  true,
-		userID:         userID,
-		tmdbID:         req.TmdbID,
-		tvdbID:         req.TvdbID,
-		foreignID:      req.ForeignID,
-		searchTerm:     strings.TrimSpace(req.SearchTerm),
-		instanceID:     strings.TrimSpace(req.InstanceID),
-		mediaType:      req.MediaType,
-		title:          req.Title,
+		existingTitleRevision: req.ExistingTitleRevision,
+		requestMode:           normalizedRequestMode(req.RequestMode),
+		tvLibraryScope:        req.tvLibraryScope,
+		previewOnly:           req.previewOnly,
+		authority:             req.authority,
+		newSubmission:         true,
+		userID:                userID,
+		tmdbID:                req.TmdbID,
+		tvdbID:                req.TvdbID,
+		foreignID:             req.ForeignID,
+		searchTerm:            strings.TrimSpace(req.SearchTerm),
+		instanceID:            strings.TrimSpace(req.InstanceID),
+		mediaType:             req.MediaType,
+		title:                 req.Title,
 	}
 	if resolved.mediaType == "movie" || resolved.mediaType == "tv" {
 		// Resolve and authorize the target library up front so a pending row
@@ -1191,20 +1256,17 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 		// stamp (or silently dropping the history row on its foreign key).
 		explicit := resolved.instanceID != ""
 		serviceType := "radarr"
-		var instanceID string
-		if resolved.mediaType == "movie" {
-			_, instanceID, err = s.resolveRadarr(userID, resolved.instanceID)
-		} else {
+		if resolved.mediaType == "tv" {
 			serviceType = "sonarr"
-			_, instanceID, err = s.resolveSonarr(userID, resolved.instanceID)
 		}
+		instanceID, err := s.destinationLibrary(userID, resolved.instanceID, serviceType)
 		if err != nil {
 			return nil, err
 		}
 		resolved.instanceID = instanceID
 		resolved.instanceIsUserDefault = !explicit
 		if explicit && s.registry != nil {
-			if defaultID, derr := s.registry.EffectiveDefaultInstanceID(userID, serviceType); derr == nil {
+			if defaultID, derr := s.registry.AssignedDefaultInstanceID(userID, serviceType); derr == nil {
 				resolved.instanceIsUserDefault = instanceID == defaultID
 			}
 		}
@@ -1254,10 +1316,11 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 			resolved.seasonNumbers = append([]int(nil), req.Seasons...)
 			resolved.seasonScope = encodeSeasonNumbers(req.Seasons)
 		}
-		return s.createTVRequest(resolved, eff.RequiresApproval)
+		resolved.explicitMissingTV = req.RequestMode == RequestModeMissing
+		return s.createTVRequest(resolved, eff.RequiresApproval, req.QualityProfileID, eff.AllowQualityChoice, destination)
 	}
 
-	return s.createMovieRequest(resolved, eff.RequiresApproval)
+	return s.createMovieRequest(resolved, eff.RequiresApproval, req.QualityProfileID, eff.AllowQualityChoice, destination)
 }
 
 // createPending records a request awaiting admin approval without touching the
@@ -1463,13 +1526,11 @@ func (zeroRowsResult) RowsAffected() (int64, error) { return 0, nil }
 func (s *Service) addToArr(r *resolvedRequest) (status string, title string, err error) {
 	switch r.mediaType {
 	case "movie":
-		status, title, err = s.addMovie(r)
+		return "", "", errors.New("movie delivery requires a saved dispatch")
 	case "tv":
 		status, title, err = s.addSeries(r)
 	case "book":
 		return s.addToChaptarr(r)
-	case "music":
-		return s.addToLidarr(r)
 	default:
 		return "", "", fmt.Errorf("unsupported media type: %s", r.mediaType)
 	}
@@ -1715,11 +1776,6 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	config.includeRequestedFormats(r.bookFormat)
-	if r.requestedBookFormats != "" {
-		config.includeRequestedFormats(r.requestedBookFormats)
-	}
-
 	title = strings.TrimSpace(match.Title)
 	if title == "" {
 		title = r.title
@@ -1854,16 +1910,6 @@ func (c bookAddConfig) complete() bool {
 		c.audiobookMetadataProfileID > 0 &&
 		strings.TrimSpace(c.ebookRootFolderPath) != "" &&
 		strings.TrimSpace(c.audiobookRootFolderPath) != ""
-}
-
-func (c *bookAddConfig) includeRequestedFormats(bookFormat string) {
-	for _, format := range expandBookFormat(bookFormat) {
-		if format == BookFormatEbook {
-			c.ebookMonitorFuture = true
-		} else if format == BookFormatAudiobook {
-			c.audiobookMonitorFuture = true
-		}
-	}
 }
 
 func bookConfigFromAuthor(author *chaptarr.Author) (bookAddConfig, bool) {
@@ -2157,11 +2203,9 @@ func (s *Service) addChaptarrBookRecord(client *chaptarr.Client, match *chaptarr
 	addReq.Author.EbookMonitorFuture = config.ebookMonitorFuture
 	addReq.Author.AudiobookMonitorFuture = config.audiobookMonitorFuture
 	addReq.Author.Monitored = true
-	addReq.Author.AddOptions.Monitor = "all"
-	if config.authorID != 0 {
-		// Adding one format must not start following the author's other books.
-		addReq.Author.AddOptions.Monitor = "specificBook"
-	}
+	// Chaptarr may resolve an existing author by provider ID on any format POST.
+	// The request selects one work even when it also triggers the author's first scan.
+	addReq.Author.AddOptions.Monitor = "specificBook"
 	addReq.AddOptions.SearchForNewBook = true
 
 	// Round-trip the lookup's editions verbatim, marking them monitored so
@@ -2186,6 +2230,9 @@ func (s *Service) addChaptarrBookRecord(client *chaptarr.Client, match *chaptarr
 	if err != nil {
 		return nil, err
 	}
+	if book == nil || book.ID <= 0 {
+		return nil, ErrBookAddUnconfirmed
+	}
 	// A book added under an author created by this same request comes back
 	// unmonitored (Chaptarr's async author refresh hasn't applied monitoring),
 	// so the format flags and searchForNewBook never take effect. Monitor +
@@ -2202,84 +2249,88 @@ func (s *Service) addChaptarrBookRecord(client *chaptarr.Client, match *chaptarr
 	return book, nil
 }
 
-func (s *Service) addMovie(r *resolvedRequest) (string, string, error) {
-	// A stored/selected library resolves under the acting authority (the
-	// approving admin on replay), so a later requester-grant change cannot
-	// reroute or strand it. A row with no stamped instance (legacy pending)
-	// resolves the requester's own effective default — exactly what its
-	// approval would have done when the row was written.
-	resolveAs := r.userID
-	if r.instanceID != "" && r.actorID != 0 {
-		resolveAs = r.actorID
+func (s *Service) addMovie(r *resolvedRequest, radarrClient *radarr.Client, existing *radarr.MovieLocation) (string, string, error) {
+	if r.beforeMovieMutation == nil || r.movieDestination == nil {
+		return "", "", errDestinationMissing
 	}
-	radarrClient, instanceID, err := s.resolveRadarr(resolveAs, r.instanceID)
+	if existing != nil && existing.HasFile {
+		return StatusAvailable, existing.Title, nil
+	}
+	if existing != nil && existing.Monitored {
+		return StatusRequested, existing.Title, nil
+	}
+	if existing != nil {
+		return s.reviveMovie(r, radarrClient, &existing.Movie)
+	}
+
+	policy, err := radarrProfilePolicies.read(s.db, r.userID, r.instanceID)
 	if err != nil {
 		return "", "", err
 	}
-	if radarrClient == nil {
-		return "", "", fmt.Errorf("radarr is not configured")
+	strict := r.movieProfilePinned || len(policy) != 0
+	if !policy.allows(r.qualityProfileID) {
+		return "", "", errProfileNotAllowed
 	}
-	r.instanceID = instanceID
-
-	if r.beforeMutation != nil {
-		radarrClient = radarrClient.WithMutationGuard(r.beforeMutation)
-	}
-	existing, err := radarrClient.GetMovieByTMDB(r.tmdbID)
+	profiles, err := readLiveMovieProfiles(radarrClient)
 	if err != nil {
-		return "", "", fmt.Errorf("check existing movie state: %w", err)
+		return "", "", err
 	}
-	if err == nil && existing != nil {
-		if existing.HasFile {
-			return StatusAvailable, existing.Title, nil
-		}
-		// The movie is in Radarr without a file. If it isn't monitored Radarr
-		// will never grab it, so a fresh request revives it (monitor + search)
-		// instead of reporting "requested" while nothing would ever happen.
-		if !existing.Monitored {
-			if err := radarrClient.SetMoviesMonitored([]int{existing.ID}, true); err != nil {
-				return "", "", fmt.Errorf("monitor movie failed: %w", err)
-			}
-			// Best-effort: with the movie monitored again, RSS will still pick
-			// it up even if this immediate search fails.
-			_ = radarrClient.TriggerMoviesSearch([]int{existing.ID})
-			r.newWork = true
-		}
-		return StatusRequested, existing.Title, nil
-	}
-
-	lookup, err := radarrClient.LookupByTMDB(r.tmdbID)
-	if err != nil {
-		return "", "", fmt.Errorf("movie lookup failed: %w", err)
-	}
-
-	profiles, err := radarrClient.GetQualityProfiles()
-	if err != nil || len(profiles) == 0 {
-		return "", "", fmt.Errorf("no quality profiles available")
-	}
-	folders, err := radarrClient.GetRootFolders()
-	if err != nil {
-		return "", "", fmt.Errorf("load root folders: %w", err)
-	}
-	if len(folders) == 0 {
-		return "", "", fmt.Errorf("no root folders available")
-	}
-
 	profileID := r.qualityProfileID
-	if profileID == 0 || !radarrProfileExists(profiles, profileID) {
+	if strict {
+		if err = policy.validate(profiles, profileID); err != nil {
+			return "", "", err
+		}
+	} else if policy.validate(profiles, profileID) != nil {
+		if len(profiles) == 0 {
+			return "", "", errProfilesUnreadable
+		}
 		profileID = profiles[0].ID
 	}
-
+	lookup, err := radarrClient.LookupByTMDB(r.tmdbID)
+	if err != nil || lookup.TmdbID != r.tmdbID {
+		return "", "", errDestinationUnreadable
+	}
 	addReq := &radarr.AddMovieRequest{
 		Title:            lookup.Title,
 		TmdbID:           lookup.TmdbID,
 		Year:             lookup.Year,
 		QualityProfileID: profileID,
-		RootFolderPath:   folders[0].Path,
+		RootFolderPath:   r.movieDestination.Effective.Path,
 		Monitored:        true,
 	}
 	addReq.AddOptions.SearchForMovie = true
 
-	if err := radarrClient.AddMovie(addReq); err != nil {
+	var guardErr error
+	guarded := radarrClient.WithMutationGuard(func() error {
+		guardErr = r.beforeMovieMutation(addReq.RootFolderPath, func() error {
+			if !strict {
+				return nil
+			}
+			profiles, err := readLiveMovieProfiles(radarrClient)
+			if err != nil {
+				return err
+			}
+			if policy.validate(profiles, r.qualityProfileID) != nil {
+				return errProfileNotAllowed
+			}
+			return policy.validate(profiles, profileID)
+		}, func(current qualityProfilePolicy) error {
+			if !current.allows(profileID) || !current.allows(r.qualityProfileID) {
+				return errProfileNotAllowed
+			}
+			if len(current) != 0 && len(policy) == 0 {
+				// This attempt didn't validate the saved ID against live Radarr.
+				return errProfilePolicyChanged
+			}
+			return nil
+		})
+		return guardErr
+	})
+
+	if err := guarded.AddMovie(addReq); err != nil {
+		if guardErr != nil {
+			return "", "", guardErr
+		}
 		return "", "", fmt.Errorf("add movie failed: %w", err)
 	}
 	r.newWork = true
@@ -2581,12 +2632,39 @@ func (s *Service) getUserStatus(userID int64, tmdbID int, mediaType, instanceID 
 		return nil, err
 	}
 
+	resolveCurrent := func() (string, error) {
+		if mediaType == "movie" {
+			_, id, e := s.resolveRadarr(userID, instanceID)
+			return id, e
+		}
+		if mediaType == "tv" {
+			_, id, e := s.resolveSonarr(userID, instanceID)
+			return id, e
+		}
+		return "", nil
+	}
+	initialInstance, err := resolveCurrent()
+	if err != nil {
+		return nil, err
+	}
 	resp, err := s.userStatusForInstance(userID, tmdbID, mediaType, instanceID)
 	if err != nil {
 		return nil, err
 	}
+	if initialInstance != "" {
+		if err := s.attachMediaAvailability(context.Background(), userID, tmdbID, mediaType, instanceID, resp); err != nil {
+			return nil, err
+		}
+	}
 	if includeInstanceStatuses {
 		resp.InstanceStatuses = s.instanceStatuses(userID, tmdbID, mediaType)
+	}
+	current, e := resolveCurrent()
+	if e != nil {
+		return nil, e
+	}
+	if current != initialInstance {
+		return nil, ErrArrInstanceForbidden
 	}
 	return resp, nil
 }
@@ -2780,6 +2858,7 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 		return nil, err
 	}
 	query := "SELECT COALESCE(d.format,r.book_format, 'both'), r.status, COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0), COALESCE(r.park_reason,''), r.requested_at FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE (r.user_id = ? OR r.status = 'pending') AND r.foreign_id = ? AND r.media_type = 'book'"
+	query += " AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)"
 	args := []interface{}{userID, foreignID}
 	if instanceID != "" {
 		if requestedInstanceID != "" {
@@ -2849,6 +2928,7 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 		return nil, fmt.Errorf("read book request status: %w", err)
 	}
 	canonicalForeignID := ""
+	narrationBookID := 0
 	if client != nil {
 		projection, lerr := s.liveBookProjectionCached(client, instanceID)
 		var live map[string]string
@@ -2872,6 +2952,7 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 			}
 			return nil, lerr
 		}
+		narrationBookID = projection.NarrationSources[foreignID]
 		if canonicalForeignID == foreignID {
 			canonicalForeignID = ""
 		}
@@ -2924,9 +3005,9 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 	}
 
 	if len(formats) == 0 {
-		return &StatusResponse{Status: StatusUnavailable}, nil
+		return &StatusResponse{Status: StatusUnavailable, NarrationBookID: narrationBookID}, nil
 	}
-	resp := &StatusResponse{BookFormats: formats, BookFormatWaits: waits, CanonicalForeignID: canonicalForeignID}
+	resp := &StatusResponse{BookFormats: formats, BookFormatWaits: waits, CanonicalForeignID: canonicalForeignID, NarrationBookID: narrationBookID}
 	resp.Status = collapseBookStatuses(formats, collapsed)
 	return resp, nil
 }
@@ -2934,9 +3015,10 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 const bookLiveProjectionTTL = 15 * time.Second
 
 type bookLiveProjection struct {
-	Identities chaptarr.BookIdentityIndex   `json:"identities,omitempty"`
-	Formats    map[string]map[string]string `json:"formats"`
-	Unresolved map[string]bool              `json:"unresolved,omitempty"`
+	NarrationSources map[string]int               `json:"narration_sources,omitempty"`
+	Identities       chaptarr.BookIdentityIndex   `json:"identities,omitempty"`
+	Formats          map[string]map[string]string `json:"formats"`
+	Unresolved       map[string]bool              `json:"unresolved,omitempty"`
 	// Records indexes every live record by its numeric Chaptarr id with that
 	// record's own status and current foreignBookId. Request history persists
 	// the record id it fulfilled, so status reads can follow a record whose
@@ -3016,10 +3098,11 @@ func buildBookLiveProjection(client *chaptarr.Client) (*bookLiveProjection, erro
 		}
 	}
 	projection := &bookLiveProjection{
-		Identities: chaptarr.IndexBookIdentities(books),
-		Formats:    make(map[string]map[string]string),
-		Unresolved: make(map[string]bool),
-		Records:    make(map[int]bookLiveRecord, len(books)),
+		NarrationSources: make(map[string]int),
+		Identities:       chaptarr.IndexBookIdentities(books),
+		Formats:          make(map[string]map[string]string),
+		Unresolved:       make(map[string]bool),
+		Records:          make(map[int]bookLiveRecord, len(books)),
 	}
 	for _, book := range books {
 		if book.ID <= 0 {
@@ -3053,6 +3136,19 @@ func buildBookLiveProjection(client *chaptarr.Client) (*bookLiveProjection, erro
 			recs := records[format]
 			if len(recs) == 0 {
 				continue
+			}
+			if format == BookFormatAudiobook && recs[0].AuthorID > 0 {
+				source := recs[0].ID
+				for _, rec := range recs {
+					if rec.AuthorID != recs[0].AuthorID {
+						source = 0
+						break
+					}
+					source = min(source, rec.ID)
+				}
+				if source > 0 {
+					projection.NarrationSources[id] = source
+				}
 			}
 			status := StatusUnavailable
 			for _, rec := range recs {
@@ -3483,6 +3579,8 @@ func (s *Service) GetRequests(userID int64) ([]RequestLog, error) {
 			history[i].log.BookFormatWait = &wait
 		}
 		requests[i] = history[i].log
+		requests[i].RequestMode, requests[i].SourceSeasons = savedMediaIntent(s.db, requests[i].RequestID)
+		requests[i].RequestScope = savedTVScope(s.db, requests[i].RequestID)
 		if s.hasDispatch(requests[i].RequestID) {
 			p := PendingRequest{ID: requests[i].RequestID}
 			s.attachPendingDelivery(&p)
@@ -3493,7 +3591,36 @@ func (s *Service) GetRequests(userID int64) ([]RequestLog, error) {
 			}
 		}
 	}
-	return s.hideBlockedRequests(userID, s.userIsAdmin(userID), requests)
+	visible, err := s.hideBlockedRequests(userID, s.userIsAdmin(userID), requests)
+	if err != nil {
+		return nil, err
+	}
+	if s.mediaAvailability != nil {
+		for i := range visible {
+			row := &visible[i]
+			if row.MediaType != "movie" && row.MediaType != "tv" {
+				continue
+			}
+			// Saved decisions retain their original meaning. Playback and
+			// following are separate projections, filtered after title policy.
+			if _, e := s.deliveryInstance(userID, row.MediaType, row.InstanceID); e != nil {
+				continue
+			}
+			projection := &StatusResponse{Status: row.Status, Match: row.Match}
+			if e := s.attachMediaAvailability(context.Background(), userID, row.TmdbID, row.MediaType, row.InstanceID, projection); e == nil {
+				row.Availability = projection.Availability
+				row.Following = projection.Following
+			} else if errors.Is(e, ErrContentPolicyUnavailable) {
+				return nil, e
+			}
+			if _, e := s.deliveryInstance(userID, row.MediaType, row.InstanceID); e != nil {
+				row.Availability = nil
+				row.StatusKnown = false
+				row.Status = StatusUnavailable
+			}
+		}
+	}
+	return s.hideBlockedRequests(userID, s.userIsAdmin(userID), visible)
 }
 
 // overlayLiveStatuses recomputes each history row's status from the live arr
@@ -3562,6 +3689,22 @@ func (s *Service) overlayLiveStatuses(userID int64, history []historyRow) {
 			// Legacy unscoped rows cannot be safely attributed after a user's
 			// default changes, so their point-in-time state remains untouched.
 			if row.foreignID == "" || row.instanceID == "" {
+				continue
+			}
+			n, err := s.loadNarration(row.log.RequestID)
+			if err != nil {
+				row.log.StatusKnown = false
+				continue
+			}
+			if n != nil {
+				if row.log.Status != StatusDenied {
+					status, e := s.liveNarration(context.Background(), userID, row.log.RequestID, row.instanceID, row.foreignID, *n)
+					if e != nil {
+						row.log.StatusKnown = false
+					} else {
+						row.log.Status = status
+					}
+				}
 				continue
 			}
 			instanceID := row.instanceID
@@ -3837,7 +3980,11 @@ func (s *Service) scanPending(parked bool) ([]PendingRequest, error) {
 		`SELECT r.id, r.user_id, COALESCE(u.username, ''), r.tmdb_id, COALESCE(r.tvdb_id, 0), COALESCE(r.foreign_id, ''), r.media_type, r.title, COALESCE(r.book_format, ''), COALESCE(r.instance_id, ''),
 		        COALESCE(si.name, ''),
 		        CASE WHEN r.media_type = 'book' THEN 1 + (SELECT COUNT(*) FROM book_request_waiters bw WHERE bw.request_id = r.id AND bw.user_id <> r.user_id) ELSE 1 END,
-		        COALESCE(r.season_scope, ''), COALESCE(r.quality_profile_id, 0), r.requested_at, COALESCE(r.park_reason, ''), COALESCE(r.add_failure_reason, '')
+		        COALESCE(r.season_scope, ''), COALESCE(r.quality_profile_id, 0), r.requested_at, COALESCE(r.park_reason, ''), COALESCE(r.add_failure_reason, ''),
+		        r.media_type='movie' AND (r.movie_profile_pinned OR EXISTS (
+		            SELECT 1 FROM user_radarr_request_profiles p WHERE p.user_id=r.user_id AND p.instance_id=r.instance_id)),
+		        r.media_type='tv' AND (r.tv_profile_pinned OR EXISTS (
+		            SELECT 1 FROM user_sonarr_request_profiles p WHERE p.user_id=r.user_id AND p.instance_id=r.instance_id))
 		 FROM request_log r
 		 LEFT JOIN users u ON u.id = r.user_id
 		 LEFT JOIN service_instances si ON si.id = r.instance_id
@@ -3853,7 +4000,7 @@ func (s *Service) scanPending(parked bool) ([]PendingRequest, error) {
 	for rows.Next() {
 		var p PendingRequest
 		var parkReason string
-		if err := rows.Scan(&p.ID, &p.UserID, &p.Username, &p.TmdbID, &p.TvdbID, &p.ForeignID, &p.MediaType, &p.Title, &p.BookFormat, &p.InstanceID, &p.InstanceName, &p.RequesterCount, &p.SeasonScope, &p.QualityProfileID, &p.RequestedAt, &parkReason, &p.AddFailureReason); err != nil {
+		if err := rows.Scan(&p.ID, &p.UserID, &p.Username, &p.TmdbID, &p.TvdbID, &p.ForeignID, &p.MediaType, &p.Title, &p.BookFormat, &p.InstanceID, &p.InstanceName, &p.RequesterCount, &p.SeasonScope, &p.QualityProfileID, &p.RequestedAt, &parkReason, &p.AddFailureReason, &p.MovieProfileRestricted, &p.TVProfileRestricted); err != nil {
 			return nil, fmt.Errorf("scan pending request: %w", err)
 		}
 		if p.MediaType == "book" {
@@ -3866,7 +4013,26 @@ func (s *Service) scanPending(parked bool) ([]PendingRequest, error) {
 		}
 		out = append(out, p)
 	}
-	return out, rows.Err()
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].RequestMode, out[i].SourceSeasons = savedMediaIntent(s.db, out[i].ID)
+		out[i].RequestScope = savedTVScope(s.db, out[i].ID)
+		if out[i].MediaType == "movie" || out[i].MediaType == "tv" {
+			saved, err := loadDestination(s.db, out[i].ID)
+			if err != nil && !errors.Is(err, errDestinationMissing) {
+				return nil, err
+			}
+			out[i].OriginalDestination, out[i].EffectiveDestination = destinationSummaries(saved)
+		}
+		if !parked && (out[i].MediaType == "movie" || out[i].MediaType == "tv") {
+			s.attachPendingDelivery(&out[i])
+		}
+	}
+	return out, nil
 }
 
 // loadRequest reads a request_log row into a resolvedRequest plus its status.
@@ -3874,9 +4040,9 @@ func (s *Service) loadRequest(requestID int64) (*resolvedRequest, string, error)
 	var r resolvedRequest
 	var status string
 	err := s.db.QueryRow(
-		"SELECT user_id, tmdb_id, COALESCE(tvdb_id, 0), COALESCE(foreign_id, ''), COALESCE(book_format, ''), COALESCE(instance_id, ''), media_type, title, status, COALESCE(season_scope, ''), COALESCE(quality_profile_id, 0), COALESCE(search_term, ''), COALESCE(park_reason,'') FROM request_log WHERE id = ?",
+		"SELECT user_id, tmdb_id, COALESCE(tvdb_id, 0), COALESCE(foreign_id, ''), COALESCE(book_format, ''), COALESCE(instance_id, ''), media_type, title, status, COALESCE(season_scope, ''), COALESCE(quality_profile_id, 0), COALESCE(search_term, ''), COALESCE(park_reason,''), movie_profile_pinned, tv_profile_pinned FROM request_log WHERE id = ?",
 		requestID,
-	).Scan(&r.userID, &r.tmdbID, &r.tvdbID, &r.foreignID, &r.bookFormat, &r.instanceID, &r.mediaType, &r.title, &status, &r.seasonScope, &r.qualityProfileID, &r.searchTerm, &r.parkReason)
+	).Scan(&r.userID, &r.tmdbID, &r.tvdbID, &r.foreignID, &r.bookFormat, &r.instanceID, &r.mediaType, &r.title, &status, &r.seasonScope, &r.qualityProfileID, &r.searchTerm, &r.parkReason, &r.movieProfilePinned, &r.tvProfilePinned)
 	if err == sql.ErrNoRows {
 		return nil, "", fmt.Errorf("request not found")
 	}
@@ -3884,6 +4050,10 @@ func (s *Service) loadRequest(requestID int64) (*resolvedRequest, string, error)
 		return nil, "", fmt.Errorf("load request: %w", err)
 	}
 	if r.mediaType == "book" {
+		r.narration, err = s.loadNarration(requestID)
+		if err != nil {
+			return nil, "", err
+		}
 		r.bookFormat = normalizeBookFormat(r.bookFormat)
 		if !validBookFormat(r.bookFormat) {
 			return nil, "", fmt.Errorf("request has unsupported book_format %q", r.bookFormat)
@@ -3892,6 +4062,19 @@ func (s *Service) loadRequest(requestID int64) (*resolvedRequest, string, error)
 	// An explicit season list was stored as JSON in season_scope; decode it so
 	// approval replays the explicit season selection the requester chose.
 	r.seasonNumbers = decodeSeasonNumbers(r.seasonScope)
+	// Missing pre-feature rows deliberately retain the original arr-copy
+	// delivery semantics; scanning never converts accepted intent.
+	r.requestMode = RequestModeLibraryCopy
+	_ = s.db.QueryRow(`SELECT mode,requires_media_coverage,source_scope FROM request_media_modes WHERE request_id=?`, requestID).Scan(&r.requestMode, &r.mediaCoverageRequired, &r.mediaScope)
+	if r.mediaType == "tv" {
+		if target, _, _, e := s.loadTVTarget(requestID); e == nil {
+			r.explicitMissingTV = target.ExplicitMissing
+			if target.RequestMode == RequestModeMissing {
+				r.requestMode = RequestModeMissing
+				r.mediaCoverageRequired, r.mediaScope = target.MediaCoverageRequired, target.MediaScope
+			}
+		}
+	}
 	return &r, status, nil
 }
 
@@ -3917,6 +4100,9 @@ func (s *Service) ApproveRequest(adminID, requestID int64, override *DecisionOve
 	if err != nil {
 		return nil, err
 	}
+	if override != nil && (!override.destinationSelection.valid() || (override.destinationSelection.supplied() && r.mediaType != "movie" && r.mediaType != "tv")) {
+		return nil, errInvalidDestination
+	}
 	if status == StatusPending {
 		if r.instanceID == "" {
 			return nil, fmt.Errorf("request has no verified destination; close it and submit a new request to an assigned instance")
@@ -3931,11 +4117,14 @@ func (s *Service) ApproveRequest(adminID, requestID int64, override *DecisionOve
 		}
 	}
 	if r.mediaType == "tv" && status == StatusPending && !s.hasDispatch(requestID) {
+		if err := s.checkContentPolicy(r.userID, s.userIsAdmin(r.userID), "tv", r.tmdbID); err != nil {
+			return nil, err
+		}
 		if err := s.migrateTVApproval(requestID, r); err != nil {
 			return nil, err
 		}
 	}
-	if s.hasDispatch(requestID) {
+	if r.mediaType == "music" || s.hasDispatch(requestID) {
 		return s.approveDelivery(adminID, requestID, override)
 	}
 	resp, err := s.fulfillPendingRequest(adminID, requestID, override, false)
@@ -4915,7 +5104,7 @@ func (s *Service) DenyRequest(adminID, requestID int64, reason string) error {
 // explicit instanceID scopes the profiles to that library (profiles live
 // inside an instance, so a selection on one library must never offer a
 // sibling's profile ids); empty resolves the user's effective default.
-func (s *Service) GetRequestOptions(userID int64, isAdmin bool, mediaType, instanceID string) (*RequestOptions, error) {
+func (s *Service) GetRequestOptions(userID int64, isAdmin bool, mediaType, instanceID string, titleID ...int) (*RequestOptions, error) {
 	role, err := requestquota.Role(s.db, userID)
 	if err != nil {
 		return nil, err
@@ -4935,53 +5124,88 @@ func (s *Service) GetRequestOptions(userID int64, isAdmin bool, mediaType, insta
 	if err != nil {
 		return nil, err
 	}
-	if eff.AllowQualityChoice && mediaType != "book" && mediaType != "music" {
-		profiles, err := s.qualityProfilesForInstance(userID, mediaType, instanceID)
+	withDestination := (mediaType == "movie" || mediaType == "tv") && len(titleID) > 0 && titleID[0] > 0
+	if withDestination {
+		instanceID, err = s.destinationLibrary(userID, instanceID, destinationService(mediaType))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if mediaType == "tv" {
+		if err := s.fillTVRequestOptions(opts, userID, instanceID); err != nil {
+			return nil, err
+		}
+		if withDestination {
+			opts.DestinationOptions, err = s.tvRequestOptions(userID, instanceID, titleID[0])
+		}
+		return opts, err
+	}
+	if opts.CanChooseQuality {
+		profiles, err := s.movieProfilesForInstance(userID, instanceID)
 		if err != nil {
 			return nil, err
 		}
 		opts.QualityProfiles = profiles
 	}
-	return opts, nil
-}
-
-// qualityProfiles fetches the selectable quality profiles for a media type from
-// userID's source instance (userID 0 = global default).
-func (s *Service) qualityProfiles(userID int64, mediaType string) []QualityProfile {
-	out, _ := s.qualityProfilesForInstance(userID, mediaType, "")
-	return out
-}
-
-// qualityProfilesForInstance is qualityProfiles scoped to a selected library.
-// Authorization failures surface so a forbidden selection is refused rather
-// than answered with the default library's profiles; an unreachable arr still
-// degrades to an empty list.
-func (s *Service) qualityProfilesForInstance(userID int64, mediaType, instanceID string) ([]QualityProfile, error) {
-	out := []QualityProfile{}
-	if mediaType == "tv" {
-		c, _, err := s.resolveSonarr(userID, instanceID)
+	if withDestination {
+		opts.DestinationOptions, err = s.movieRequestOptions(userID, instanceID, titleID[0])
 		if err != nil {
 			return nil, err
 		}
-		if c != nil {
+	}
+	return opts, nil
+}
+
+// globalQualityProfiles reads the configured default for the admin editor.
+// Requester routing requires real user grants and cannot represent this scope
+// with a synthetic user ID.
+func (s *Service) globalQualityProfiles(mediaType string) []QualityProfile {
+	out := []QualityProfile{}
+	if s.registry == nil {
+		return out
+	}
+	if mediaType == "tv" {
+		c, _, err := s.registry.GetDefaultSonarrClient()
+		if err == nil && c != nil {
 			if ps, err := c.GetQualityProfiles(); err == nil {
 				for _, p := range ps {
 					out = append(out, QualityProfile{ID: p.ID, Name: p.Name})
 				}
 			}
 		}
-		return out, nil
+		return out
 	}
-	c, _, err := s.resolveRadarr(userID, instanceID)
-	if err != nil {
-		return nil, err
-	}
-	if c != nil {
+	c, _, err := s.registry.GetDefaultRadarrClient()
+	if err == nil && c != nil {
 		if ps, err := c.GetQualityProfiles(); err == nil {
 			for _, p := range ps {
 				out = append(out, QualityProfile{ID: p.ID, Name: p.Name})
 			}
 		}
+	}
+	return out
+}
+
+// Authorization failures surface rather than answering with a different library.
+func (s *Service) movieProfilesForInstance(userID int64, instanceID string) ([]QualityProfile, error) {
+	out := []QualityProfile{}
+	c, id, err := s.resolveRadarr(userID, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if c != nil {
+		profiles, readErr := readLiveMovieProfiles(c)
+		if _, _, err = s.resolveRadarr(userID, id); err != nil {
+			return nil, err
+		}
+		policy, err := radarrProfilePolicies.read(s.db, userID, id)
+		if err != nil {
+			return nil, err
+		}
+		if readErr != nil && len(policy) != 0 {
+			return nil, readErr
+		}
+		return policy.filter(profiles), nil
 	}
 	return out, nil
 }
@@ -4990,9 +5214,11 @@ func (s *Service) qualityProfilesForInstance(userID int64, mediaType, instanceID
 // for the admin settings editor.
 func (s *Service) GetAdminSettings() *AdminSettingsView {
 	return &AdminSettingsView{
-		Settings:       s.GetGlobalSettings(),
-		RadarrProfiles: s.qualityProfiles(0, "movie"),
-		SonarrProfiles: s.qualityProfiles(0, "tv"),
+		Settings:                  s.GetGlobalSettings(),
+		RadarrProfiles:            s.globalQualityProfiles("movie"),
+		SonarrProfiles:            s.globalQualityProfiles("tv"),
+		RadarrRequestDestinations: true,
+		SonarrRequestDestinations: true,
 	}
 }
 
@@ -5206,15 +5432,6 @@ func sonarrMonitor(scope string) string {
 	default:
 		return "all"
 	}
-}
-
-func radarrProfileExists(profiles []radarr.QualityProfile, id int) bool {
-	for _, p := range profiles {
-		if p.ID == id {
-			return true
-		}
-	}
-	return false
 }
 
 func sonarrProfileExists(profiles []sonarr.QualityProfile, id int) bool {

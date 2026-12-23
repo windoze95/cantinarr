@@ -1,3 +1,4 @@
+import 'package:cantinarr/l10n/l10n.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,9 +9,11 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_panel.dart';
 import '../../../core/widgets/settings_highlight.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../../settings/settings_anchors.dart';
 import '../data/ai_provider_models.dart';
+import 'model_fallback_setting.dart';
 import '../data/ai_settings_service.dart';
 import '../data/codex_oauth_service.dart';
 import '../data/grok_oauth_service.dart';
@@ -35,6 +38,7 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
   Object get _draftValues => [
         _provider,
         _model,
+        _modelFallbackEnabled,
         if (_model == _customModel) _customModelController.text,
       ];
   static const _customModel = '__custom__';
@@ -43,6 +47,7 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
   late final TextEditingController _customModelController;
   String? _provider;
   String? _model;
+  bool _modelFallbackEnabled = false;
   bool _saving = false;
   bool _clearing = false;
   bool _personalExpanded = false;
@@ -64,6 +69,7 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
   void _ensureSelection(AiSettings settings) {
     if (_provider != null) return;
     final configured = settings.personal.config;
+    _modelFallbackEnabled = configured?.modelFallbackEnabled ?? false;
     // Nothing chosen yet: adopt the server-advertised zero-config default
     // (OpenAI OAuth + the fast tier) before falling back to list order.
     final fallback = settings.provider(settings.defaultProvider ?? '') != null
@@ -98,6 +104,8 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
   void _selectProvider(AiSettings settings, String provider) {
     final option = settings.provider(provider);
     setState(() {
+      _modelFallbackEnabled = settings.personal.config?.provider == provider &&
+          (settings.personal.config?.modelFallbackEnabled ?? false);
       _provider = provider;
       _model = option?.models.firstOrNull?.id ?? _customModel;
       _apiKeyController.clear();
@@ -114,14 +122,15 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
   }
 
   Future<void> _saveAndUse(AiSettings settings, {bool saveKey = false}) async {
+    if (_saving || _clearing) return;
     final provider = _provider;
     final model = _selectedModel();
     if (provider == null || model == null) {
-      _message('Choose a model or enter a custom model ID.');
+      _message(context.l10n.settingsChooseAModelOrEnterACustomModel);
       return;
     }
     if (saveKey && _apiKeyController.text.trim().isEmpty) {
-      _message('Enter an API key first.');
+      _message(context.l10n.settingsEnterAnApiKeyFirst);
       return;
     }
 
@@ -131,16 +140,21 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
       await service.usePersonal(
         provider: provider,
         model: model,
+        modelFallbackEnabled: settings.provider(provider)?.modelFallback != null
+            ? _modelFallbackEnabled
+            : null,
         apiKey: saveKey ? _apiKeyController.text.trim() : null,
       );
-      _apiKeyController.clear();
+      if (saveKey) _apiKeyController.clear();
       _draft.markSaved(_draftValues);
       await _refresh();
       _message(
-        'Personal ${settings.providerLabel(provider)} passed its test and is now active.',
+        context.l10n.settingsMessagePersonalValue1SettingsSaved(
+            (settings.providerLabel(provider)).toString()),
       );
     } catch (error) {
-      _message(_friendlyError(error, 'Could not update personal AI access.'));
+      _message(_friendlyError(
+          error, context.l10n.settingsCouldNotUpdatePersonalAiAccess));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -150,20 +164,20 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text('Remove ${settings.providerLabel(provider)} key?'),
-        content: const Text(
-          'The key will be deleted. If this is your selected personal '
-          'provider, AI will stop rather than silently use included access.',
+        title: Text(context.l10n.settingsMessageRemoveValue1Key(
+            (settings.providerLabel(provider)).toString())),
+        content: Text(
+          context.l10n.settingsTheKeyWillBeDeletedIfThisIs,
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Cancel'),
+            child: Text(context.l10n.settingsCancel),
           ),
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(true),
-            child:
-                const Text('Remove', style: TextStyle(color: AppTheme.error)),
+            child: Text(context.l10n.settingsRemove,
+                style: TextStyle(color: AppTheme.error)),
           ),
         ],
       ),
@@ -174,9 +188,11 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
     try {
       await ref.read(aiSettingsServiceProvider).deleteApiKey(provider);
       await _refresh();
-      _message('${settings.providerLabel(provider)} key removed.');
+      _message(context.l10n.settingsMessageValue1KeyRemoved(
+          (settings.providerLabel(provider)).toString()));
     } catch (error) {
-      _message(_friendlyError(error, 'Could not remove the API key.'));
+      _message(
+          _friendlyError(error, context.l10n.settingsCouldNotRemoveTheApiKey));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -188,9 +204,11 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
       await ref.read(aiSettingsServiceProvider).useIncluded();
       await _refresh();
       if (mounted) setState(() => _personalExpanded = false);
-      _message('Included AI selected. Your personal credentials were kept.');
+      _message(context
+          .l10n.settingsIncludedAiSelectedYourPersonalCredentialsWereKept);
     } catch (error) {
-      _message(_friendlyError(error, 'Could not select included AI.'));
+      _message(
+          _friendlyError(error, context.l10n.settingsCouldNotSelectIncludedAi));
     } finally {
       if (mounted) setState(() => _clearing = false);
     }
@@ -242,12 +260,12 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
     final settings = ref.watch(aiSettingsProvider);
     return Scaffold(
       appBar: AppBar(
-        title: const Text('AI Access'),
+        title: Text(context.l10n.settingsAiAccess),
         actions: [
           IconButton(
             onPressed: () => ref.invalidate(aiSettingsProvider),
             icon: const Icon(Icons.refresh_rounded),
-            tooltip: 'Refresh AI access',
+            tooltip: context.l10n.settingsRefreshAiAccess,
           ),
         ],
       ),
@@ -269,55 +287,135 @@ class _AiAccessScreenState extends ConsumerState<AiAccessScreen> {
   }
 
   Widget _buildSettings(AiSettings settings) {
-    final includedActive =
-        settings.effective.source == AiAccessSource.shared &&
-            settings.effective.available;
-    return ListView(
-      // Build every child while a settings-search highlight needs to find
-      // its anchor (see SettingsHighlight).
-      cacheExtent: SettingsHighlight.cacheExtentFor(widget.highlightId),
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-      children: [
-        _EffectiveSourcePanel(settings: settings),
-        const SizedBox(height: 22),
-        SettingsHighlight(
-          anchorId: SettingsAnchors.aiAccessIncluded,
-          highlightId: widget.highlightId,
-          child: _IncludedSourcePanel(
-            settings: settings,
-            clearing: _clearing,
-            onUseIncluded: _useIncluded,
-          ),
-        ),
-        const SizedBox(height: 16),
-        SettingsHighlight(
-          anchorId: SettingsAnchors.aiAccessPersonal,
-          highlightId: widget.highlightId,
-          child: _PersonalSourcePanel(
-            settings: settings,
-            provider: _provider,
-            model: _model,
-            customModelValue: _customModel,
-            customModelController: _customModelController,
-            apiKeyController: _apiKeyController,
-            saving: _saving,
-            collapsed: includedActive && !_personalExpanded,
-            onToggleCollapsed: includedActive
-                ? () => setState(() => _personalExpanded = !_personalExpanded)
-                : null,
-            onProviderSelected: (provider) =>
-                _selectProvider(settings, provider),
-            onModelSelected: (model) => setState(() => _model = model),
-            onSaveKeyAndUse: () => _saveAndUse(settings, saveKey: true),
-            onUseConfigured: () => _saveAndUse(settings),
-            onDeleteKey: (provider) => _deleteKey(settings, provider),
-            onManageOAuth: () => _openOAuth(_provider),
-          ),
-        ),
-      ],
+    final includedActive = settings.effective.source == AiAccessSource.shared &&
+        settings.effective.available;
+    final option = settings.provider(_provider ?? '');
+    final configured =
+        option != null && settings.personal.isConfigured(option.id);
+    final active = settings.effective.source == AiAccessSource.personal &&
+        settings.personal.config?.provider == option?.id;
+    // A replacement key and a model-only edit have different payloads.
+    // Listen to the key even when its editor has scrolled out of the list.
+    return ListenableBuilder(
+      listenable: _apiKeyController,
+      builder: (context, _) {
+        final _PersonalSave? action;
+        if (option == null ||
+            (includedActive && !_personalExpanded) ||
+            (option.usesOAuth && !configured)) {
+          action = null;
+        } else if (!option.usesOAuth &&
+            (_apiKeyController.text.isNotEmpty || !configured)) {
+          action = _PersonalSave.key;
+        } else if (active) {
+          action = _PersonalSave.settings;
+        } else {
+          action =
+              option.usesOAuth ? _PersonalSave.oauth : _PersonalSave.savedKey;
+        }
+        Widget button(_PersonalSave kind, FocusNode? focus) =>
+            _personalButton(settings, option!, configured, kind, focus);
+        return SettingsSaveAction(
+          hasChanges: () =>
+              action != null &&
+              (_apiKeyController.text.isNotEmpty ||
+                  _draft.hasChanges(_draftValues)),
+          edits: _customModelController,
+          button: (focus) =>
+              action == null ? const SizedBox.shrink() : button(action, focus),
+          content: (inline) => _sourceList(settings, includedActive,
+              (kind) => kind == action ? inline : button(kind, null)),
+        );
+      },
     );
   }
+
+  Widget _personalButton(AiSettings settings, AiProviderOption option,
+      bool configured, _PersonalSave kind, FocusNode? focus) {
+    final use = _saving
+        ? null
+        : () => _saveAndUse(settings, saveKey: kind == _PersonalSave.key);
+    return switch (kind) {
+      _PersonalSave.key => ElevatedButton.icon(
+          focusNode: focus,
+          onPressed: use,
+          icon: _saving
+              ? const SizedBox.square(
+                  dimension: 17,
+                  child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.lock_outline_rounded, size: 18),
+          label: Text(configured
+              ? context.l10n.settingsReplaceKeyUse
+              : context.l10n.settingsSaveKeyUse),
+        ),
+      _PersonalSave.settings => OutlinedButton(
+          focusNode: focus,
+          onPressed: use,
+          child: Text(context.l10n.settingsSavePersonalAiSettings)),
+      _PersonalSave.savedKey => OutlinedButton(
+          focusNode: focus,
+          onPressed: use,
+          child: Text(
+              context.l10n.settingsMessageUseSavedValue1Key(option.label))),
+      _PersonalSave.oauth => ElevatedButton(
+          focusNode: focus,
+          onPressed: use,
+          child: Text(context.l10n
+              .settingsMessageUsePersonalValue1(_oauthBrand(option)))),
+    };
+  }
+
+  Widget _sourceList(AiSettings settings, bool includedActive,
+          Widget Function(_PersonalSave) button) =>
+      ListView(
+        // Build every child while a settings-search highlight needs to find
+        // its anchor (see SettingsHighlight).
+        cacheExtent: SettingsHighlight.cacheExtentFor(widget.highlightId),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+        children: [
+          _EffectiveSourcePanel(settings: settings),
+          const SizedBox(height: 22),
+          SettingsHighlight(
+            anchorId: SettingsAnchors.aiAccessIncluded,
+            highlightId: widget.highlightId,
+            child: _IncludedSourcePanel(
+              settings: settings,
+              clearing: _clearing,
+              onUseIncluded: _useIncluded,
+            ),
+          ),
+          const SizedBox(height: 16),
+          SettingsHighlight(
+            anchorId: SettingsAnchors.aiAccessPersonal,
+            highlightId: widget.highlightId,
+            child: _PersonalSourcePanel(
+              settings: settings,
+              provider: _provider,
+              model: _model,
+              customModelValue: _customModel,
+              customModelController: _customModelController,
+              apiKeyController: _apiKeyController,
+              saving: _saving,
+              modelFallbackEnabled: _modelFallbackEnabled,
+              onFallbackChanged: (value) =>
+                  setState(() => _modelFallbackEnabled = value),
+              collapsed: includedActive && !_personalExpanded,
+              onToggleCollapsed: includedActive
+                  ? () => setState(() => _personalExpanded = !_personalExpanded)
+                  : null,
+              onProviderSelected: (provider) =>
+                  _selectProvider(settings, provider),
+              onModelSelected: (model) => setState(() => _model = model),
+              saveButton: button,
+              onDeleteKey: (provider) => _deleteKey(settings, provider),
+              onManageOAuth: () => _openOAuth(_provider),
+            ),
+          ),
+        ],
+      );
 }
+
+enum _PersonalSave { key, settings, savedKey, oauth }
 
 class _EffectiveSourcePanel extends StatelessWidget {
   final AiSettings settings;
@@ -335,9 +433,9 @@ class _EffectiveSourcePanel extends StatelessWidget {
             ? AppTheme.warning
             : AppTheme.signal;
     final sourceLabel = switch (effective.source) {
-      AiAccessSource.personal => 'Personal',
-      AiAccessSource.shared => 'Included',
-      AiAccessSource.none => 'No active source',
+      AiAccessSource.personal => context.l10n.settingsPersonal,
+      AiAccessSource.shared => context.l10n.settingsIncluded,
+      AiAccessSource.none => context.l10n.settingsNoActiveSource,
     };
     final provider = effective.provider.isEmpty
         ? ''
@@ -369,7 +467,9 @@ class _EffectiveSourcePanel extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  effective.available ? 'POWERING YOUR ASSISTANT' : 'AI SOURCE',
+                  effective.available
+                      ? context.l10n.settingsPoweringYourAssistant
+                      : context.l10n.settingsAiSource,
                   style: TextStyle(
                     color: color,
                     fontSize: 10,
@@ -395,9 +495,9 @@ class _EffectiveSourcePanel extends StatelessWidget {
                 ],
                 if (personalBroken) ...[
                   const SizedBox(height: 9),
-                  const Text(
-                    'Your personal choice needs attention. Cantinarr did not '
-                    'fall back to the server account.',
+                  Text(
+                    context.l10n
+                        .settingsYourPersonalChoiceNeedsAttentionCantinarrDidNot,
                     style: TextStyle(
                       color: AppTheme.warning,
                       fontSize: 13,
@@ -407,7 +507,7 @@ class _EffectiveSourcePanel extends StatelessWidget {
                 ] else if (!effective.available) ...[
                   const SizedBox(height: 9),
                   Text(
-                    _reasonCopy(effective.reason),
+                    _reasonCopy(context, effective.reason),
                     style: const TextStyle(
                       color: AppTheme.textSecondary,
                       fontSize: 13,
@@ -432,12 +532,13 @@ class _PersonalSourcePanel extends StatelessWidget {
   final TextEditingController customModelController;
   final TextEditingController apiKeyController;
   final bool saving;
+  final bool modelFallbackEnabled;
+  final ValueChanged<bool> onFallbackChanged;
   final bool collapsed;
   final VoidCallback? onToggleCollapsed;
   final ValueChanged<String> onProviderSelected;
   final ValueChanged<String> onModelSelected;
-  final VoidCallback onSaveKeyAndUse;
-  final VoidCallback onUseConfigured;
+  final Widget Function(_PersonalSave) saveButton;
   final ValueChanged<String> onDeleteKey;
   final VoidCallback onManageOAuth;
 
@@ -449,12 +550,13 @@ class _PersonalSourcePanel extends StatelessWidget {
     required this.customModelController,
     required this.apiKeyController,
     required this.saving,
+    required this.modelFallbackEnabled,
+    required this.onFallbackChanged,
     required this.collapsed,
     required this.onToggleCollapsed,
     required this.onProviderSelected,
     required this.onModelSelected,
-    required this.onSaveKeyAndUse,
-    required this.onUseConfigured,
+    required this.saveButton,
     required this.onDeleteKey,
     required this.onManageOAuth,
   });
@@ -475,9 +577,11 @@ class _PersonalSourcePanel extends StatelessWidget {
     final collapsible = onToggleCollapsed != null;
     final header = _SourceHeader(
       icon: Icons.person_outline_rounded,
-      eyebrow: 'PERSONAL',
-      title: 'Your provider',
-      status: active ? 'Selected' : 'Optional override',
+      eyebrow: context.l10n.settingsPersonal2,
+      title: context.l10n.settingsYourProvider,
+      status: active
+          ? context.l10n.settingsSelected
+          : context.l10n.settingsOptionalOverride,
       active: active,
       trailing: collapsible
           ? Icon(
@@ -498,11 +602,9 @@ class _PersonalSourcePanel extends StatelessWidget {
             children: [
               header,
               const SizedBox(height: 7),
-              const Text(
-                'Included AI already powers your assistant, so a personal '
-                'provider is not needed. Tap to set one up anyway.',
-                style:
-                    TextStyle(color: AppTheme.textSecondary, height: 1.42),
+              Text(
+                context.l10n.settingsIncludedAiAlreadyPowersYourAssistantSoA,
+                style: TextStyle(color: AppTheme.textSecondary, height: 1.42),
               ),
             ],
           ),
@@ -524,9 +626,8 @@ class _PersonalSourcePanel extends StatelessWidget {
           else
             header,
           const SizedBox(height: 7),
-          const Text(
-            'A personal provider takes priority over included AI. Keys and '
-            'OAuth authorizations stay encrypted on your Cantinarr server.',
+          Text(
+            context.l10n.settingsAPersonalProviderTakesPriorityOverIncludedAi,
             style: TextStyle(color: AppTheme.textSecondary, height: 1.42),
           ),
           const SizedBox(height: 16),
@@ -549,8 +650,8 @@ class _PersonalSourcePanel extends StatelessWidget {
               key: ValueKey('personal-model-${option.id}-$modelValue'),
               initialValue: modelValue,
               isExpanded: true,
-              decoration: const InputDecoration(
-                labelText: 'Model',
+              decoration: InputDecoration(
+                labelText: context.l10n.settingsModel,
                 isDense: true,
               ),
               items: [
@@ -562,7 +663,7 @@ class _PersonalSourcePanel extends StatelessWidget {
                 ),
                 DropdownMenuItem(
                   value: customModelValue,
-                  child: const Text('Custom model ID'),
+                  child: Text(context.l10n.settingsCustomModelId),
                 ),
               ],
               onChanged: (value) {
@@ -573,8 +674,8 @@ class _PersonalSourcePanel extends StatelessWidget {
               const SizedBox(height: 12),
               TextField(
                 controller: customModelController,
-                decoration: const InputDecoration(
-                  labelText: 'Custom model ID',
+                decoration: InputDecoration(
+                  labelText: context.l10n.settingsCustomModelId,
                   isDense: true,
                 ),
               ),
@@ -584,10 +685,10 @@ class _PersonalSourcePanel extends StatelessWidget {
               _OAuthActions(
                 brand: _oauthBrand(option),
                 configured: configured,
-                active: activeThisProvider,
-                saving: saving,
                 onManage: onManageOAuth,
-                onUse: onUseConfigured,
+                useButton: configured && !activeThisProvider
+                    ? saveButton(_PersonalSave.oauth)
+                    : null,
               )
             else ...[
               TextField(
@@ -596,10 +697,11 @@ class _PersonalSourcePanel extends StatelessWidget {
                 enableSuggestions: false,
                 autocorrect: false,
                 decoration: InputDecoration(
-                  labelText: '${option.label} API key',
+                  labelText: context.l10n
+                      .settingsMessageValue1ApiKey((option.label).toString()),
                   hintText: configured
-                      ? 'Enter a new key to replace the saved one'
-                      : 'Paste a personal API key',
+                      ? context.l10n.settingsEnterANewKeyToReplaceTheSaved
+                      : context.l10n.settingsPasteAPersonalApiKey,
                   prefixIcon: const Icon(Icons.key_rounded),
                   isDense: true,
                 ),
@@ -608,18 +710,7 @@ class _PersonalSourcePanel extends StatelessWidget {
               Row(
                 children: [
                   Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: saving ? null : onSaveKeyAndUse,
-                      icon: saving
-                          ? const SizedBox(
-                              width: 17,
-                              height: 17,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.lock_outline_rounded, size: 18),
-                      label: Text(
-                          configured ? 'Replace key & use' : 'Save key & use'),
-                    ),
+                    child: saveButton(_PersonalSave.key),
                   ),
                   if (configured) ...[
                     const SizedBox(width: 8),
@@ -627,23 +718,28 @@ class _PersonalSourcePanel extends StatelessWidget {
                       onPressed: saving ? null : () => onDeleteKey(option.id),
                       icon: const Icon(Icons.delete_outline_rounded),
                       color: AppTheme.error,
-                      tooltip: 'Remove ${option.label} key',
+                      tooltip: context.l10n.settingsMessageRemoveValue1Key2(
+                          (option.label).toString()),
                     ),
                   ],
                 ],
               ),
               if (configured && !activeThisProvider) ...[
                 const SizedBox(height: 8),
-                OutlinedButton(
-                  onPressed: saving ? null : onUseConfigured,
-                  child: Text('Use saved ${option.label} key'),
-                ),
+                saveButton(_PersonalSave.savedKey),
               ],
             ],
+            ModelFallbackSetting(
+              provider: option,
+              enabled: modelFallbackEnabled,
+              onChanged: saving ? null : onFallbackChanged,
+            ),
+            if (configured && activeThisProvider)
+              saveButton(_PersonalSave.settings),
             const SizedBox(height: 10),
-            const Text(
-              'Provider and model saves require one small response test. '
-              'A failed save keeps your previous active settings.',
+            Text(
+              context.l10n
+                  .settingsNewProviderModelAndCredentialSelectionsRequireOne,
               style: TextStyle(
                 color: AppTheme.textMuted,
                 fontSize: 12,
@@ -667,18 +763,14 @@ String _oauthBrand(AiProviderOption option) => switch (option.id) {
 class _OAuthActions extends StatelessWidget {
   final String brand;
   final bool configured;
-  final bool active;
-  final bool saving;
   final VoidCallback onManage;
-  final VoidCallback onUse;
+  final Widget? useButton;
 
   const _OAuthActions({
     required this.brand,
     required this.configured,
-    required this.active,
-    required this.saving,
     required this.onManage,
-    required this.onUse,
+    required this.useButton,
   });
 
   @override
@@ -687,7 +779,8 @@ class _OAuthActions extends StatelessWidget {
       return ElevatedButton.icon(
         onPressed: onManage,
         icon: const Icon(Icons.open_in_browser_rounded, size: 18),
-        label: Text('Connect personal $brand'),
+        label: Text(context.l10n
+            .settingsMessageConnectPersonalValue1((brand).toString())),
       );
     }
     return Column(
@@ -696,14 +789,12 @@ class _OAuthActions extends StatelessWidget {
         OutlinedButton.icon(
           onPressed: onManage,
           icon: const Icon(Icons.manage_accounts_outlined, size: 18),
-          label: Text('Manage personal $brand'),
+          label: Text(context.l10n
+              .settingsMessageManagePersonalValue1((brand).toString())),
         ),
-        if (!active) ...[
+        if (useButton != null) ...[
           const SizedBox(height: 8),
-          ElevatedButton(
-            onPressed: saving ? null : onUse,
-            child: Text('Use personal $brand'),
-          ),
+          useButton!,
         ],
       ],
     );
@@ -727,17 +818,17 @@ class _IncludedSourcePanel extends StatelessWidget {
     final selected = settings.effective.source == AiAccessSource.shared;
     final active = selected && settings.effective.available;
     final provider = shared.config.provider.isEmpty
-        ? 'No provider selected'
+        ? context.l10n.settingsNoProviderSelected
         : settings.providerLabel(shared.config.provider);
     final status = !shared.granted
-        ? 'Not included'
+        ? context.l10n.settingsNotIncluded
         : active
-            ? 'Active'
+            ? context.l10n.settingsActive
             : selected && shared.configured
-                ? 'Unavailable'
+                ? context.l10n.settingsUnavailable
                 : shared.configured
-                    ? 'Ready'
-                    : 'Needs admin setup';
+                    ? context.l10n.settingsReady
+                    : context.l10n.settingsNeedsAdminSetup;
 
     return AppPanel(
       accentColor: active
@@ -750,8 +841,8 @@ class _IncludedSourcePanel extends StatelessWidget {
         children: [
           _SourceHeader(
             icon: Icons.family_restroom_rounded,
-            eyebrow: 'INCLUDED',
-            title: 'Provided by this server',
+            eyebrow: context.l10n.settingsIncluded2,
+            title: context.l10n.settingsProvidedByThisServer,
             status: status,
             active: active,
           ),
@@ -774,13 +865,12 @@ class _IncludedSourcePanel extends StatelessWidget {
           const SizedBox(height: 8),
           Text(
             !shared.granted
-                ? 'Your admin has not included shared AI access for this '
-                    'Cantinarr account. You can still use any personal provider.'
+                ? context.l10n.settingsYourAdminHasNotIncludedSharedAiAccess
                 : shared.configured
-                    ? 'Use the server provider without adding a personal key. '
-                        'Your saved personal credentials are kept for later.'
-                    : 'Your account is included, but the server provider is not '
-                        'ready. Ask an admin to finish its setup.',
+                    ? context
+                        .l10n.settingsUseTheServerProviderWithoutAddingAPersonal
+                    : context
+                        .l10n.settingsYourAccountIsIncludedButTheServerProvider,
             style: const TextStyle(color: AppTheme.textSecondary, height: 1.42),
           ),
           if (shared.granted && !selected) ...[
@@ -794,7 +884,7 @@ class _IncludedSourcePanel extends StatelessWidget {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.group_outlined, size: 18),
-              label: const Text('Use included access'),
+              label: Text(context.l10n.settingsUseIncludedAccess),
             ),
           ],
         ],
@@ -893,12 +983,13 @@ class _LoadError extends StatelessWidget {
             const Icon(Icons.cloud_off_outlined,
                 color: AppTheme.textSecondary, size: 42),
             const SizedBox(height: 12),
-            const Text(
-              'Could not load AI access settings.',
+            Text(
+              context.l10n.settingsCouldNotLoadAiAccessSettings,
               style: TextStyle(color: AppTheme.textSecondary),
             ),
             const SizedBox(height: 12),
-            OutlinedButton(onPressed: onRetry, child: const Text('Retry')),
+            OutlinedButton(
+                onPressed: onRetry, child: Text(context.l10n.settingsRetry)),
           ],
         ),
       ),
@@ -906,29 +997,28 @@ class _LoadError extends StatelessWidget {
   }
 }
 
-String _reasonCopy(String reason) => switch (reason) {
+String _reasonCopy(BuildContext context, String reason) => switch (reason) {
       'shared_access_disabled' =>
-        'Add a personal provider, or ask your admin to include AI access.',
+        context.l10n.settingsAddAPersonalProviderOrAskYourAdmin,
       'shared_credential_missing' =>
-        'Included access is enabled, but the server provider needs setup.',
+        context.l10n.settingsIncludedAccessIsEnabledButTheServerProvider,
       'personal_credential_missing' =>
-        'The selected personal API key is missing.',
+        context.l10n.settingsTheSelectedPersonalApiKeyIsMissing,
       'personal_codex_disconnected' =>
-        'The selected personal OpenAI OAuth account needs to be connected.',
+        context.l10n.settingsTheSelectedPersonalOpenaiOauthAccountNeedsTo,
       'shared_codex_disconnected' =>
-        'Included OpenAI OAuth needs the server admin to connect its shared account.',
+        context.l10n.settingsIncludedOpenaiOauthNeedsTheServerAdminTo,
       'codex_unavailable' =>
-        'OpenAI OAuth is configured, but its Codex runtime is unavailable on this server.',
+        context.l10n.settingsOpenaiOauthIsConfiguredButItsCodexRuntime,
       'personal_grok_disconnected' =>
-        'The selected personal xAI Grok account needs to be connected.',
+        context.l10n.settingsTheSelectedPersonalXaiGrokAccountNeedsTo,
       'shared_grok_disconnected' =>
-        'Included xAI Grok needs the server admin to connect its shared account.',
+        context.l10n.settingsIncludedXaiGrokNeedsTheServerAdminTo,
       'grok_unavailable' =>
-        'xAI Grok OAuth is unavailable on this server right now.',
+        context.l10n.settingsXaiGrokOauthIsUnavailableOnThisServer,
       'storage_error' =>
-        'Cantinarr could not read the saved AI credentials. Ask the admin to '
-            'check the server logs and encryption key.',
-      _ => 'Choose a personal provider or use included access.',
+        context.l10n.settingsCantinarrCouldNotReadTheSavedAiCredentials,
+      _ => context.l10n.settingsChooseAPersonalProviderOrUseIncludedAccess,
     };
 
 String _friendlyError(Object error, String fallback) {

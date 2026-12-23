@@ -165,7 +165,7 @@ func (s *Service) testMentions(ctx context.Context, userID int64) (Delivery, err
 	d := Delivery{Status: result.Status, Detail: result.Detail, Attempts: 1, UpdatedAt: s.now().Unix()}
 	if result.Status == "pending" {
 		d.NextAttemptAt = retryAt(s.now(), result.RetryAfter)
-		err = s.cooldown(c.Webhook, d.NextAttemptAt)
+		err = s.cooldown(c, d.NextAttemptAt)
 	}
 	return d, err
 }

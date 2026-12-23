@@ -9,7 +9,7 @@ import (
 // in the worker so saving an approval request never waits on Chaptarr.
 func (s *Service) reconcileBookApprovals(ctx context.Context) {
 	rows, err := s.db.Query(`SELECT DISTINCT r.id FROM request_log r JOIN request_dispatch d ON d.request_id=r.id
- WHERE r.media_type='book' AND r.status='pending' AND r.park_reason IS NULL AND d.state='approval' ORDER BY r.id LIMIT 32`)
+ WHERE r.media_type='book' AND r.status='pending' AND r.park_reason IS NULL AND d.state='approval' AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id) ORDER BY r.id LIMIT 32`)
 	if err != nil {
 		return
 	}

@@ -34,6 +34,8 @@ class _DiscoverAdapter implements HttpClientAdapter {
 
   bool get _traktAvailable => traktConfigured || traktUsingBuiltin;
   bool failSaves = false;
+  bool failDiscovery = false;
+  int credentialWrites = 0;
   Map<String, dynamic>? lastDiscoveryUpdate;
   Map<String, dynamic>? lastCredentialsUpdate;
 
@@ -49,9 +51,11 @@ class _DiscoverAdapter implements HttpClientAdapter {
       final bytes = await requestStream.expand((chunk) => chunk).toList();
       final body = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
       if (path == '/api/admin/credentials') {
+        credentialWrites++;
         lastCredentialsUpdate = body;
         return _json({'status': 'ok'});
       }
+      if (failDiscovery) return ResponseBody.fromString('{}', 503);
       lastDiscoveryUpdate = body;
       return _json(_discovery);
     }
@@ -158,8 +162,7 @@ void main() {
     await t.pumpAndSettle();
     expect(dirty(), isTrue);
     final save = find.byKey(const Key('discovery-save'));
-    await t.ensureVisible(save);
-    await t.tap(save);
+    await t.tap(save.hitTestable());
     await t.pumpAndSettle();
     expect(adapter.lastDiscoveryUpdate?['hidden_when_unconfigured'],
         {'movie': false, 'tv': false, 'book': true, 'music': false});
@@ -173,22 +176,23 @@ void main() {
         .widget<UnsavedChangesGuard>(find.byType(UnsavedChangesGuard))
         .hasChanges();
     expect(dirty(), isFalse);
-    await tester.tap(find.widgetWithText(
-        SwitchListTile, 'Only show English-language titles'));
+    final english = find.widgetWithText(
+        SwitchListTile, 'Only show English-language titles');
+    await tester.tap(english);
     await tester.pumpAndSettle();
     expect(dirty(), isTrue);
-    await tester.tap(find.widgetWithText(
-        SwitchListTile, 'Only show English-language titles'));
+    await tester.scrollUntilVisible(english.hitTestable(), 100,
+        scrollable: find.byType(Scrollable).first);
+    await tester.tap(english);
     await tester.pumpAndSettle();
     expect(dirty(), isFalse);
+    await tester.scrollUntilVisible(
+        find.text('All-time popular (TMDB)').hitTestable(), -100,
+        scrollable: find.byType(Scrollable).first);
     await tester.tap(find.text('All-time popular (TMDB)'));
     await tester.pumpAndSettle();
     expect(dirty(), isTrue);
     final save = find.byKey(const Key('discovery-save'));
-    await tester.scrollUntilVisible(save, 120,
-        scrollable: find.byType(Scrollable).first);
-    await tester.ensureVisible(save);
-    await tester.pumpAndSettle();
     adapter.failSaves = true;
     await tester.tap(save);
     await tester.pumpAndSettle();
@@ -216,6 +220,38 @@ void main() {
     expect(guard.hasChanges(), isTrue);
     await tester.enterText(field, '');
     expect(guard.hasChanges(), isFalse);
+  });
+
+  testWidgets(
+      'a credential-only save retries discovery without resending the stored key',
+      (tester) async {
+    final adapter = await _pumpScreen(tester, traktConfigured: false)
+      ..failDiscovery = true;
+    final scroll = find.byType(Scrollable).first;
+    final key = find.byWidgetPredicate(
+        (w) => w is TextField && w.decoration?.hintText == 'Trakt client ID');
+    await tester.scrollUntilVisible(key, 200, scrollable: scroll);
+    await tester.enterText(key, 'replacement');
+    tester.state<ScrollableState>(scroll).position.jumpTo(0);
+    await tester.pumpAndSettle();
+    final save = find.byKey(const Key('discovery-save')).hitTestable();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(adapter.credentialWrites, 1);
+    expect(adapter.lastDiscoveryUpdate, isNull);
+    expect(
+        tester
+            .widget<UnsavedChangesGuard>(find.byType(UnsavedChangesGuard))
+            .hasChanges(),
+        isTrue);
+    adapter.failDiscovery = false;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(adapter.credentialWrites, 1);
+    expect(adapter.lastDiscoveryUpdate, isNotNull);
+    expect(save, findsNothing);
   });
 
   testWidgets('marks the Trakt feed as the recommended row source',
@@ -283,9 +319,7 @@ void main() {
     await t.pumpAndSettle();
     expect(t.widget<SwitchListTile>(toggle).value, isTrue);
     expect(dirty(), isTrue);
-    final save = find.byKey(const Key('discovery-save'), skipOffstage: false);
-    await t.ensureVisible(save);
-    await t.pumpAndSettle();
+    final save = find.byKey(const Key('discovery-save')).hitTestable();
     await t.tap(save);
     await t.pumpAndSettle();
     expect(adapter.lastDiscoveryUpdate?['cover_4k_badges'], isTrue);
@@ -321,6 +355,9 @@ void main() {
 
     await tester.tap(find.text('All-time popular (TMDB)'));
     await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+        find.text('Only show English-language titles').hitTestable(), 100,
+        scrollable: find.byType(Scrollable).first);
     await tester.tap(find.widgetWithText(
         SwitchListTile, 'Only show English-language titles'));
     await tester.pumpAndSettle();

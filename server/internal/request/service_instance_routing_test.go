@@ -134,8 +134,7 @@ func TestCreateMovieRequestRefusesForbiddenInstance(t *testing.T) {
 }
 
 // The duplicate guard is per target library: the same title may be pending on
-// two instances at once, while a re-submit to the same library still dedupes,
-// and legacy NULL rows are absorbed only by the default library.
+// two instances at once, while a re-submit to the same library still dedupes.
 func TestPendingDedupePerInstance(t *testing.T) {
 	primaryFake := &fakeRadarr{}
 	siblingFake := &fakeRadarr{}
@@ -178,13 +177,18 @@ func TestPendingDedupePerInstance(t *testing.T) {
 		t.Fatalf("pending after re-submits = %d, want still 2", got)
 	}
 
-	// A legacy pending row (no stamped instance) is absorbed by a default-
-	// library submit but never blocks a sibling one.
-	if _, err := s.db.Exec(
+	// A legacy pending row without an instance remains unbound. A fresh
+	// choice never retroactively gives it permission to write to a library.
+	legacy, err := s.db.Exec(
 		"INSERT INTO request_log (user_id, tmdb_id, media_type, title, status) VALUES (?, 42, 'movie', 'Legacy', ?)",
 		uid, StatusPending,
-	); err != nil {
+	)
+	if err != nil {
 		t.Fatalf("insert legacy row: %v", err)
+	}
+	legacyID, err := legacy.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
 	}
 	if _, err := s.CreateMediaRequest(uid, &CreateRequest{TmdbID: 42, MediaType: "movie", Title: "Legacy"}); err != nil {
 		t.Fatalf("default re-submit over legacy: %v", err)
@@ -195,8 +199,11 @@ func TestPendingDedupePerInstance(t *testing.T) {
 	).Scan(&legacyRows); err != nil {
 		t.Fatalf("count legacy pending: %v", err)
 	}
-	if legacyRows != 1 {
-		t.Fatalf("default submit over a legacy row = %d pending, want absorbed into 1", legacyRows)
+	if legacyRows != 2 {
+		t.Fatalf("default submit over a legacy row = %d pending, want 2", legacyRows)
+	}
+	if _, err := s.ApproveRequest(createTestAdmin(t, s), legacyID, nil); err == nil || primaryFake.addBody != nil {
+		t.Fatal("a fresh default-library request made an unverified legacy request deliverable")
 	}
 	if _, err := s.CreateMediaRequest(uid, &CreateRequest{TmdbID: 42, MediaType: "movie", Title: "Legacy", InstanceID: siblingID}); err != nil {
 		t.Fatalf("sibling submit over legacy: %v", err)
@@ -206,8 +213,8 @@ func TestPendingDedupePerInstance(t *testing.T) {
 	).Scan(&legacyRows); err != nil {
 		t.Fatalf("count legacy pending: %v", err)
 	}
-	if legacyRows != 2 {
-		t.Fatalf("sibling submit over a legacy row = %d pending, want a distinct 2nd row", legacyRows)
+	if legacyRows != 3 {
+		t.Fatalf("sibling submit over a legacy row = %d pending, want 3", legacyRows)
 	}
 }
 

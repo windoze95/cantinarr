@@ -1,0 +1,9 @@
+Use the matching server build. In Settings > Request Defaults > Destinations, set Default for new requests for a movie library and a TV library. In Settings > Users, open the request settings for a test account with access to both libraries. Under Destinations, use Selected folders to allow the default and one other folder in each library, then enable Let the requester choose a folder.
+
+As that user, open a request for a new movie and a new series. Check that Destination lists only allowed folders and Automatic shows the configured default. Turn off Let the requester choose a folder and verify the picker is hidden and new requests use the allowed default.
+
+Turn folder choice back on. Using the test account, submit a request with the non-default folder and leave it pending approval. In the account's Selected folders, deselect that folder and save, keeping the default selected and library access unchanged. In Approvals, verify approval requires you to select the default under Deliver to. After approving, check that Approvals > History shows the original folder under Requested destination and the replacement under Deliver to.
+
+As a user whose requests need approval, request seasons 1 and 3 of a show with at least three seasons. Once season status loads, check that only seasons 1 and 3 show Pending. Season 2 should stay unchecked and unselectable while approval is pending.
+
+Report issues with your device, iOS version, and server version.
