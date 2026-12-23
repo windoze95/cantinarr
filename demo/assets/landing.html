@@ -62,7 +62,7 @@
   code { font-family: ui-monospace, 'SFMono-Regular', Consolas, monospace; font-size: .9em; }
   .server-address code { display: block; padding-block: 14px; border-block: 1px solid var(--line); overflow-wrap: anywhere; color: var(--gold); }
   .accounts { margin-top: 24px; border-top: 1px solid var(--line); }
-  .account { display: grid; grid-template-columns: 1fr auto; gap: 2px 18px; padding-block: 16px; border-bottom: 1px solid var(--line); }
+  .account { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 18px; padding-block: 16px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   .account dt { font-weight: 650; }
   .account dd { grid-column: 1; color: var(--muted); font-size: 14px; }
   .account .account-name { grid-column: 2; grid-row: 1 / span 2; align-self: center; color: var(--gold); }
@@ -73,7 +73,7 @@
   .section-heading h2 { max-width: 12em; font-size: clamp(32px, 4vw, 52px); }
   .section-heading p { color: var(--muted); font-size: 16px; }
   .walkthroughs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
-  .walkthrough { padding: clamp(20px, 4vw, 36px); border: 1px solid var(--line); background: var(--surface); }
+  .walkthrough { min-width: 0; overflow-wrap: anywhere; padding: clamp(20px, 4vw, 36px); border: 1px solid var(--line); background: var(--surface); }
   .walkthrough h3 { font-size: clamp(24px, 3vw, 32px); }
   .walkthrough .role { margin-bottom: 12px; color: var(--gold); font-size: 14px; }
   .walkthrough ol { margin: 20px 0 0; padding-inline-start: 22px; color: var(--muted); font-size: 16px; }
@@ -114,7 +114,7 @@
     .lede { margin-top: 22px; }
     .actions { align-items: flex-start; flex-direction: column; gap: 22px; }
     .connect-note { max-width: 33ch; }
-    .walkthroughs { grid-template-columns: 1fr; gap: 16px; }
+    .walkthroughs { grid-template-columns: minmax(0, 1fr); gap: 16px; }
     .site-footer { grid-template-columns: 1fr; gap: 28px; }
     .footer-links { justify-content: flex-start; }
     .footer-license { grid-column: 1; }

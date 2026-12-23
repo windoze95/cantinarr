@@ -47,6 +47,29 @@ func TestLandingPageConnectsToConfiguredDemo(t *testing.T) {
 	}
 }
 
+func TestLandingPageWalkthroughsAllowNarrowCards(t *testing.T) {
+	// The unbroken queue name must wrap inside both the stacked phone card
+	// and the two-column tablet card without clipping the copyable text.
+	if !strings.Contains(demoLandingTemplate, `<strong>Classic.Science.Theater.S01.Review.Pack-DEMO</strong>`) {
+		t.Fatal("missing the full blocked download name")
+	}
+	css, _, _ := strings.Cut(demoLandingTemplate, "</style>")
+	_, phone, _ := strings.Cut(css, "@media (max-width: 600px)")
+	for _, check := range []struct{ scope, selector, declaration string }{
+		{css, ".walkthroughs", "repeat(2, minmax(0, 1fr))"},
+		{phone, ".walkthroughs", "grid-template-columns: minmax(0, 1fr)"},
+		{css, ".walkthrough", "min-width: 0"},
+		{css, ".walkthrough", "overflow-wrap: anywhere"},
+		{css, ".account", "grid-template-columns: minmax(0, 1fr) auto"},
+	} {
+		_, after, _ := strings.Cut(check.scope, check.selector+" {")
+		rule, _, _ := strings.Cut(after, "}")
+		if !strings.Contains(rule, check.declaration) {
+			t.Errorf("%s needs %q for narrow layouts", check.selector, check.declaration)
+		}
+	}
+}
+
 func TestLandingPageServesBrandAssets(t *testing.T) {
 	for _, test := range []struct {
 		path        string
