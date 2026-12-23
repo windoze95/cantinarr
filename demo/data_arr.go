@@ -75,6 +75,7 @@ type arrRadarrMovie struct {
 // arrEpisodeFile is the arr-side state of one downloaded episode. The file
 // id is derived (100000 + episode id) so it is unique and stable.
 type arrEpisodeFile struct {
+	ID           int // new imports receive a fresh file identity
 	Size         int64
 	QualityName  string
 	CutoffNotMet bool
@@ -448,7 +449,18 @@ func arrSeedRadarr(now time.Time) {
 		arrRMovieByTmdb[s.tmdb] = m
 	}
 
-	// Queue: one healthy download plus the stuck import-pending item.
+	// Queue: one healthy download, a blocked import, and the stalled release
+	// cited by the seeded Metropolis approval.
+	if m := arrRMovieByTmdb[19]; m != nil {
+		arrRQueue = append(arrRQueue, &arrQueueItem{
+			ID: issStalledQueueID, MovieID: m.ID, Title: "Metropolis.1927.1080p.BluRay.x264-DEMO",
+			Status: "warning", TrackedDownloadStatus: "error", TrackedDownloadState: "downloading",
+			Protocol: "torrent", Indexer: "Nebula Indexer", DownloadClient: "qBittorrent",
+			Size: 16_953_818_274, SizeLeft: 6_442_450_944, TimeLeft: "00:00:00",
+			ErrorMessage: "The download is stalled with no connections", DownloadID: "demo-metropolis-stalled",
+			QualityName: "Bluray-1080p", Added: now.Add(-44 * time.Hour),
+		})
+	}
 	if m := arrRMovieByTmdb[964]; m != nil {
 		mv, _ := findMovie(964)
 		title := arrReleaseTitle(mv.Title, mv.Year(), "Bluray-1080p")
@@ -625,7 +637,7 @@ func arrSeedSonarr(now time.Time) {
 			TrackedDownloadState: "importPending",
 			Protocol:             "usenet", Indexer: "DemoNZB", DownloadClient: "SABnzbd",
 			Size: 850_000_000, SizeLeft: 0,
-			DownloadID:  "SABnzbd_nzo_demo02",
+			DownloadID:  arrSWaitingDownload,
 			OutputPath:  "/downloads/complete/" + title,
 			QualityName: "WEBDL-1080p", Added: now.Add(-2 * time.Hour),
 			StatusMessages: []arrStatusMessage{{
@@ -637,9 +649,10 @@ func arrSeedSonarr(now time.Time) {
 		arrSHistory = append(arrSHistory, arrNewHistory(&arrHistoryRec{
 			SeriesID: st.ID, EpisodeID: ep.ep.ID, SourceTitle: title,
 			EventType: "grabbed", QualityName: "WEBDL-1080p",
-			DownloadID: "SABnzbd_nzo_demo02", Date: now.Add(-3 * time.Hour),
+			DownloadID: arrSWaitingDownload, Date: now.Add(-3 * time.Hour),
 		}))
 	}
+	arrSSeedReviewedImport(now)
 
 	// History: recent grab + import pairs across the first two series.
 	pairIdx := 0
@@ -784,14 +797,6 @@ func arrMovieFileName(mv *DemoMovie, quality string) string {
 
 // arrEpisodeFileID derives the stable episode-file id for an episode.
 func arrEpisodeFileID(episodeID int) int { return 100000 + episodeID }
-
-// arrEpisodeFromFileID reverses arrEpisodeFileID; 0 when out of range.
-func arrEpisodeFromFileID(fileID int) int {
-	if fileID <= 100000 {
-		return 0
-	}
-	return fileID - 100000
-}
 
 // ─── Shared renderers ───────────────────────────────────
 

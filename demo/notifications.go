@@ -22,6 +22,7 @@ import (
 // emits only the new key, so the demo does too.
 type notifPrefsRow struct {
 	PushEnabled         bool `json:"push_enabled"`
+	RequesterOnly       bool `json:"requester_only"`
 	RequestAutoApproved bool `json:"request_auto_approved"`
 	RequestDecision     bool `json:"request_decision"`
 	RequestPending      bool `json:"request_pending"`
@@ -64,7 +65,6 @@ func notifDefaultPrefs() notifPrefsRow {
 // notifPushTokenRec is one registered push token (device id keyed).
 type notifPushTokenRec struct {
 	UserID   int
-	Token    string
 	Platform string
 }
 
@@ -82,6 +82,9 @@ func registerNotifications(r chi.Router) {
 	r.Post("/notifications/test", notifTestHandler)
 	r.Post("/devices/push-token", notifPushTokenRegisterHandler)
 	r.Delete("/devices/push-token/{deviceID}", notifPushTokenDeleteHandler)
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		r.MethodFunc(method, "/devices/push-registration", notifRegistration)
+	}
 }
 
 // notifPrefsGetHandler — GET /api/notifications/preferences. A user with no
@@ -89,35 +92,69 @@ func registerNotifications(r chi.Router) {
 func notifPrefsGetHandler(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
 	notifMu.Lock()
-	row, ok := notifPrefsStore[u.ID]
+	row := notifPrefsLocked(u.ID)
 	notifMu.Unlock()
-	if !ok {
-		row = notifDefaultPrefs()
-	}
-	writeJSON(w, http.StatusOK, row)
+	notifWritePreferences(w, row)
 }
 
-// notifPrefsPutHandler — PUT /api/notifications/preferences. Full-row
-// replace: unknown fields are ignored, missing fields become false (Go zero
-// value). Echoes the stored row.
+// PUT replaces legacy categories and preserves newer choices omitted by old
+// clients. The server policy is read-only here.
 func notifPrefsPutHandler(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
-	var row notifPrefsRow
-	if err := json.NewDecoder(r.Body).Decode(&row); err != nil {
+	var body struct {
+		notifPrefsRow
+		PushEnabled         *bool `json:"push_enabled"`
+		RequesterOnly       *bool `json:"requester_only"`
+		RequestAutoApproved *bool `json:"request_auto_approved"`
+		MediaServerAccess   *bool `json:"media_server_access"`
+		PlexInviteSent      *bool `json:"plex_invite_sent"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	notifMu.Lock()
+	old := notifPrefsLocked(u.ID)
+	row := body.notifPrefsRow
+	if body.MediaServerAccess == nil {
+		body.MediaServerAccess = body.PlexInviteSent
+	}
+	row.PushEnabled = notifOptionalBool(body.PushEnabled, old.PushEnabled)
+	row.RequesterOnly = notifOptionalBool(body.RequesterOnly, old.RequesterOnly)
+	row.RequestAutoApproved = notifOptionalBool(body.RequestAutoApproved, old.RequestAutoApproved)
+	row.MediaServerAccess = notifOptionalBool(body.MediaServerAccess, old.MediaServerAccess)
 	notifPrefsStore[u.ID] = row
 	notifMu.Unlock()
-	writeJSON(w, http.StatusOK, row)
+	notifWritePreferences(w, row)
 }
 
-// notifTestHandler — POST /api/notifications/test. The demo runs no push
-// gateway (setup-status reports the push item unconfigured), so the truthful
-// answer is always 503.
-func notifTestHandler(w http.ResponseWriter, _ *http.Request) {
-	writeErr(w, http.StatusServiceUnavailable, "push not configured")
+func notifOptionalBool(value *bool, previous bool) bool {
+	if value == nil {
+		return previous
+	}
+	return *value
+}
+
+func notifWritePreferences(w http.ResponseWriter, row notifPrefsRow) {
+	admsMu.Lock()
+	policy := admsPushPolicyView()
+	admsMu.Unlock()
+	writeJSON(w, http.StatusOK, struct {
+		notifPrefsRow
+		ServerPolicy   map[string]any `json:"server_policy"`
+		PlexInviteSent bool           `json:"plex_invite_sent"`
+	}{row, policy, row.MediaServerAccess})
+}
+
+func notifPrefsLocked(userID int) notifPrefsRow {
+	if row, ok := notifPrefsStore[userID]; ok {
+		return row
+	}
+	return notifDefaultPrefs()
+}
+
+func notifTestHandler(w http.ResponseWriter, r *http.Request) {
+	notifTestUser(w, userFrom(r).ID)
 }
 
 // notifDeviceOwnedBy reports whether deviceID is a live (non-revoked) device
@@ -153,15 +190,27 @@ func notifPushTokenRegisterHandler(w http.ResponseWriter, r *http.Request) {
 	if req.Platform == "" {
 		req.Platform = "ios"
 	}
-	if !notifDeviceOwnedBy(req.DeviceID, u.ID) {
+	if req.Platform != "ios" && req.Platform != "android" || len(req.APNSToken) > 4096 {
+		writeErr(w, http.StatusBadRequest, "invalid push token registration")
+		return
+	}
+	deviceID, _ := r.Context().Value(ctxDeviceKey{}).(string)
+	if req.DeviceID != deviceID || !notifDeviceOwnedBy(req.DeviceID, u.ID) {
 		writeErr(w, http.StatusForbidden, "device not found")
 		return
 	}
 	notifMu.Lock()
-	notifPushTokens[req.DeviceID] = notifPushTokenRec{
-		UserID: u.ID, Token: req.APNSToken, Platform: req.Platform,
+	defer notifMu.Unlock()
+	if !notifMastersLocked(w, u.ID) {
+		return
 	}
-	notifMu.Unlock()
+	if notifRegistrations[deviceID].Managed {
+		writeErr(w, http.StatusConflict, "device has a managed registration")
+		return
+	}
+	notifPushTokens[req.DeviceID] = notifPushTokenRec{
+		UserID: u.ID, Platform: req.Platform,
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"success": true})
 }
 
@@ -170,6 +219,11 @@ func notifPushTokenRegisterHandler(w http.ResponseWriter, r *http.Request) {
 func notifPushTokenDeleteHandler(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
 	deviceID := chi.URLParam(r, "deviceID")
+	current, _ := r.Context().Value(ctxDeviceKey{}).(string)
+	if current != deviceID || !notifDeviceOwnedBy(deviceID, u.ID) {
+		writeErr(w, http.StatusForbidden, "current device required")
+		return
+	}
 	notifMu.Lock()
 	rec, ok := notifPushTokens[deviceID]
 	if ok && rec.UserID == u.ID {

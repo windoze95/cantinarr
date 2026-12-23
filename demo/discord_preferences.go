@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
 var admsDiscordEventKinds = []string{
@@ -153,10 +152,7 @@ func demoDiscordPrefsHandler(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, blocked)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "sent", "detail": "Simulated: the demo server never contacts Discord.",
-			"attempts": 1, "updated_at": time.Now().Unix(),
-		})
+		admsSimulatedDelivery(w)
 		return
 	}
 	writeJSON(w, http.StatusOK, view)

@@ -14,6 +14,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -71,6 +72,8 @@ func handleSonarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInstanc
 			arrSServeReleases(w, r)
 		case path == "manualimport":
 			arrSServeManualImport(w, r)
+		case strings.HasPrefix(path, "command/"):
+			arrSGetCommand(w, inst.ID, strings.TrimPrefix(path, "command/"))
 		case path == "qualityprofile":
 			writeJSON(w, http.StatusOK, reqProfiles(inst.ServiceType))
 		case path == "tag":
@@ -340,7 +343,7 @@ func arrSEpisodeJSON(st *arrSonarrSeries, show *DemoShow, seasonNumber int, ep D
 	f := st.Files[ep.ID]
 	fileID := 0
 	if f != nil {
-		fileID = arrEpisodeFileID(ep.ID)
+		fileID = arrSFileID(ep.ID, f)
 	}
 	doc := map[string]any{
 		"id":                       ep.ID,
@@ -372,7 +375,7 @@ func arrSEpisodeFileJSON(st *arrSonarrSeries, show *DemoShow, seasonNumber int, 
 			f.QualityName + ".mkv",
 	}, "/")
 	return map[string]any{
-		"id":                  arrEpisodeFileID(ep.ID),
+		"id":                  arrSFileID(ep.ID, f),
 		"seriesId":            st.ID,
 		"seasonNumber":        seasonNumber,
 		"relativePath":        rel,
@@ -529,6 +532,7 @@ func arrSServeQueueDetails(w http.ResponseWriter, r *http.Request, gate *DemoUse
 func arrSServeHistory(w http.ResponseWriter, r *http.Request, gate *DemoUser) {
 	page, size := arrPageParams(r)
 	eventFilter := ""
+	downloadID := r.URL.Query().Get("downloadId")
 	switch r.URL.Query().Get("eventType") {
 	case "1":
 		eventFilter = "grabbed"
@@ -539,7 +543,7 @@ func arrSServeHistory(w http.ResponseWriter, r *http.Request, gate *DemoUser) {
 	sorted := arrHistorySorted(arrSHistory)
 	records := make([]map[string]any, 0, len(sorted))
 	for _, rec := range sorted {
-		if eventFilter != "" && rec.EventType != eventFilter {
+		if eventFilter != "" && rec.EventType != eventFilter || downloadID != "" && rec.DownloadID != downloadID {
 			continue
 		}
 		// History rows carry seriesId but no embedded series; judging by the
@@ -711,8 +715,7 @@ func arrSServeReleases(w http.ResponseWriter, r *http.Request) {
 	releases := make([]map[string]any, 0, len(seeds))
 	for i, s := range seeds {
 		rel := map[string]any{
-			"guid": "demo-sonarr-" + strconv.Itoa(seriesID) + "-" +
-				strconv.Itoa(seasonNumber) + "-" + strconv.Itoa(i+1),
+			"guid":        fmt.Sprintf("demo-sonarr:%s:%d:%d:%d:%d", chi.URLParam(r, "instanceID"), seriesID, seasonNumber, episodeID, i+1),
 			"indexerId":   i%2 + 1,
 			"indexer":     map[bool]string{true: "DemoTorrents", false: "DemoNZB"}[s.protocol == "torrent"],
 			"title":       label + "." + s.quality + ".x264-DEMO",
@@ -740,40 +743,35 @@ func arrSServeReleases(w http.ResponseWriter, r *http.Request) {
 func arrSServeManualImport(w http.ResponseWriter, r *http.Request) {
 	downloadID := r.URL.Query().Get("downloadId")
 	arrMu.Lock()
-	var item *arrQueueItem
-	for _, q := range arrSQueue {
-		if q.DownloadID == downloadID {
-			item = q
-			break
-		}
-	}
 	candidates := []map[string]any{}
-	if item != nil {
-		if st, show, seasonNumber, ep, ok := arrSFindEpisodeLocked(item.EpisodeID, chi.URLParam(r, "instanceID")); ok && st.ID == item.SeriesID {
+	for _, q := range arrSQueue {
+		if downloadID == "" || q.DownloadID != downloadID {
+			continue
+		}
+		if st, _, seasonNumber, ep, ok := arrSFindEpisodeLocked(q.EpisodeID, chi.URLParam(r, "instanceID")); ok && st.ID == q.SeriesID && arrSImportable(q) {
 			candidates = append(candidates, map[string]any{
-				"id":           1,
-				"path":         item.OutputPath + "/" + item.Title + ".mkv",
-				"relativePath": item.Title + ".mkv",
-				"name":         item.Title + ".mkv",
-				"folderName":   item.Title,
-				"size":         item.Size,
+				"id":           q.ID,
+				"path":         arrSImportPath(q),
+				"relativePath": arrSImportName(q),
+				"name":         arrSImportName(q),
+				"folderName":   q.Title,
+				"size":         q.Size,
 				"series":       arrSSeriesJSON(st),
-				"seasonNumber": seasonNumber,
+				"seasonNumber": arrSNativeSeasonNumber(st, seasonNumber),
 				"episodes": []map[string]any{{
 					"id":            ep.ID,
-					"seasonNumber":  seasonNumber,
+					"seasonNumber":  arrSNativeSeasonNumber(st, seasonNumber),
 					"episodeNumber": ep.EpisodeNumber,
 					"title":         ep.Name,
 				}},
-				"quality":      arrQualityBlob(item.QualityName),
+				"quality":      arrQualityBlob(q.QualityName),
 				"languages":    arrLangs(),
 				"releaseGroup": "DEMO",
-				"downloadId":   item.DownloadID,
+				"downloadId":   q.DownloadID,
 				"indexerFlags": 0,
 				"releaseType":  "singleEpisode",
 				"rejections":   []map[string]any{},
 			})
-			_ = show
 		}
 	}
 	arrMu.Unlock()
@@ -903,14 +901,15 @@ func arrSDeleteEpisodeFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	arrMu.Lock()
-	for _, fileID := range body.EpisodeFileIDs {
-		epID := arrEpisodeFromFileID(fileID)
-		if epID == 0 {
+	for _, st := range arrSSeries {
+		if st.InstanceID != chi.URLParam(r, "instanceID") {
 			continue
 		}
-		for _, st := range arrSSeries {
-			if st.InstanceID == chi.URLParam(r, "instanceID") {
-				delete(st.Files, epID)
+		for epID, file := range st.Files {
+			for _, fileID := range body.EpisodeFileIDs {
+				if arrSFileID(epID, file) == fileID {
+					delete(st.Files, epID)
+				}
 			}
 		}
 	}
@@ -942,8 +941,7 @@ func arrSDeleteQueue(w http.ResponseWriter, idStr string, inst *DemoInstance) {
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
-// arrSGrabRelease handles POST /release {guid, indexerId}: a no-op grab
-// that seeds a queue item for the targeted series.
+// arrSGrabRelease queues the selected fictional release in the fake instance.
 func arrSGrabRelease(w http.ResponseWriter, r *http.Request, inst *DemoInstance) {
 	var body struct {
 		GUID      string `json:"guid"`
@@ -953,29 +951,23 @@ func arrSGrabRelease(w http.ResponseWriter, r *http.Request, inst *DemoInstance)
 		writeErr(w, http.StatusBadRequest, "guid is required")
 		return
 	}
-	// guid format: demo-sonarr-<seriesID>-<seasonNumber>-<n>.
-	changed := false
-	if parts := strings.Split(body.GUID, "-"); len(parts) == 5 && parts[0] == "demo" && parts[1] == "sonarr" {
-		if seriesID, err := strconv.Atoi(parts[2]); err == nil {
-			arrMu.Lock()
-			st := arrSProxySeriesLocked(r, seriesID)
-			var tmdbID int
-			if st != nil {
-				tmdbID = st.TmdbID
-			}
-			arrMu.Unlock()
-			if tmdbID != 0 {
-				season, _ := strconv.Atoi(parts[3])
-				if tmdbID == 90005 && season == 3 {
-					season = 2
-				}
-				var seasons []int
-				if season > 0 {
-					seasons = []int{season}
-				}
-				changed = arrStartSeriesDownload(tmdbID, inst.ID, reqFolders(inst)[0], arrDefaultQualityProfileID, seasons)
-			}
-		}
+	parts := strings.Split(body.GUID, ":")
+	if len(parts) != 6 || parts[0] != "demo-sonarr" || parts[1] != inst.ID {
+		writeErr(w, http.StatusBadRequest, "unknown release")
+		return
+	}
+	series, e1 := strconv.Atoi(parts[2])
+	season, e2 := strconv.Atoi(parts[3])
+	episode, e3 := strconv.Atoi(parts[4])
+	release, e4 := strconv.Atoi(parts[5])
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || release < 1 || release > 4 || body.IndexerID != (release-1)%2+1 {
+		writeErr(w, http.StatusBadRequest, "unknown release")
+		return
+	}
+	valid, changed := arrSQueueRelease(inst.ID, series, season, episode, release)
+	if !valid {
+		writeErr(w, http.StatusNotFound, "release is unavailable for this series or episode")
+		return
 	}
 	if changed {
 		arrEmitQueueChanged(inst.ID, serviceSonarr)
@@ -987,68 +979,41 @@ func arrSGrabRelease(w http.ResponseWriter, r *http.Request, inst *DemoInstance)
 // ProcessMonitoredDownloads actually import; the search/refresh/rescan
 // commands are accepted no-ops.
 func arrSCommand(w http.ResponseWriter, r *http.Request, inst *DemoInstance) {
-	var body map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	var body struct {
+		Name       string           `json:"name"`
+		ImportMode string           `json:"importMode"`
+		Files      []arrSImportFile `json:"files"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid command body")
 		return
 	}
-	name, _ := body["name"].(string)
-	if name == "" {
-		writeErr(w, http.StatusBadRequest, "command name is required")
-		return
-	}
 	changed := false
-	switch name {
+	switch body.Name {
 	case "ManualImport":
-		files, _ := body["files"].([]any)
-		changed = arrSApplyManualImport(files, inst.ID)
+		if !arrSApplyManualImport(body.Files, body.ImportMode, inst.ID) {
+			writeErr(w, http.StatusBadRequest, "selected files no longer match importable queue rows")
+			return
+		}
+		changed = true
 	case "ProcessMonitoredDownloads":
 		changed = arrSProcessMonitored(inst.ID)
 	case "SeriesSearch", "RefreshSeries", "SeasonSearch", "EpisodeSearch", "RescanSeries":
 		// Accepted no-ops.
+	default:
+		writeErr(w, http.StatusBadRequest, "unknown Sonarr command")
+		return
 	}
 	if changed {
 		arrEmitQueueChanged(inst.ID, serviceSonarr)
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":          1,
-		"name":        name,
-		"commandName": name,
-		"status":      "queued",
-		"queued":      arrISO(time.Now().UTC()),
-		"trigger":     "manual",
-	})
-}
-
-// arrSApplyManualImport imports the ManualImport command's files: each entry
-// with episodeIds gains episode files and clears matching queue items.
-func arrSApplyManualImport(files []any, instanceID string) bool {
-	changed := false
-	arrMu.Lock()
-	for _, f := range files {
-		entry, ok := f.(map[string]any)
-		if !ok {
-			continue
-		}
-		downloadID, _ := entry["downloadId"].(string)
-		rawIDs, _ := entry["episodeIds"].([]any)
-		for _, raw := range rawIDs {
-			n, ok := raw.(float64)
-			if !ok {
-				continue
-			}
-			if arrSImportEpisodeLocked(int(n), downloadID, instanceID) {
-				changed = true
-			}
-		}
-	}
-	arrMu.Unlock()
-	return changed
+	writeJSON(w, http.StatusCreated, arrSRecordCommand(inst.ID, body.Name))
 }
 
 // arrSProcessMonitored imports every import-pending sonarr queue item.
 func arrSProcessMonitored(instanceID string) bool {
 	changed := false
+	resolvedWaiting := false
 	arrMu.Lock()
 	pending := make([]*arrQueueItem, 0, len(arrSQueue))
 	for _, q := range arrSQueue {
@@ -1057,46 +1022,53 @@ func arrSProcessMonitored(instanceID string) bool {
 		}
 	}
 	for _, q := range pending {
-		if arrSImportEpisodeLocked(q.EpisodeID, q.DownloadID, instanceID) {
+		if arrSImportEpisodeLocked(q, instanceID) {
 			changed = true
+			resolvedWaiting = resolvedWaiting || q.DownloadID == arrSWaitingDownload
 		}
 	}
 	arrMu.Unlock()
+	if resolvedWaiting {
+		arrSResolveWaitingImport()
+	}
 	return changed
 }
 
 // arrSImportEpisodeLocked gives an episode a file, drops matching queue
 // items, and appends the import history record. Call under arrMu.
-func arrSImportEpisodeLocked(episodeID int, downloadID, instanceID string) bool {
+func arrSImportEpisodeLocked(item *arrQueueItem, instanceID string) bool {
+	episodeID := item.EpisodeID
 	st, show, seasonNumber, ep, ok := arrSFindEpisodeLocked(episodeID, instanceID)
-	if !ok {
+	if !ok || st.ID != item.SeriesID {
 		return false
 	}
 	now := time.Now().UTC()
-	quality := "WEBDL-1080p"
-	title := arrDotted(show.Name) + ".S" + pad2(seasonNumber) + "E" + pad2(ep.EpisodeNumber) + "." + quality + "-DEMO"
+	quality := item.QualityName
 	kept := arrSQueue[:0]
 	for _, q := range arrSQueue {
-		if q.SeriesID == st.ID && (q.EpisodeID == episodeID || (downloadID != "" && q.DownloadID == downloadID)) {
-			quality = q.QualityName
-			title = q.Title
-			if downloadID == "" {
-				downloadID = q.DownloadID
-			}
+		if q.ID == item.ID {
 			continue
 		}
 		kept = append(kept, q)
 	}
 	arrSQueue = kept
-	st.Files[episodeID] = &arrEpisodeFile{
+	file := &arrEpisodeFile{
+		ID:          arrSNextFileID,
 		Size:        arrEpisodeSize(ep.Runtime, quality),
 		QualityName: quality,
 		DateAdded:   now,
 	}
+	arrSNextFileID++
+	st.Files[episodeID] = file
+	imported := arrSEpisodeFileJSON(st, show, seasonNumber, ep, file)
 	arrSHistory = append(arrSHistory, arrNewHistory(&arrHistoryRec{
-		SeriesID: st.ID, EpisodeID: episodeID, SourceTitle: title,
+		SeriesID: st.ID, EpisodeID: episodeID, SourceTitle: item.Title,
 		EventType: "downloadFolderImported", QualityName: quality,
-		DownloadID: downloadID, Date: now,
+		DownloadID: item.DownloadID, Date: now,
+		Data: map[string]string{
+			"droppedPath": arrSImportPath(item), "importedPath": imported["path"].(string),
+			"fileId": strconv.Itoa(file.ID), "downloadClient": item.DownloadClient,
+		},
 	}))
 	return true
 }

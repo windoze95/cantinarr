@@ -222,6 +222,16 @@ func cfgSetupItems() []map[string]any {
 	if !discoveryPrefsSaved() {
 		discoveryDesc = "Trakt is connected, so the headline rows already use it. Confirm the feed here — and whether to hide non-English titles."
 	}
+	aiMu.Lock()
+	sharedAI := aiLockedSharedUsable()
+	aiMu.Unlock()
+	issMu.Lock()
+	investigationEnabled := issSettings.Enabled
+	issMu.Unlock()
+	remediationDesc := "Persistent queue problems alert administrators. Choose whether AI should also investigate them."
+	if investigationEnabled && !sharedAI {
+		remediationDesc = "Remediation is ON but no shared AI provider is configured. Detected problems still alert administrators."
+	}
 
 	item := func(key, title, description string, configured, optional bool) map[string]any {
 		out := map[string]any{
@@ -251,8 +261,8 @@ func cfgSetupItems() []map[string]any {
 			"Browsing, search, and artwork are powered by TMDB. The built-in key works out of the box; add your own in the Discover settings to use your account instead.",
 			true, false),
 		item("push", "Push notifications",
-			"Approval, issue, and new-content alerts on devices. Set CANTINARR_PUSH_GATEWAY_URL on the server.",
-			false, true),
+			"Configure ntfy in Push Notifications to explore simulated Android registration.",
+			notifDirectEnabled(), true),
 		item("media_servers", "Media server access",
 			"Connect Plex, Jellyfin, or Emby so users can get access from the app: a Plex invite, or an account they create themselves.",
 			anyMediaServer, true),
@@ -284,13 +294,8 @@ func cfgSetupItems() []map[string]any {
 			haveType[serviceLidarr], true),
 		item("ai", "AI assistant",
 			"Conversational discovery, requests, and server management. Configure a shared provider; users may override it with their own credentials.",
-			true, true),
-		// The demo seeds remediation as deliberately decided-and-on, and a
-		// shared AI provider is always configured, so the graded
-		// broken-shape description can never apply here.
-		item("remediation", "Automatic problem detection",
-			"Decide whether Cantinarr should detect and investigate stuck downloads on its own. On or off — deciding is the step.",
-			true, true),
+			sharedAI, true),
+		item("remediation", "Automatic investigation", remediationDesc, true, true),
 	}
 }
 

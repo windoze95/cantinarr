@@ -150,6 +150,9 @@ func buildRouter() chi.Router {
 		// Endpoints with their own auth transport (or none).
 		registerSeerrCompat(r) // /v1/* — X-Api-Key auth, no user session
 		registerWS(r)          // GET /ws — subprotocol auth
+		r.Put("/devices/push-registration/subscription", notifMaintainBinding)
+		r.Post("/devices/push-registration/confirm", notifMaintainBinding)
+		r.Delete("/devices/push-registration/binding", notifMaintainBinding)
 		r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		})
@@ -217,6 +220,7 @@ func buildRouter() chi.Router {
 // ─── Auth middleware & context ──────────────────────────
 
 type ctxUserKey struct{}
+type ctxDeviceKey struct{}
 
 // requireAuth validates the Bearer access JWT and stores the *DemoUser in the
 // request context (read it back with userFrom). All error bodies are JSON —
@@ -248,6 +252,7 @@ func requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), ctxUserKey{}, u)
+		ctx = context.WithValue(ctx, ctxDeviceKey{}, claims.DeviceID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

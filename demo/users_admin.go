@@ -304,15 +304,18 @@ func uaAIAccessHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userSummaryJSON(u))
 }
 
-// uaTestPushHandler — POST /api/admin/users/{userID}/test-push. The demo has
-// no push gateway and setup-status reports the push item unconfigured, so the
-// truthful answer is always 503 "push not configured".
+// uaTestPushHandler checks the simulated state for the selected account.
 func uaTestPushHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := uaUserID(r); !ok {
+	id, ok := uaUserID(r)
+	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user id")
 		return
 	}
-	writeErr(w, http.StatusServiceUnavailable, "push not configured")
+	if userByID(id) == nil {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	notifTestUser(w, id)
 }
 
 // ─── Per-user default instances ─────────────────────────
