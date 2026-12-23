@@ -538,9 +538,9 @@ if [ $MUTATE = 1 ]; then
   chk GET "/api/admin/requests/$tv_request_id/destinations" user 403 ''
   chk GET "/api/admin/requests/$tv_request_id/destinations" admin 200 '.original_destination.label=="tv-anthologies" and any(.destinations[]; .label=="tv-archive")'
   tv_approval=$(jq -c '{destination_revision,destination_key:(.destinations[]|select(.label=="tv-archive").key)}' "$SMOKE_BODY")
-  chk POST "/api/admin/requests/$tv_request_id/approve" admin 200 '.status=="requested" and .instance_id=="sonarr-6f7a8b9c"' "$tv_approval"
+  chk POST "/api/admin/requests/$tv_request_id/approve" admin 200 '.success==true and .status=="requested" and .title=="Classic Science Theater"' "$tv_approval"
   chk GET "$TV_STATUS" user 200 '([.seasons[]|select(.status=="requested")|.season_number]==[2]) and all(.seasons[]|select(.season_number!=2); .status=="unavailable")'
-  chk GET "/api/admin/requests/history?media_type=tv&user_id=2" admin 200 'any(.requests[]; .tmdb_id==90002 and .decision=="approved" and .original_destination.label=="tv-anthologies" and .effective_destination.label=="tv-archive")'
+  chk GET "/api/admin/requests/history?media_type=tv&user_id=2" admin 200 'any(.requests[]; .tmdb_id==90002 and .instance_id=="sonarr-6f7a8b9c" and .decision=="approved" and .original_destination.label=="tv-anthologies" and .effective_destination.label=="tv-archive")'
   # radarr edit round-trip
   body=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/movie/1" | jq -c '.monitored=false | .tags=[1,2]')
   chk PUT /api/instances/radarr-1a2b3c4d/api/v3/movie/1 admin 202 '.monitored==false and (.tags==[1,2])' "$body"
