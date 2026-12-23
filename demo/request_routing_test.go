@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -126,6 +127,35 @@ func TestHouseholdRequestRouting(t *testing.T) {
 			}
 		}
 	}
+	type sonarrSeries struct {
+		ID, TmdbID, QualityProfileID int
+		Path                         string
+	}
+	type sonarrQueueRow struct {
+		arrQueueItem
+		Quality json.RawMessage
+		Series  sonarrSeries
+		Episode struct{ ID, SeriesID, SeasonNumber int }
+	}
+	sonarrQueue := func(instance string) map[int]sonarrQueueRow {
+		t.Helper()
+		var page struct {
+			TotalRecords int
+			Records      []sonarrQueueRow
+		}
+		get(admin, "/api/instances/"+instance+"/api/v3/queue?pageSize=100", &page)
+		if page.Records == nil || page.TotalRecords != len(page.Records) {
+			t.Fatalf("incomplete Sonarr queue read for %s: %d of %d rows", instance, len(page.Records), page.TotalRecords)
+		}
+		rows := make(map[int]sonarrQueueRow, len(page.Records))
+		for _, row := range page.Records {
+			if _, duplicate := rows[row.ID]; duplicate || row.ID <= 0 {
+				t.Fatalf("invalid queue row ID %d on %s", row.ID, instance)
+			}
+			rows[row.ID] = row
+		}
+		return rows
+	}
 
 	config := get(household, "/api/config", nil)
 	requireText(config, `"radarr_request_destinations":true`, `"sonarr_request_destinations":true`)
@@ -187,6 +217,31 @@ func TestHouseholdRequestRouting(t *testing.T) {
 	call(admin, "PUT", defaultPath, setDefault, 409, nil)
 	requireText(get(admin, defaultPath, nil), `"configured_default"`, `"/tv-archive"`)
 
+	defaultQueueBefore, animeQueueBefore := sonarrQueue(instSonarr), sonarrQueue(instSonarrAnime)
+	blockedEpisodes := map[int]bool{}
+	for _, row := range defaultQueueBefore {
+		if row.DownloadID == arrSReviewedDownload {
+			if row.Series.TmdbID != arrSReviewedShow || row.SeriesID != row.Series.ID ||
+				row.SeasonNumber != 1 || row.TrackedDownloadState != "importBlocked" || blockedEpisodes[row.EpisodeID] {
+				t.Fatalf("unexpected reviewed-import queue fixture: %+v", row)
+			}
+			blockedEpisodes[row.EpisodeID] = true
+		}
+	}
+	wantBlocked := map[int]bool{}
+	for _, id := range arrSReviewedEpisodes {
+		wantBlocked[id] = true
+	}
+	if !maps.Equal(blockedEpisodes, wantBlocked) {
+		t.Fatalf("reviewed seed episode IDs = %v, want %v", blockedEpisodes, wantBlocked)
+	}
+	checkDefaultQueue := func() {
+		t.Helper()
+		if got := sonarrQueue(instSonarr); !reflect.DeepEqual(got, defaultQueueBefore) {
+			t.Fatalf("default Sonarr queue changed during alternate-library request: before=%+v after=%+v", defaultQueueBefore, got)
+		}
+	}
+
 	tvRequest := map[string]any{"media_type": "tv", "tmdb_id": 90002, "instance_id": instSonarrAnime,
 		"request_mode": "library_copy", "seasons": []int{2}, "quality_profile_id": 2,
 		"destination_key": chosen, "destination_revision": tv.Revision}
@@ -239,13 +294,37 @@ func TestHouseholdRequestRouting(t *testing.T) {
 	call(household, "GET", tvStatus, nil, 403, nil)
 	call(admin, "PUT", grantPath, map[string][]string{"sonarr": {instSonarr, instSonarrAnime}}, 200, nil)
 	expectSeasons(tvStatus, map[int]string{1: statusUnavailable, 2: statusPending, 3: statusDenied})
+	checkDefaultQueue()
+	if got := sonarrQueue(instSonarrAnime); !reflect.DeepEqual(got, animeQueueBefore) {
+		t.Fatalf("alternate Sonarr queue changed before approval: before=%+v after=%+v", animeQueueBefore, got)
+	}
 	requireText(call(admin, "POST", tvDecision+"/approve", reviewOverride, 200, nil), `"status":"requested"`)
 	call(admin, "POST", tvDecision+"/approve", reviewOverride, 409, nil)
 	expectSeasons(tvStatus, map[int]string{1: statusUnavailable, 2: statusRequested, 3: statusDenied})
-	requireText(get(admin, "/api/instances/"+instSonarrAnime+"/api/v3/series", nil), `"qualityProfileId":2`, `"/tv-archive/Classic Science Theater"`)
-	requireText(get(admin, "/api/instances/"+instSonarrAnime+"/api/v3/queue", nil), `"seasonNumber":2`)
-	if body := get(admin, "/api/instances/"+instSonarr+"/api/v3/queue", nil); strings.Contains(body, "Classic.Science.Theater") {
-		t.Fatal("TV job appeared on the default library")
+	checkDefaultQueue()
+	animeQueue := sonarrQueue(instSonarrAnime)
+	var job sonarrQueueRow
+	for id, row := range animeQueue {
+		if _, existed := animeQueueBefore[id]; !existed {
+			if job.ID != 0 {
+				t.Fatalf("approval added more than one alternate Sonarr job: %+v and %+v", job, row)
+			}
+			job = row
+			delete(animeQueue, id)
+		}
+	}
+	if !reflect.DeepEqual(animeQueue, animeQueueBefore) {
+		t.Fatalf("approval changed unrelated alternate Sonarr jobs: before=%+v after=%+v", animeQueueBefore, animeQueue)
+	}
+	if _, onDefault := defaultQueueBefore[job.ID]; onDefault || job.ID == 0 || job.DownloadID == "" ||
+		job.SeriesID <= 0 || job.SeriesID != job.Series.ID || job.Series.TmdbID != 90002 || job.SeasonNumber != 2 ||
+		job.EpisodeID <= 0 || job.EpisodeID != job.Episode.ID || job.Episode.SeriesID != job.SeriesID || job.Episode.SeasonNumber != 2 {
+		t.Fatalf("expected one new Classic Science Theater season 2 job on alternate Sonarr, got %+v", job)
+	}
+	var animeSeries []sonarrSeries
+	get(admin, "/api/instances/"+instSonarrAnime+"/api/v3/series", &animeSeries)
+	if !slices.Contains(animeSeries, sonarrSeries{ID: job.SeriesID, TmdbID: 90002, QualityProfileID: 2, Path: "/tv-archive/Classic Science Theater"}) {
+		t.Fatalf("queued series %d did not have the approved alternate Sonarr folder and profile: %+v", job.SeriesID, animeSeries)
 	}
 	requireText(get(household, "/api/downloads/activity?scope=mine", nil), `"title":"Classic Science Theater"`, `"instance_id":"`+instSonarrAnime+`"`)
 	if body := get(kid, "/api/downloads/activity", nil); strings.Contains(body, instSonarrAnime) {
@@ -293,6 +372,7 @@ func TestHouseholdRequestRouting(t *testing.T) {
 
 	sawDownloading := false
 	reqWaitForSimulations(t, func() {
+		checkDefaultQueue()
 		var live state
 		get(household, tvStatus, &live)
 		if live.Status == statusDownloading {
@@ -302,6 +382,10 @@ func TestHouseholdRequestRouting(t *testing.T) {
 	})
 	if !sawDownloading {
 		t.Error("TV download never reported progress")
+	}
+	checkDefaultQueue()
+	if got := sonarrQueue(instSonarrAnime); !reflect.DeepEqual(got, animeQueueBefore) {
+		t.Fatalf("completion did not remove only the alternate Sonarr job: before=%+v after=%+v", animeQueueBefore, got)
 	}
 	expectSeasons(tvStatus, map[int]string{1: statusUnavailable, 2: statusAvailable, 3: statusDenied, 4: statusUnavailable})
 	requireText(get(admin, "/api/instances/"+instSonarrAnime+"/api/v3/history", nil), `"eventType":"downloadFolderImported"`, `S02.WEBDL-2160p`)
