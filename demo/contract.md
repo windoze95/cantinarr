@@ -332,7 +332,10 @@ define it.
 - `POST /api/requests/preview` and create share movie/TV validation.
   `request_scope` records missing and initially satisfied catalog episodes
   for the approval queue and saved history. Approval rechecks the pinned
-  destination and evidence without widening that receipt. Approved explicit
+  destination and evidence without widening that receipt. An omitted mode,
+  including `POST /api/requests/tv-library`, uses missing-only coverage
+  without starting a follow. Explicit `library_copy` stays pinned to the
+  chosen automation library regardless of playable coverage. Approved explicit
   missing-season follows only queue exact newly aired episodes from those
   seasons; POST `/api/requests/{requestID}/follow/stop` stops future work.
 - `POST /api/metadata/presentation` takes 1–50 unique keyed exact catalog or

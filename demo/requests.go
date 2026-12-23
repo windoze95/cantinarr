@@ -296,7 +296,9 @@ func reqCreateMovieTVLocked(w http.ResponseWriter, u *DemoUser, body *reqCreateB
 
 	mode := body.RequestMode
 	if mode == "" {
-		mode = "library_copy"
+		// Native season requests omit the mode. Apply coverage without
+		// turning that omission into an explicit season follow.
+		mode = "missing"
 	}
 	row := reqLogRow{UserID: u.ID, TmdbID: body.TmdbID, TvdbID: tvdbID, MediaType: mt,
 		Title: canonicalTitle, InstanceID: instanceID, SeasonScope: scopeStr, QualityProfileID: qualityID,

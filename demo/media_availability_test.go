@@ -223,6 +223,105 @@ func TestPlayableAvailabilityAndRequests(t *testing.T) {
 	}
 }
 
+func TestNativeSeasonDefaultsToMissingWithoutFollowing(t *testing.T) {
+	reqTestHub.Do(wsStartHub)
+	reqRoutingTestState(t)
+	series := arrSSeriesByIDLocked(5)
+	files, episodes, seasons := series.Files, series.EpMonitored, series.SeasonMonitored
+	series.Files, series.EpMonitored, series.SeasonMonitored = maps.Clone(files), maps.Clone(episodes), maps.Clone(seasons)
+	t.Cleanup(func() {
+		reqWaitForSimulations(t, nil)
+		series.Files, series.EpMonitored, series.SeasonMonitored = files, episodes, seasons
+	})
+	router := buildRouter()
+	call := func(uid int, method, path, body string, out any) {
+		t.Helper()
+		token, err := mintAccessToken(userByID(uid), "")
+		if err != nil {
+			t.Fatal("could not mint test session")
+		}
+		res := demoTestRequest(t, router, method, path, token, []byte(body))
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), out) != nil {
+			t.Fatalf("%s %s: got %d, want 200 and JSON", method, path, res.Code)
+		}
+	}
+	checkFiles := func(want []int) {
+		t.Helper()
+		var rows []struct {
+			EpisodeNumber int
+			HasFile       bool
+		}
+		call(1, "GET", "/api/instances/"+instSonarr+"/api/v3/episode?seriesId=5&seasonNumber=1", "", &rows)
+		var got []int
+		for _, row := range rows {
+			if row.HasFile {
+				got = append(got, row.EpisodeNumber)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("Sonarr S01 files = %v, want %v", got, want)
+		}
+	}
+	checkFiles([]int{1, 5, 6, 7, 8})
+	const native = "/api/requests/tv-library"
+	var detail struct{ Revision string }
+	call(2, "GET", native+"?instance_id="+instSonarr+"&series_id=5", "", &detail)
+	body := fmt.Sprintf(`{"instance_id":%q,"series_id":5,"revision":%q,"seasons":[1]}`, instSonarr, detail.Revision)
+	var created struct{ Status string }
+	id := reqNextID
+	call(2, "POST", native, body, &created)
+	if created.Status != statusPending {
+		t.Fatalf("native season request = %s, want pending", created.Status)
+	}
+	type receipt struct {
+		ID        int64            `json:"id"`
+		Mode      string           `json:"request_mode"`
+		Seasons   []int            `json:"source_seasons"`
+		Scope     demoRequestScope `json:"request_scope"`
+		Following []json.RawMessage
+	}
+	checkReceipt := func(stage string, row receipt) {
+		t.Helper()
+		var missing, satisfied []int
+		for _, ep := range row.Scope.Missing {
+			missing = append(missing, ep.ID)
+		}
+		for _, ep := range row.Scope.Satisfied {
+			satisfied = append(satisfied, ep.ID)
+		}
+		if row.Mode != "missing" || !slices.Equal(row.Seasons, []int{1}) || len(row.Following) != 0 ||
+			!slices.Equal(missing, []int{90005102, 90005104}) ||
+			!slices.Equal(satisfied, []int{90005101, 90005103, 90005105, 90005106, 90005107, 90005108}) {
+			t.Errorf("%s: mode=%q seasons=%v missing=%v satisfied=%v follows=%d", stage, row.Mode, row.Seasons, missing, satisfied, len(row.Following))
+		}
+	}
+	var pending []receipt
+	call(1, "GET", "/api/admin/requests", "", &pending)
+	index := slices.IndexFunc(pending, func(row receipt) bool { return row.ID == id })
+	if index < 0 {
+		t.Fatal("native season missing from approval queue")
+	}
+	checkReceipt("pending", pending[index])
+	// An explicit follow with identical episode evidence must not reuse
+	// the one-time native request. Leave it pending throughout the import.
+	followID := reqNextID
+	var follow struct{ Status string }
+	call(2, "POST", "/api/requests", fmt.Sprintf(`{"media_type":"tv","tmdb_id":90005,"instance_id":%q,"seasons":[1],"request_mode":"missing"}`, instSonarr), &follow)
+	if follow.Status != statusPending || reqNextID != followID+1 || reqLog[len(reqLog)-1].Follow != "active" {
+		t.Error("explicit missing request lost its separate follow intent")
+	}
+	var approved receipt
+	call(1, "POST", fmt.Sprintf("/api/admin/requests/%d/approve", id), `{}`, &approved)
+	checkReceipt("approved", approved)
+	reqWaitForSimulations(t, nil)
+	checkFiles([]int{1, 2, 4, 5, 6, 7, 8})
+	var status receipt
+	call(2, "GET", "/api/requests/90005/status?media_type=tv&instance_id="+instSonarr, "", &status)
+	if len(status.Following) != 0 {
+		t.Fatal("omitted mode created a follow")
+	}
+}
+
 func TestDemoMetadataPresentation(t *testing.T) {
 	router := buildRouter()
 	call := func(id int, language, refs string, want int, fields ...string) string {

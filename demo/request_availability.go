@@ -69,6 +69,10 @@ func demoPrepareRequest(w http.ResponseWriter, u *DemoUser, row *reqLogRow, seas
 		return true, false
 	}
 	coverage := demoCoverage(u, row.MediaType, row.TmdbID)
+	if !explicitMissing && !row.Pilot && len(coverage.Sources) == 0 {
+		// No configured coverage for this requester: keep ordinary arr routing.
+		return true, false
+	}
 	if !coverage.Known && !coverage.Movie {
 		writeErr(w, http.StatusServiceUnavailable, demoUnknownAvailability)
 		return false, false
@@ -93,7 +97,22 @@ func demoPrepareRequest(w http.ResponseWriter, u *DemoUser, row *reqLogRow, seas
 	if explicitMissing && !row.Pilot {
 		row.Follow = "active"
 	}
-	return true, row.Follow == "" && len(row.EpisodeScope.Missing) == 0 && len(row.EpisodeScope.Satisfied) > 0
+	if row.Follow != "" || len(row.EpisodeScope.Missing) != 0 {
+		return true, false
+	}
+	// The receipt covers aired episodes only. A mapped season still in
+	// progress is not fully available just because its aired subset is.
+	expected := 1
+	if !row.Pilot {
+		expected = 0
+		show, _ := findShow(row.TmdbID) // verified above
+		for _, season := range show.Seasons {
+			if slices.Contains(seasons, season.SeasonNumber) {
+				expected += season.EpisodeCount
+			}
+		}
+	}
+	return true, expected > 0 && len(row.EpisodeScope.Satisfied) == expected
 }
 
 func demoVerifiedTVMatch(id int, seasons []int) bool {
@@ -119,7 +138,7 @@ func demoVerifiedTVMatch(id int, seasons []int) bool {
 }
 
 func demoSameReceipt(a, b reqLogRow) bool {
-	if a.Pilot != b.Pilot || !slices.Equal(a.EvidenceSources, b.EvidenceSources) {
+	if a.Pilot != b.Pilot || a.Follow != b.Follow || !slices.Equal(a.EvidenceSources, b.EvidenceSources) {
 		return false
 	}
 	if a.EpisodeScope == nil || b.EpisodeScope == nil {

@@ -258,9 +258,6 @@ func tvLibraryCreateHandler(w http.ResponseWriter, r *http.Request) {
 	request := reqCreateBody{TmdbID: tmdbID, MediaType: mediaTypeTV,
 		InstanceID: body.InstanceID, Seasons: sources, nativePilot: pilot,
 		QualityProfileID: body.QualityProfileID, nativeSeriesID: body.SeriesID, matchRevision: matchRevision}
-	if pilot {
-		request.RequestMode = "missing"
-	}
 	recorder := httptest.NewRecorder()
 	reqCreateMovieTVLocked(recorder, u, &request)
 	if recorder.Code < 200 || recorder.Code >= 300 {

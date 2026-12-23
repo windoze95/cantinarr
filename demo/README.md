@@ -73,6 +73,8 @@ Full parity with the current Cantinarr API surface:
 3. As `user`, search Discover for **Tales from the Public Domain** (catalog ID `90005`). The playable panel shows **partial** coverage from Emby. On **Sonarr**, choose **Follow selected seasons** and select **Season 1**. Emby has S01E01 and S01E03; Sonarr has S01E01 and S01E05–08. Approving the missing-only request queues only S01E02 and S01E04. **Request in library** uses the selected destination independently of Emby, so a pilot copy on **Sonarr Anime** can request only S01E01.
 4. After approval, use **Stop following** on the detail screen. Stopping preserves work already sent to the simulated Sonarr. Revoking **Library access only** removes the playable projection on refresh. Without a valid scan, the demo reports unknown coverage and refuses missing-only requests in that scope.
 
+On a fresh seed, open **Tales from the Public Domain** from **Sonarr** and request **Season 1** through the native library view. This is a one-time request. After approval and import, Sonarr holds episodes 1, 2, 4, 5, 6, 7, and 8. Episode 3 stays on Emby only. No follow is created.
+
 French metadata shows **Contes du domaine public** and **La Dame du vendredi** in supported catalog views; other languages fall back to authorized source text. All scans, account imports, and episode delivery use in-memory fixtures. A scan reports running when accepted and completes by the next status read. There is no media playback.
 
 ## File Map
