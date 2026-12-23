@@ -6,10 +6,13 @@ import 'package:cantinarr/core/models/user_profile.dart';
 import 'package:cantinarr/core/network/backend_client.dart';
 import 'package:cantinarr/features/auth/logic/auth_provider.dart';
 import 'package:cantinarr/features/settings/ui/user_request_settings_screen.dart';
+import 'package:cantinarr/features/settings/ui/request_settings_screen.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../support/destination_evidence.dart';
 
 /// The per-user admin screen: the default-instance dropdowns keep their pin
 /// semantics, and the new grants checkboxes (shown only where siblings exist)
@@ -18,9 +21,12 @@ void main() {
   late _FakeAdapter adapter;
 
   Future<void> pumpScreen(WidgetTester tester,
-      {bool targetIsAdmin = false, bool assignments = false}) async {
-    tester.view.physicalSize = const Size(390, 1600);
+      {bool targetIsAdmin = false, bool assignments = false, bool destinations = false}) async {
+    tester.view.physicalSize = destinationEvidenceEnabled
+        ? const Size(440, 980)
+        : const Size(390, 1600);
     tester.view.devicePixelRatio = 1;
+    await loadDestinationEvidenceFont(tester);
     addTearDown(() {
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
@@ -30,23 +36,152 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          authProvider.overrideWith(() => _FakeAuthNotifier(_adminState(assignments: assignments))),
+          authProvider.overrideWith(() => _FakeAuthNotifier(_adminState(assignments: assignments, destinations: destinations))),
           backendClientProvider.overrideWithValue(dio),
         ],
-        child: MaterialApp(
+        child: destinationEvidenceFrame(MaterialApp(
+          theme: destinationEvidenceTheme(),
+          debugShowCheckedModeBanner: false,
           home: UserRequestSettingsScreen(
               userId: 7, username: 'alice', targetIsAdmin: targetIsAdmin),
-        ),
+        )),
       ),
     );
     await tester.pumpAndSettle();
   }
+
+  testWidgets('destination settings only show for saved assignments', (tester) async {
+    adapter = _FakeAdapter(grants: {'radarr': ['radarr-main']});
+    await pumpScreen(tester, assignments: true, destinations: true);
+    final editor = find.widgetWithText(ListTile, 'Destinations');
+    await tester.scrollUntilVisible(editor, 200,
+        scrollable: find.byType(Scrollable).first,
+        maxScrolls: 8);
+    expect(editor, findsOneWidget);
+    expect(find.descendant(of: editor, matching: find.text('Movies')), findsOneWidget);
+    expect(adapter.requests.where((r) => r.path.endsWith('/destinations')), isEmpty);
+  });
 
   Future<void> scrollTo(WidgetTester tester, Finder finder) async {
     await tester.scrollUntilVisible(finder, 200,
         scrollable: find.byType(Scrollable).first);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('destination modes and picker permission save independently',
+      (tester) async {
+    adapter = _FakeAdapter(grants: {'radarr': ['radarr-main']});
+    await pumpScreen(tester, assignments: true, destinations: true);
+    final tile = find.widgetWithText(ListTile, 'Destinations');
+    await scrollTo(tester, tile);
+    Future<void> openEditor() async {
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+    }
+    Future<void> choose(String label) async {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    final save = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.widgetWithText(ElevatedButton, 'Save'),
+    );
+    final picker = find.descendant(
+      of: find.byType(AlertDialog), matching: find.byType(SwitchListTile));
+    final folders = find.descendant(
+      of: find.byType(AlertDialog), matching: find.byType(CheckboxListTile));
+    List<Map> writes() => adapter.requests
+        .where((r) => r.path.endsWith('/destinations') && r.method == 'PUT')
+        .map((r) => r.body as Map)
+        .toList();
+
+    await openEditor();
+    expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Default only')).selected, isTrue);
+    expect(picker, findsNothing);
+    await captureDestinationEvidence(tester, '01-default-only');
+    await choose('All folders');
+    expect(folders, findsNothing);
+    expect(tester.widget<SwitchListTile>(picker).value, isTrue);
+    await captureDestinationEvidence(tester, '02-all-folders');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(writes().single, {
+      'policy_revision': 'editor-1',
+      'destination_scope': 'all',
+      'allow_choice': true,
+    });
+    await openEditor();
+    await choose('Selected folders');
+    expect(tester.widget<ElevatedButton>(save).onPressed, isNull);
+    await choose('/fixture/family');
+    await captureDestinationEvidence(tester, '03-selected-folders');
+    await choose('/fixture/family');
+    expect(tester.widget<ElevatedButton>(save).onPressed, isNull);
+    expect(writes(), hasLength(1));
+    await choose('/fixture/family');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(writes().last['allowed_destination_keys'], ['a']);
+    await openEditor();
+    expect(tester.widget<CheckboxListTile>(
+      find.widgetWithText(CheckboxListTile, '/fixture/family')).value, isTrue);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(writes().last, {
+      'policy_revision': 'editor-3',
+      'destination_scope': 'restricted',
+      'allow_choice': false,
+    });
+    await openEditor();
+    expect(tester.widget<CheckboxListTile>(
+      find.widgetWithText(CheckboxListTile, '/fixture/family')).value, isTrue);
+    expect(tester.widget<SwitchListTile>(picker).value, isFalse);
+    expect(find.text('Default for new requests: /fixture/family'), findsOneWidget);
+  });
+
+  testWidgets('instance defaults send a folder key or explicit Automatic',
+      (tester) async {
+    adapter = _FakeAdapter();
+    tester.view.physicalSize = const Size(430, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+      ..httpClientAdapter = adapter;
+    await tester.pumpWidget(ProviderScope(overrides: [
+      authProvider.overrideWith(() => _FakeAuthNotifier(_adminState(destinations: true))),
+      backendClientProvider.overrideWithValue(dio),
+    ], child: const MaterialApp(home: RequestSettingsScreen())));
+    await tester.pumpAndSettle();
+    final tile = find.widgetWithText(ListTile, 'Destinations').first;
+    await scrollTo(tester, tile);
+    final picker = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(DropdownButtonFormField<String>),
+    );
+    for (final choice in ['/fixture/archive', 'Automatic']) {
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      await tester.tap(picker);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(choice).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.widgetWithText(ElevatedButton, 'Save'),
+      ));
+      await tester.pumpAndSettle();
+    }
+    final writes = adapter.requests
+        .where((r) => r.path.endsWith('/destinations') && r.method == 'PUT')
+        .toList();
+    expect(writes.map((request) => request.body), [
+      {'policy_revision': 'editor-1', 'default_destination_key': 'b'},
+      {'policy_revision': 'editor-2', 'default_destination_key': null},
+    ]);
+  });
 
   Future<void> save(WidgetTester tester) async {
     await scrollTo(tester, find.widgetWithText(ElevatedButton, 'Save'));
@@ -61,6 +196,60 @@ void main() {
       matching: find.widgetWithText(ChoiceChip, 'On'),
     ).first);
     return chip.selected;
+  }
+
+  for (final (service, media, library) in [
+    ('radarr', 'movie', 'Movies'),
+    ('sonarr', 'TV', 'TV'),
+  ]) {
+    testWidgets('allowed profiles are edited for an assigned $service library',
+        (tester) async {
+      adapter = _FakeAdapter(
+        grants: {service: ['$service-main']},
+        profileRestrictionService: service,
+      );
+      await pumpScreen(tester, assignments: true);
+      final tile =
+          find.widgetWithText(ListTile, 'Allowed $media quality profiles');
+      await scrollTo(tester, tile);
+      expect(tile, findsOneWidget);
+      expect(find.descendant(of: tile, matching: find.text(library)),
+          findsOneWidget);
+
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(find.text('Profiles are temporarily unavailable'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Retry'));
+      await tester.pumpAndSettle();
+      final limit =
+          find.widgetWithText(SwitchListTile, 'Limit $media quality profiles');
+      await tester.tap(limit);
+      await tester.pumpAndSettle();
+      final saveProfile = find.widgetWithText(FilledButton, 'Save');
+      expect(tester.widget<FilledButton>(saveProfile).onPressed, isNull);
+      await tester.tap(find.widgetWithText(CheckboxListTile, '720p'));
+      await tester.tap(find.widgetWithText(CheckboxListTile, '1080p'));
+      await tester.pumpAndSettle();
+      final ultraHd = find.widgetWithText(CheckboxListTile, '4K');
+      expect(tester.widget<CheckboxListTile>(ultraHd).value, isFalse);
+      await tester.tap(saveProfile);
+      await tester.pumpAndSettle();
+
+      final path =
+          '/api/admin/users/7/request-settings/$service/$service-main/profiles';
+      final writes = adapter.requests.where((r) => r.method == 'PUT');
+      expect(writes.single.path, path);
+      expect(writes.single.body, {'allowed_profile_ids': [7, 8]});
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(tester.widget<CheckboxListTile>(
+          find.widgetWithText(CheckboxListTile, '720p')).value, isTrue);
+      await tester.tap(limit);
+      await tester.pumpAndSettle();
+      await tester.tap(saveProfile);
+      await tester.pumpAndSettle();
+      expect(writes.last.body, {'allowed_profile_ids': []});
+    });
   }
 
   testWidgets('single library assignments and preference revocation save grants first', (tester) async {
@@ -90,6 +279,7 @@ void main() {
 
     // The screen loaded past its error state and lists the instance section.
     expect(find.text('Retry'), findsNothing);
+    expect(find.text('Allowed movie quality profiles'), findsNothing);
     expect(find.text('Require approval'), findsOneWidget);
 
     // The section sits below the fold of the settings ListView.
@@ -227,12 +417,65 @@ void main() {
         isEmpty);
   });
 
+  testWidgets(
+      'a policy-only edit can retry a later failure without writing the policy twice',
+      (tester) async {
+    adapter = _FakeAdapter(policy: {
+      'max_movie_rating': 'G',
+      'max_tv_rating': 'TV-G',
+      'rating_region': 'US',
+      'block_unrated': true,
+      'blocked_movie_genres': [],
+      'blocked_tv_genres': [],
+    })
+      ..failSettings = true;
+    await pumpScreen(tester);
+    tester.view.physicalSize = const Size(390, 700);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(SwitchListTile).first);
+    await tester.pumpAndSettle();
+    final submit = find.widgetWithText(ElevatedButton, 'Save').hitTestable();
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ElevatedButton, 'Save'), findsOneWidget);
+    adapter.failSettings = false;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(adapter.requests.where((r) => r.method == 'DELETE'), hasLength(1));
+    expect(
+        adapter.requests.where(
+            (r) => r.method == 'PUT' && r.path.endsWith('/request-settings')),
+        hasLength(2));
+    expect(submit, findsNothing);
+  });
+
   testWidgets('a server without kids accounts hides the section',
       (tester) async {
     adapter = _FakeAdapter(certifications: null);
     await pumpScreen(tester);
     expect(find.text('Kids account'), findsNothing);
     expect(find.text('Require approval'), findsOneWidget);
+  });
+
+  testWidgets(
+      'an incomplete kids rating scheme keeps the reachable Save disabled',
+      (tester) async {
+    adapter = _FakeAdapter(certifications: {
+      ..._usCatalog,
+      'tv': {'US': []}
+    });
+    await pumpScreen(tester);
+    tester.view.physicalSize = const Size(390, 700);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(SwitchListTile).first);
+    await tester.pumpAndSettle();
+    final save = find.widgetWithText(ElevatedButton, 'Save');
+    expect(save, findsOneWidget);
+    expect(tester.getRect(save).bottom, inInclusiveRange(640, 700));
+    expect(tester.widget<ElevatedButton>(save).onPressed, isNull);
+    expect(adapter.requests.where((r) => r.method != 'GET'), isEmpty);
   });
 
   testWidgets('an admin target never shows the section', (tester) async {
@@ -287,10 +530,12 @@ void main() {
   });
 }
 
-AuthState _adminState({bool assignments = false}) => AuthState(
+AuthState _adminState({bool assignments = false, bool destinations = false}) => AuthState(
       connection: BackendConnection(
         serverUrl: 'http://localhost',
         instanceAssignments: assignments,
+        radarrRequestDestinations: destinations,
+        sonarrRequestDestinations: destinations,
         accessToken: 'access',
         refreshToken: 'refresh',
         services: const AvailableServices(),
@@ -328,6 +573,7 @@ class _FakeAuthNotifier extends AuthNotifier {
 }
 
 class _FakeAdapter implements HttpClientAdapter {
+  bool failSettings = false;
   final Map<String, List<String>> grants;
   final Map<String, String> preferences;
   final List<({String method, String path, dynamic body})> requests = [];
@@ -341,6 +587,14 @@ class _FakeAdapter implements HttpClientAdapter {
   /// overrides the status for a failure that is not absence.
   final Map<String, dynamic>? certifications;
   final int? certificationsStatus;
+  final String? profileRestrictionService;
+  bool _profilesOffline = true;
+  List<int> _allowedProfiles = [];
+  String _scope = 'default_only';
+  bool _allowDestinationChoice = false;
+  List<String> _destinationKeys = [];
+  String? _defaultDestinationKey;
+  int _destinationRevision = 1;
 
   _FakeAdapter({
     this.grants = const {},
@@ -348,6 +602,7 @@ class _FakeAdapter implements HttpClientAdapter {
     this.policy,
     this.certifications = _usCatalog,
     this.certificationsStatus,
+    this.profileRestrictionService,
   });
 
   @override
@@ -410,9 +665,75 @@ class _FakeAdapter implements HttpClientAdapter {
           {'iso_3166_1': 'GB', 'english_name': 'United Kingdom'},
         ],
       };
+    } else if (failSettings &&
+        path.endsWith('/request-settings') &&
+        options.method == 'PUT') {
+      status = 503;
+    } else if (path ==
+        '/api/admin/users/7/request-settings/$profileRestrictionService/$profileRestrictionService-main/profiles') {
+      if (options.method == 'PUT') {
+        _allowedProfiles = (body['allowed_profile_ids'] as List).cast<int>();
+        status = 204;
+      } else if (_profilesOffline) {
+        _profilesOffline = false;
+        status = 503;
+        response = {'error': 'Profiles are temporarily unavailable'};
+      } else {
+        response = {
+          'allowed_profile_ids': _allowedProfiles,
+          'profiles': [
+            {'id': 1, 'name': '4K'},
+            {'id': 7, 'name': '720p'},
+            {'id': 8, 'name': '1080p'},
+          ],
+        };
+      }
+    } else if (path.endsWith('/destinations')) {
+      const roots = [
+        {'key': 'a', 'label': 'Family', 'path': '/fixture/family'},
+        {'key': 'b', 'label': 'Archive', 'path': '/fixture/archive'},
+      ];
+      final policy = path.contains('/users/');
+      if (options.method == 'PUT') {
+        _destinationRevision++;
+        if (policy) {
+          _scope = body['destination_scope'] as String;
+          _allowDestinationChoice = body['allow_choice'] as bool;
+          if (body['allowed_destination_keys'] case final List keys) {
+            _destinationKeys = keys.cast<String>();
+          }
+        } else {
+          _defaultDestinationKey = body['default_destination_key'] as String?;
+        }
+        status = 204;
+      } else {
+        response = {
+          'request_destinations': true,
+          'destination_applicable': true,
+          'destination_instance_id': options.uri.pathSegments.reversed.skip(1).first,
+          'destination_revision': 'editor-$_destinationRevision',
+          'can_choose_destination': _allowDestinationChoice,
+          'destinations': roots,
+          'default_destination_key': _defaultDestinationKey ?? 'a',
+          if (_defaultDestinationKey != null)
+            'configured_default': {
+              ...roots.firstWhere((root) => root['key'] == _defaultDestinationKey),
+              'available': true,
+            },
+          if (policy) 'destination_scope': _scope,
+          if (policy)
+            'saved_destinations': [
+              for (final root in roots)
+                if (_destinationKeys.contains(root['key'])) {...root, 'available': true},
+            ],
+        };
+      }
     } else if (path.endsWith('/request-settings') && options.method == 'GET') {
       response = path.contains('/users/')
-          ? <String, dynamic>{}
+          ? {
+              if (profileRestrictionService != null)
+                '${profileRestrictionService}_profile_restrictions': true,
+            }
           : {
               'settings': {
                 'require_approval': false,

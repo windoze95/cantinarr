@@ -45,6 +45,7 @@ func (f *fakeHealthSink) lastDetail() string {
 // path fails the way an unreachable or broken gateway does.
 func newFailingGateway(t *testing.T, database *sql.DB) *Manager {
 	t.Helper()
+	seedAudienceDevices(t, database)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 	}))

@@ -25,10 +25,11 @@ import (
 // selection override, stored key presence per provider (write-only — values
 // are never kept), and the personal Codex / Grok OAuth links.
 type aiPersonalState struct {
-	Selected bool
-	Provider string
-	Model    string
-	Keys     map[string]bool // anthropic/openai/gemini/grok -> stored-key presence
+	ModelFallback bool
+	Selected      bool
+	Provider      string
+	Model         string
+	Keys          map[string]bool // anthropic/openai/gemini/grok -> stored-key presence
 	// Personal Codex (OpenAI OAuth) link.
 	CodexLinked   bool
 	CodexEmail    string
@@ -68,7 +69,8 @@ var (
 	// Shared (admin) profile. Seeded per the resolved design decisions:
 	// provider anthropic, anthropic key present, health check on.
 	aiSharedProvider = "anthropic"
-	aiSharedModel    = "claude-opus-4-8"
+	aiSharedModel    = "claude-opus-5-5"
+	aiSharedFallback = false
 	aiSharedCreds    = map[string]bool{
 		"tmdb_access_token": true, "anthropic_key": true, "openai_key": false,
 		"gemini_key": false, "grok_key": false, "local_openai_key": false,
@@ -153,47 +155,54 @@ func aiProviderCatalog() []map[string]any {
 	model := func(id, label, desc string) map[string]any {
 		return map[string]any{"id": id, "label": label, "description": desc}
 	}
-	// Both xAI providers serve the same OpenAI-compatible model catalog: the
-	// API key and the subscription OAuth paths differ only in how they
-	// authenticate.
-	grokModels := []map[string]any{
-		model("grok-4.6", "Grok 4.6", "Latest flagship xAI model"),
-		model("grok-4.5", "Grok 4.5", "Previous-generation flagship model"),
-		model("grok-4.3", "Grok 4.3", "Affordable model with a 1M-token context"),
+	reasoning := func(id, label, desc string) map[string]any {
+		option := model(id, label, desc)
+		option["supports_reasoning_effort"] = true
+		return option
 	}
-	return []map[string]any{
+	grokModels := []map[string]any{
+		model("grok-4.7", "Grok 4.7", "Current xAI API flagship with function calling"),
+		model("grok-4.6", "Grok 4.6", "Previous-generation xAI API flagship"),
+		model("grok-4.5", "Grok 4.5", "Previous-generation flagship model"),
+	}
+	providers := []map[string]any{
 		{
 			"id": "anthropic", "label": "Anthropic", "auth_type": "api_key",
 			"credential_key": "anthropic_key",
 			"models": []map[string]any{
-				model("claude-opus-4-8", "Claude Opus 4.8", "Most capable Claude Opus-tier model"),
-				model("claude-fable-5", "Claude Fable 5", "Highest-capability Claude model"),
-				model("claude-sonnet-5", "Claude Sonnet 5", "Latest balanced Claude model"),
-				model("claude-sonnet-4-6", "Claude Sonnet 4.6", "Balanced speed and intelligence"),
-				model("claude-haiku-4-5", "Claude Haiku 4.5", "Fastest, lowest-cost Claude option"),
+				model("claude-opus-5-5", "Claude Opus 5.5", "Long-running agentic coding and knowledge work"),
+				model("claude-fable-5-1", "Claude Fable 5.1", "Demanding reasoning and long-horizon agentic work"),
+				model("claude-sonnet-5-5", "Claude Sonnet 5.5", "Balanced speed and intelligence"),
+				model("claude-haiku-5-5", "Claude Haiku 5.5", "Fast, latency-sensitive work"),
 			},
 		},
 		{
 			"id": "openai", "label": "OpenAI", "auth_type": "api_key",
 			"credential_key": "openai_key", "supports_reasoning_effort": true,
 			"models": []map[string]any{
-				model("gpt-5.6-sol", "GPT-5.6 Sol", "Frontier model for complex work"),
-				model("gpt-5.6-terra", "GPT-5.6 Terra", "Balances intelligence and cost"),
-				model("gpt-5.6-luna", "GPT-5.6 Luna", "Fast model for high-volume work"),
-				model("gpt-5.5", "GPT-5.5", "Previous-generation flagship"),
 				model("gpt-4.1-mini", "GPT-4.1 mini", "Low-cost older model"),
+				reasoning("gpt-5.4-mini", "GPT-5.4 mini", "Faster reasoning model with tool calling"),
+				reasoning("gpt-5.5", "GPT-5.5", "Flagship model for complex work"),
+				reasoning("gpt-5.6-sol", "GPT-5.6 Sol", "Frontier model for complex work"),
+				reasoning("gpt-5.6-terra", "GPT-5.6 Terra", "Balances intelligence and cost"),
+				reasoning("gpt-5.6-luna", "GPT-5.6 Luna", "Fast model for high-volume work"),
+				model("gpt-6-astra", "GPT-6 Astra", "Flagship reasoning model for demanding work"),
+				model("gpt-6-sol", "GPT-6 Sol", "Chat Completions tool calling requires reasoning effort none"),
+				model("gpt-6-luna", "GPT-6 Luna", "Chat Completions tool calling requires reasoning effort none"),
+				model("gpt-6.1-sol", "GPT-6.1 Sol", "Uses Responses for reasoning and tool calling"),
 			},
 		},
 		{
 			"id": "gemini", "label": "Google Gemini", "auth_type": "api_key",
 			"credential_key": "gemini_key",
 			"models": []map[string]any{
-				model("gemini-3.5-flash", "Gemini 3.5 Flash", "Current stable Gemini Flash model"),
+				model("gemini-3.8-flash", "Gemini 3.8 Flash", "Current stable model for general chat and tool use"),
+				model("gemini-3.7-flash", "Gemini 3.7 Flash", "Previous-generation stable model"),
+				model("gemini-3.6-flash", "Gemini 3.6 Flash", "Stable general-purpose model"),
+				model("gemini-3.5-flash", "Gemini 3.5 Flash", "Stable model for general chat and tool use"),
+				model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", "Lower-cost, high-throughput stable model"),
 				model("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite", "Current stable low-cost Gemini model"),
 				model("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview", "Preview model optimized for agentic and coding workflows"),
-				model("gemini-3.1-pro-preview-customtools", "Gemini 3.1 Pro Preview Custom Tools", "Gemini 3.1 Pro endpoint tuned for custom tool-heavy workflows"),
-				model("gemini-2.5-pro", "Gemini 2.5 Pro", "Advanced reasoning and coding"),
-				model("gemini-2.5-flash", "Gemini 2.5 Flash", "Low-latency reasoning"),
 			},
 		},
 		{
@@ -206,6 +215,10 @@ func aiProviderCatalog() []map[string]any {
 			"credential_key": "",
 			"models": []map[string]any{
 				model("default", "OpenAI recommended", "Uses the current model recommended by Codex"),
+				model("gpt-6-astra", "GPT-6 Astra", "Codex model for demanding work"),
+				model("gpt-6.1-sol", "GPT-6.1 Sol", "Codex model for complex work"),
+				model("gpt-6-sol", "GPT-6 Sol", "Codex model for complex coding"),
+				model("gpt-6-luna", "GPT-6 Luna", "Codex model for focused, repeatable work"),
 				model("gpt-5.6-sol", "GPT-5.6 Sol", "Highest-quality GPT-5.6 model for complex work"),
 				model("gpt-5.6-terra", "GPT-5.6 Terra", "Pragmatic GPT-5.6 model for everyday work"),
 				model("gpt-5.6-luna", "GPT-5.6 Luna", "Fast GPT-5.6 model for clear, repeatable work"),
@@ -214,18 +227,29 @@ func aiProviderCatalog() []map[string]any {
 		{
 			"id": "grok_oauth", "label": "xAI Grok (OAuth)", "auth_type": "user_oauth",
 			"credential_key": "",
-			"models":         grokModels,
+			"models": []map[string]any{
+				model("grok-4.6", "Grok Build 4.6", "Grok Build OAuth model"),
+				model("grok-4.5", "Grok Build 4.5", "Previous Grok Build OAuth model"),
+			},
 		},
 		{
 			"id": "local_openai", "label": "Local (OpenAI-compatible)", "auth_type": "api_key",
 			"credential_key": "local_openai_key", "supports_base_url": true,
-			"supports_reasoning_effort": true, "shared_only": true,
+			"supports_reasoning_effort": true, "shared_only": true, "supports_proxy_opt_in": true,
 			// No catalog on purpose: local model IDs are whatever the server
 			// hosts, so the app offers only the custom-model field. Empty
 			// slice, never null.
 			"models": []map[string]any{},
 		},
 	}
+	for _, provider := range providers {
+		if fallback, ok := aiModelFallbacks[provider["id"].(string)]; ok {
+			provider["model_fallback"] = map[string]string{
+				"model": "", "source": fallback.source, "description": fallback.description,
+			}
+		}
+	}
+	return providers
 }
 
 // aiPersonalProviderCatalog is the catalog personal (non-admin) payloads may
@@ -255,19 +279,11 @@ func aiProviderKnown(id string) bool {
 // with no catalog (local OpenAI-compatible servers host arbitrary model IDs)
 // returns empty: the model must be chosen explicitly.
 func aiDefaultModel(provider string) string {
-	switch provider {
-	case "anthropic":
-		return "claude-opus-4-8"
-	case "openai":
-		return "gpt-5.6-sol"
-	case "gemini":
-		return "gemini-3.5-flash"
-	case "grok", "grok_oauth":
-		return "grok-4.6"
-	case "codex":
-		return "default"
-	case "local_openai":
-		return ""
+	for _, option := range aiProviderCatalog() {
+		models := option["models"].([]map[string]any)
+		if option["id"] == provider && len(models) != 0 {
+			return models[0]["id"].(string)
+		}
 	}
 	return ""
 }
@@ -305,11 +321,12 @@ func aiLockedSharedUsable() bool {
 
 // aiResolution is the effective AI resolution for one user.
 type aiResolution struct {
-	Available bool
-	Source    string // "personal" | "shared" | "none"
-	Provider  string
-	Model     string
-	Reason    string
+	ModelFallback bool
+	Available     bool
+	Source        string // "personal" | "shared" | "none"
+	Provider      string
+	Model         string
+	Reason        string
 }
 
 // aiResolveFor resolves the user's effective AI source: a personal selection
@@ -324,7 +341,7 @@ func aiResolveFor(u *DemoUser) aiResolution {
 func aiLockedResolveFor(u *DemoUser) aiResolution {
 	p := aiLockedPersonal(u.ID)
 	if p.Selected {
-		res := aiResolution{Source: "personal", Provider: p.Provider, Model: p.Model}
+		res := aiResolution{Source: "personal", Provider: p.Provider, Model: p.Model, ModelFallback: p.ModelFallback}
 		switch p.Provider {
 		case "codex":
 			if p.CodexLinked {
@@ -351,7 +368,7 @@ func aiLockedResolveFor(u *DemoUser) aiResolution {
 	if !u.AISharedEnabled {
 		return aiResolution{Source: "none", Reason: "shared_access_disabled"}
 	}
-	res := aiResolution{Source: "shared", Provider: aiSharedProvider, Model: aiSharedModel}
+	res := aiResolution{Source: "shared", Provider: aiSharedProvider, Model: aiSharedModel, ModelFallback: aiSharedFallback}
 	switch aiSharedProvider {
 	case "codex":
 		if aiSharedCodexLinked {
@@ -406,7 +423,7 @@ func aiSettingsDocJSON(u *DemoUser) map[string]any {
 
 	var personalConfig any // JSON null when nothing is selected
 	if p.Selected {
-		personalConfig = map[string]any{"provider": p.Provider, "model": p.Model}
+		personalConfig = aiConfigJSON(p.Provider, p.Model, p.ModelFallback)
 	}
 	return map[string]any{
 		// Personal payloads carry only personally selectable providers:
@@ -431,7 +448,7 @@ func aiSettingsDocJSON(u *DemoUser) map[string]any {
 		"shared": map[string]any{
 			"granted":    u.AISharedEnabled,
 			"configured": aiLockedSharedUsable(),
-			"config":     map[string]any{"provider": aiSharedProvider, "model": aiSharedModel},
+			"config":     aiConfigJSON(aiSharedProvider, aiSharedModel, aiSharedFallback),
 			"reason":     "",
 		},
 		"effective": map[string]any{
@@ -695,6 +712,11 @@ func aiHandleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	fallback := res.fallbackEvent()
+	if res.Model == "demo-retired" && fallback == nil {
+		writeErr(w, http.StatusServiceUnavailable, "The selected demo model is retired. Choose another model or enable model fallback.")
+		return
+	}
 
 	var req aiChatRequest
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
@@ -737,7 +759,14 @@ func aiHandleChat(w http.ResponseWriter, r *http.Request) {
 	s := &aiStream{w: w, f: flusher, ctx: r.Context(), user: u}
 	// The conversation_id frame is ALWAYS first; [DONE] is always last.
 	s.frame(map[string]string{"conversation_id": convID})
+	if fallback != nil {
+		s.frame(map[string]any{"model_fallback": fallback})
+	}
 	aiRunCannedTurn(s, question)
+	if fallback != nil {
+		fallback["status"], fallback["succeeded"] = "used", true
+		s.frame(map[string]any{"model_fallback": fallback})
+	}
 	s.done()
 }
 
@@ -766,9 +795,10 @@ func aiHandleGetSettings(w http.ResponseWriter, r *http.Request) {
 func aiHandlePutSettings(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
 	var body struct {
-		Provider string `json:"provider"`
-		Model    string `json:"model"`
-		APIKey   string `json:"api_key"`
+		Provider      string `json:"provider"`
+		Model         string `json:"model"`
+		APIKey        string `json:"api_key"`
+		ModelFallback *bool  `json:"model_fallback_enabled"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -788,6 +818,10 @@ func aiHandlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if aiOAuthProviders[body.Provider] && strings.TrimSpace(body.APIKey) != "" {
 		writeErr(w, http.StatusBadRequest, "OAuth providers do not accept API keys")
+		return
+	}
+	if _, supported := aiModelFallbacks[body.Provider]; !supported && body.ModelFallback != nil && *body.ModelFallback {
+		writeErr(w, http.StatusBadRequest, "This provider does not supply a dynamic fallback model.")
 		return
 	}
 	model := body.Model
@@ -823,6 +857,10 @@ func aiHandlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if apiKey != "" {
 		p.Keys[body.Provider] = true
 	}
+	p.ModelFallback = p.Provider == body.Provider && p.ModelFallback
+	if body.ModelFallback != nil {
+		p.ModelFallback = *body.ModelFallback
+	}
 	p.Selected = true
 	p.Provider = body.Provider
 	p.Model = model
@@ -839,6 +877,7 @@ func aiHandleDeleteSettings(w http.ResponseWriter, r *http.Request) {
 	p.Selected = false
 	p.Provider = ""
 	p.Model = ""
+	p.ModelFallback = false
 	aiMu.Unlock()
 	aiNoStore(w)
 	w.WriteHeader(http.StatusNoContent)

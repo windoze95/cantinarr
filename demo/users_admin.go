@@ -156,6 +156,8 @@ func uaAdminCount() int {
 // returns the full updated UserSummary (permissions recomputed). 409 when
 // demoting the last admin.
 func uaUserRoleHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := uaUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user ID")
@@ -196,6 +198,8 @@ func uaUserRoleHandler(w http.ResponseWriter, r *http.Request) {
 // plus devices and pending invites. 400 on self-delete, 409 for the last
 // admin.
 func uaUserDeleteHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := uaUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user ID")
@@ -209,6 +213,14 @@ func uaUserDeleteHandler(w http.ResponseWriter, r *http.Request) {
 	case nil:
 		// The content policy row cascades with the user in the real schema.
 		cpForgetUser(id)
+		msvMu.Lock()
+		delete(demoHouseholds, id)
+		for key, account := range msvAccounts {
+			if account.UserID == id {
+				delete(msvAccounts, key)
+			}
+		}
+		msvMu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 	case errUserNotFound:
 		writeErr(w, http.StatusNotFound, "user not found")
@@ -292,15 +304,18 @@ func uaAIAccessHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userSummaryJSON(u))
 }
 
-// uaTestPushHandler — POST /api/admin/users/{userID}/test-push. The demo has
-// no push gateway and setup-status reports the push item unconfigured, so the
-// truthful answer is always 503 "push not configured".
+// uaTestPushHandler checks the simulated state for the selected account.
 func uaTestPushHandler(w http.ResponseWriter, r *http.Request) {
-	if _, ok := uaUserID(r); !ok {
+	id, ok := uaUserID(r)
+	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user id")
 		return
 	}
-	writeErr(w, http.StatusServiceUnavailable, "push not configured")
+	if userByID(id) == nil {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	notifTestUser(w, id)
 }
 
 // ─── Per-user default instances ─────────────────────────
@@ -344,6 +359,8 @@ func uaDefaultInstancesGetHandler(w http.ResponseWriter, r *http.Request) {
 // service-type keys and mismatched instances are rejected before anything
 // applies. Returns the full updated map.
 func uaDefaultInstancesPutHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := uaUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user id")
@@ -441,6 +458,8 @@ func uaInstanceGrantsGetHandler(w http.ResponseWriter, r *http.Request) {
 // alone; null or [] for a key clears it. Everything is validated before
 // anything applies, so a rejected body changes nothing.
 func uaInstanceGrantsPutHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := uaUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user id")
@@ -473,5 +492,6 @@ func uaInstanceGrantsPutHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "user not found")
 		return
 	}
+	wsToUser(id, "media_availability_changed", map[string]any{})
 	writeJSON(w, http.StatusOK, userInstanceGrants(userByID(id)))
 }

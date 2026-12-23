@@ -137,7 +137,7 @@ func TestRequestMediaRoutesToCallersInstanceAndLogsAttribution(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/qualityprofile":
 			_, _ = w.Write([]byte(`[{"id":1,"name":"Any"},{"id":7,"name":"HD-1080p"}]`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/rootfolder":
-			_, _ = w.Write([]byte(`[{"id":1,"path":"/movies"}]`))
+			_, _ = w.Write([]byte(`[{"id":1,"path":"/movies"},{"id":7,"path":"/archive"}]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/movie":
 			personal.record(r)
 			_, _ = w.Write([]byte(`{}`))
@@ -190,6 +190,10 @@ func TestRequestMediaRoutesToCallersInstanceAndLogsAttribution(t *testing.T) {
 	if err := store.SetUserDefault(uid, "radarr", personalInst.ID); err != nil {
 		t.Fatalf("grant personal instance: %v", err)
 	}
+	if _, err := database.Exec(`INSERT INTO user_request_destinations VALUES (?, ?, 0, 'restricted', 1, '[{"id":7,"path":"/archive"}]', 1)`,
+		uid, personalInst.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	registry := instance.NewRegistry(store)
 	service := requestsvc.NewService(database, registry, nil, nil)
@@ -206,7 +210,7 @@ func TestRequestMediaRoutesToCallersInstanceAndLogsAttribution(t *testing.T) {
 	options, err := server.ExecuteTool(
 		context.Background(),
 		"get_request_options",
-		json.RawMessage(`{"media_type":"movie"}`),
+		json.RawMessage(fmt.Sprintf(`{"media_type":"movie","tmdb_id":550,"instance_id":%q}`, personalInst.ID)),
 		callCtx,
 	)
 	if err != nil {
@@ -216,11 +220,17 @@ func TestRequestMediaRoutesToCallersInstanceAndLogsAttribution(t *testing.T) {
 		!strings.Contains(options.Text, `{"id":7,"name":"HD-1080p"}`) {
 		t.Fatalf("request options = %q, want allowed profile 7", options.Text)
 	}
+	var destinations requestsvc.DestinationOptions
+	if err := json.Unmarshal([]byte(options.Text), &destinations); err != nil || len(destinations.Choices) != 1 || destinations.Choices[0].Label != "archive" {
+		t.Fatalf("tool destination choices: %s (%v)", options.Text, err)
+	}
+	selection := fmt.Sprintf(`{"tmdb_id":550,"media_type":"movie","quality_profile_id":7,"instance_id":%q,"destination_key":%q,"destination_revision":%q}`,
+		personalInst.ID, destinations.Choices[0].Key, destinations.Revision)
 
 	result, err := server.ExecuteTool(
 		context.Background(),
 		"request_media",
-		json.RawMessage(`{"tmdb_id":550,"media_type":"movie","quality_profile_id":7}`),
+		json.RawMessage(selection),
 		callCtx,
 	)
 	if err != nil {
@@ -246,6 +256,9 @@ func TestRequestMediaRoutesToCallersInstanceAndLogsAttribution(t *testing.T) {
 	}
 	if body["qualityProfileId"] != float64(7) {
 		t.Errorf("qualityProfileId = %v, want requested profile 7", body["qualityProfileId"])
+	}
+	if body["rootFolderPath"] != "/archive" {
+		t.Errorf("rootFolderPath = %v, want /archive", body["rootFolderPath"])
 	}
 	addOptions, _ := body["addOptions"].(map[string]any)
 	if addOptions["searchForMovie"] != true {

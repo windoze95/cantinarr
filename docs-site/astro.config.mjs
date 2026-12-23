@@ -7,8 +7,12 @@ export default defineConfig({
   integrations: [starlight({
     title: 'Cantinarr Docs',
     description: 'Clear, practical help for setting up Cantinarr, managing your libraries, and getting everyone connected.',
-    favicon: '/favicon.png',
-    logo: { src: './public/icon.png', replacesTitle: false },
+    favicon: '/favicon-transparent-v1.png',
+    logo: {
+      dark: './public/symbol-dark.svg',
+      light: './public/symbol-light.svg',
+      replacesTitle: false,
+    },
     customCss: ['./src/styles/docs.css'],
     social: [
       { icon: 'github', label: 'Source on GitHub', href: 'https://github.com/windoze95/cantinarr' },
@@ -34,6 +38,7 @@ export default defineConfig({
         'integrations/download-clients', 'integrations/media-servers',
         'integrations/audiobookshelf', 'integrations/guides/apple-tv',
         'integrations/instant-updates', 'integrations/push', 'integrations/discord',
+        'integrations/telegram', 'integrations/webhooks',
         'integrations/monitoring', 'integrations/tdarr', 'integrations/guides/oidc',
         'integrations/guides/plex-sign-in', 'integrations/discovery-providers',
         'integrations/outbound-proxy', 'integrations/mcp', 'integrations/seerr-api',
@@ -48,7 +53,7 @@ export default defineConfig({
         'reference/generated/privacy',
       ], collapsed: true },
       { label: 'Contribute', items: [
-        'contributing/development', 'contributing/testing', 'contributing/documentation',
+        'contributing/development', 'contributing/translations', 'contributing/testing', 'contributing/documentation',
         'contributing/generated/releases',
       ], collapsed: true },
     ],

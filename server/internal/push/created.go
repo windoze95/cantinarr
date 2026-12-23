@@ -10,7 +10,7 @@ func (n *Notifier) RequestCreated(requestID int64, requiresApproval bool) {
 		return
 	}
 	client := n.client()
-	if client == nil {
+	if !n.canSend(client) {
 		return
 	}
 	var title, mediaType, foreignID, instanceID, format, username string

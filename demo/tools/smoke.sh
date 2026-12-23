@@ -1,28 +1,103 @@
 #!/usr/bin/env bash
-# smoke.sh — read-mostly parity smoke test for the demo server.
-#
-# Usage:  demo/tools/smoke.sh [BASE_URL] [--mutate]
-#   BASE_URL defaults to http://localhost:8484 (the live demo is
-#   https://demo.cantinarr.com; go through Cloudflare, set a User-Agent).
-#   --mutate also exercises create/approve/deny flows, which leave junk in
-#   the in-memory state: restart the demo afterwards.
+# Usage: demo/tools/smoke.sh [https://demo.cantinarr.com | --fresh | --mutate]
+# No argument means read-only public verification. Local modes build and start
+# their own loopback server. --mutate also runs public probes after the writes.
 #
 # Every check is one line in the table below:
 #   method | path | who | expected status | jq predicate (must print "true")
 # who is admin, user, kid, or none. The jq predicate runs against the body
 # (or `.` = null for a non-JSON body). Keep the table in route-table order so
 # a gap in coverage is easy to spot.
-set -u
-BASE="${1:-http://localhost:8484}"
+set -uo pipefail
+PUBLIC=https://demo.cantinarr.com
+mode="${1:-$PUBLIC}"
+if (( $# > 1 )) || [[ "$mode" != "$PUBLIC" && "$mode" != --fresh && "$mode" != --mutate ]]; then
+  echo "usage: $0 [$PUBLIC | --fresh | --mutate]" >&2
+  exit 2
+fi
 MUTATE=0
-for a in "$@"; do [ "$a" = "--mutate" ] && MUTATE=1; done
 UA="cantinarr-demo-smoke/1"
 pass=0; fail=0; failures=()
-SMOKE_BODY=$(mktemp)
-trap 'rm -f "$SMOKE_BODY"' EXIT
+scratch=$(mktemp -d) || exit 2
+SMOKE_BODY="$scratch/body"
+pid=
+cleanup() {
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -f -- "$scratch/body" "$scratch/server" "$scratch/origin" "$scratch/server.log"
+  rmdir -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+demo_curl() {
+  # -q must come first: curlrc can otherwise enable redirects, proxies, or
+  # alternate destinations. Command-line options below never enable redirects.
+  curl -q --noproxy '*' --max-redirs 0 --connect-timeout 5 --max-time 15 -sS -A "$UA" "$@"
+}
+
+public_probe() {
+  local path="$1" want="$2" predicate="$3" who="${4:-}"
+  local auth=() code
+  if [ -n "$who" ]; then auth=(--basic --user "$who:demo"); fi
+  if code=$(demo_curl "${auth[@]}" -o "$SMOKE_BODY" -w '%{http_code}' "$BASE$path") &&
+    [ "$code" = "$want" ] && jq -e "$predicate" "$SMOKE_BODY" >/dev/null; then
+    pass=$((pass+1))
+  else
+    fail=$((fail+1))
+    failures+=("read-only GET $path [${who:-public}] got ${code:-no response}; expected $want and $predicate")
+  fi
+}
+
+public_checks() {
+  public_probe /api/health 200 '.status=="ok"'
+  public_probe /api/auth/me 401 'has("error")'
+  public_probe /api/auth/me 200 '.username=="admin" and .role=="admin"' admin
+  public_probe /api/auth/me 200 '.username=="user" and .role=="user"' user
+  public_probe /api/config 200 '(.instances|type=="array") and (.version|type=="string") and .metadata_language_tags==true' user
+  public_probe /api/requests 200 'type=="array" and all(.[]; has("status_known"))' user
+  public_probe /api/admin/requests/history 200 '(.requests|type=="array") and (.requesters|type=="array")' admin
+  public_probe /api/admin/requests/history 403 'has("error")' user
+}
+
+report() {
+  echo "passed: $pass  failed: $fail  (base $BASE, mode=$mode)"
+  for f in "${failures[@]}"; do echo "  FAIL $f"; done
+  [ "$fail" = 0 ]
+}
+
+if [ "$mode" = "$PUBLIC" ]; then
+  BASE="$PUBLIC"
+  public_checks
+  report
+  exit $?
+fi
+
+demo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) || exit 2
+# CI and contributors prime the toolchain/module cache separately. The
+# disposable simulator build must never fetch anything itself.
+(cd "$demo_dir" && GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= go build -o "$scratch/server" .) || exit 2
+: >"$scratch/origin" || exit 2
+"$scratch/server" --smoke-local >"$scratch/origin" 2>"$scratch/server.log" &
+pid=$!
+BASE=
+for _ in {1..100}; do
+  kill -0 "$pid" 2>/dev/null || break
+  if read -r BASE <"$scratch/origin" && [[ "$BASE" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then break; fi
+  sleep 0.1
+done
+if [[ ! "$BASE" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+  cat "$scratch/server.log" >&2
+  exit 2
+fi
+[ "$mode" = --mutate ] && MUTATE=1
+public_checks
 
 login() {
-  curl -sS -A "$UA" -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
+  demo_curl -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
     -d "{\"username\":\"$1\",\"password\":\"demo\",\"device_name\":\"smoke\"}" | jq -r '.access_token // empty'
 }
 ADMIN=$(login admin); USER=$(login user); KID=$(login kid)
@@ -37,10 +112,10 @@ chk() {
   local t; t=$(tok "$who")
   local out code
   if [ -n "$body" ]; then
-    out=$(curl -sS -A "$UA" -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
+    out=$(demo_curl -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
       ${t:+-H "Authorization: Bearer $t"} -H 'Content-Type: application/json' -d "$body")
   else
-    out=$(curl -sS -A "$UA" -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
+    out=$(demo_curl -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
       ${t:+-H "Authorization: Bearer $t"})
   fi
   code="$out"
@@ -62,10 +137,10 @@ chk_key() {
   local method="$1" path="$2" want="$3" pred="$4" key="$5" body="${6:-}"
   local out code
   if [ -n "$body" ]; then
-    out=$(curl -sS -A "$UA" -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
+    out=$(demo_curl -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
       -H "X-Api-Key: $key" -H 'Content-Type: application/json' -d "$body")
   else
-    out=$(curl -sS -A "$UA" -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
+    out=$(demo_curl -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
       -H "X-Api-Key: $key")
   fi
   code="$out"
@@ -80,12 +155,13 @@ chk_key() {
   fi
 }
 
-R="$BASE"
 # ── infrastructure / auth ────────────────────────────────
 chk GET /static/downloads/moby-dick.png none 200 ''
 chk GET /static/downloads/livery-stable-blues.png none 200 ''
 chk GET /api/health none 200 '.status=="ok"'
 chk GET /api/auth/status none 200 '.needs_setup==false'
+calendar_start=$(date -u -d '60 days ago' +%F)
+calendar_end=$(date -u -d '60 days' +%F)
 chk GET /api/auth/me admin 200 '.username=="admin" and .child==false and (.content_limits==null)'
 chk GET /api/auth/me user 200 '.username=="user" and .child==false'
 chk GET /api/auth/me kid 200 '.child==true and .content_limits.max_movie_rating=="PG" and .content_limits.max_tv_rating=="TV-PG" and .content_limits.rating_region=="US"'
@@ -195,6 +271,15 @@ chk "GET" "/api/trakt/recommendations?type=movies" user 200 'type=="array"'
 chk GET /api/requests user 200 'type=="array" and length>=6 and (all(.[]; has("status_known"))) and ([.[]|select(.media_type=="music")]|length)==4 and (all(.[]|select(.media_type!="book"); has("book_format")|not))'
 chk GET /api/requests kid 200 '([.[]|{tmdb_id,status}]|sort_by(.tmdb_id))==[{"tmdb_id":961,"status":"available"},{"tmdb_id":4808,"status":"pending"}]'
 chk "GET" "/api/requests/options?media_type=tv" user 200 'has("can_choose_season") and (.quality_profiles|type=="array")'
+TV_OPTIONS="/api/requests/options?media_type=tv&tmdb_id=90002&instance_id=sonarr-6f7a8b9c"
+TV_STATUS="/api/requests/90002/status?media_type=tv&instance_id=sonarr-6f7a8b9c"
+chk GET "$TV_OPTIONS" user 200 '.request_destinations and .destination_applicable and .can_choose_destination and .tv_profile_restricted and .can_choose_quality and ([.quality_profiles[].id]==[2]) and (.destination_revision|length)==64 and (all(.destinations[]; has("path")|not)) and any(.destinations[]; .label=="tv-anthologies")'
+chk GET "$TV_STATUS" user 200 '.status_known and (.seasons|length)==6 and all(.seasons[]; .status=="unavailable")'
+chk GET "/api/requests/options?media_type=tv&tmdb_id=90001&instance_id=sonarr-6f7a8b9c" kid 403 ''
+chk GET "/api/requests/options?media_type=movie&tmdb_id=961&instance_id=radarr-2b3c4d5e" user 200 '.can_choose_destination and ([.quality_profiles[].id]==[2]) and any(.destinations[]; .label=="movies-4k-restorations")'
+chk GET "/api/admin/users/2/request-settings/sonarr/sonarr-6f7a8b9c/profiles" user 403 ''
+chk GET "/api/admin/users/2/request-settings/sonarr/sonarr-6f7a8b9c/profiles" admin 200 '.allowed_profile_ids==[2]'
+chk GET "/api/admin/users/2/request-settings/sonarr/sonarr-6f7a8b9c/destinations" admin 200 '.destination_scope=="all" and any(.destinations[]; .path=="/tv-anthologies")'
 chk "GET" "/api/requests/options?media_type=music" user 200 '.can_choose_quality==false'
 chk "GET" "/api/requests/961/status?media_type=movie" user 200 '.status=="available"'
 chk "GET" "/api/requests/10331/status?media_type=movie" kid 200 '.status=="unavailable" and .status_known==true'
@@ -202,18 +287,24 @@ chk "GET" "/api/requests/90001/status?media_type=tv" user 200 '.status=="availab
 chk "GET" "/api/requests/90001/status?media_type=tv&include_4k=true" user 200 '.status=="available" and (.seasons|type=="array")'
 chk "GET" "/api/requests/90001/status?media_type=tv&include_4k=maybe" user 400 '.error=="invalid include_4k"'
 chk POST /api/requests kid 404 '.error=="that title is not available for this account"' '{"media_type":"movie","tmdb_id":10331,"title":"Night of the Living Dead"}'
-chk GET /api/admin/requests admin 200 'type=="array" and ([.[]|select(.username=="kid")]|length)==1 and ([.[]|select(.media_type=="music")]|length)==1 and ([.[]|select(.media_type=="music")][0].add_failure_reason=="metadata_unresolved") and (all(.[]|select(.media_type!="book"); has("book_format")|not))'
-chk GET /api/admin/requests/waiting admin 200 'type=="array" and ([.[]|select(.id==6)][0]|.wait_reason=="author_import" and (.delivery|length)==1 and .delivery[0].state=="working")'
+chk GET /api/admin/requests admin 200 'type=="array" and ([.[]|select(.username=="kid")]|length)==1 and (all(.[]; .id!=6 and .id!=14)) and (all(.[]|select(.media_type!="book"); has("book_format")|not))'
+chk GET /api/admin/requests/waiting admin 200 'any(.[]; .id==6 and .wait_reason=="author_import" and .delivery[0].state=="waiting_library") and any(.[]; .id==14 and .media_type=="music" and (.add_failure_reason==null) and .delivery[0].state=="attention" and (.delivery[0].message|contains("album")))'
 chk GET /api/admin/requests/history admin 200 '(.requests|type=="array") and (.requesters|type=="array") and ([.requests[]|select(.id==3)][0]|.decision=="approved" and .requester_tagging.status=="failed" and .requester_tagging.can_retry==true) and ([.requests[]|select(.id==2)][0].requester_tagging.status=="applied") and (all(.requests[]; (.requesters|type=="array") and (.requested_at|type=="string")))'
 chk "GET" "/api/admin/requests/history?media_type=book&limit=1" admin 200 '(.requests|length)==1 and .requests[0].media_type=="book" and (.next_before|type=="number")'
 chk "GET" "/api/admin/requests/history?decision=bogus" admin 400 '.error=="invalid history filter"'
 chk GET /api/admin/requests/history user 403 ''
 chk GET /api/admin/request-settings admin 200 '.settings|has("require_approval")'
-# ── books (unchanged surfaces) ───────────────────────────
+# ── books ───────────────────────────────────────────────
 chk "GET" "/api/requests/book-library" user 200 '.titles|type=="array"'
 chk "GET" "/api/requests/book-recent" user 200 '.items|type=="array"'
 chk "GET" "/api/requests/book-authors" user 200 '(.authors|type=="array") and (.total|type=="number")'
 chk "GET" "/api/requests/book-series" user 200 '(.series|type=="array")'
+chk GET "/api/requests/book-series-detail?instance_id=chaptarr-9c0d1e2f&name=Sherlock%20Holmes" user 200 '([.titles[].position]==["1","3","5"])'
+chk GET "/api/requests/book-status?foreign_id=hc%3A440001&instance_id=chaptarr-9c0d1e2f" user 200 '.canonical_foreign_id=="1885" and .narration_book_id==2 and .book_formats.audiobook=="available"'
+NARRATIONS=/api/requests/book-narrations
+NARRATION_CHOICES="$NARRATIONS?instance_id=chaptarr-9c0d1e2f&foreign_id=hc%3A440001&book_id=2"
+chk GET "$NARRATION_CHOICES" user 200 '(.choices|length)==3 and all(.choices[]|select(.status=="requestable"); (.key|length)==64) and any(.choices[]; .status=="unsupported" and .key==null)'
+chk GET "$NARRATION_CHOICES" kid 403 ''
 chk "GET" "/api/requests/book-status?foreign_id=13023" user 200 '.status|type=="string"'
 chk "GET" "/api/requests/book-library" kid 200 '(.titles|length)==0'
 # ── music (Cantinarr-native) ─────────────────────────────
@@ -231,7 +322,8 @@ chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-0000000
 chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000009" user 200 '.status=="partial"'
 chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000012" user 200 '.status=="denied"'
 chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000108" user 200 '.status=="available" and .canonical_foreign_id=="b0000000-d3a0-4000-8000-000000000008"'
-chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000099" user 200 '.status=="pending"'
+chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000099" user 200 '.status=="requested"'
+chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000099&include_saved=false" user 200 '.status=="unavailable"'
 chk "GET" "/api/requests/music-status" user 400 '.error=="foreign_id required"'
 # ── instances / proxies ──────────────────────────────────
 chk GET /api/instances admin 200 'type=="array" and length==15 and ([.[]|select(.service_type=="qbittorrent")][0].has_api_key==true) and ([.[]|select(.service_type=="tdarr")][0].has_api_key==true) and (all(.[]|select(.service_type!="qbittorrent" and .service_type!="tdarr"); has("has_api_key")|not)) and (all(.[]; has("id") and has("service_type") and has("name") and has("url") and has("username") and has("is_default") and has("media_path_mappings") and (.tag_requests|type=="boolean")))'
@@ -251,16 +343,16 @@ chk GET /api/instances/radarr-1a2b3c4d/api/v3/tag admin 200 'type=="array" and l
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/tag user 403 ''
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/qualityprofile admin 200 'type=="array" and length>=1 and (all(.[]; has("id") and has("name")))'
 # every library record's profile must be one the fake actually serves (the editor resolves the name from this list)
-PROFILE_IDS=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/qualityprofile" | jq -c '[.[].id]')
+PROFILE_IDS=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/qualityprofile" | jq -c '[.[].id]')
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/movie admin 200 "all(.[]; .qualityProfileId as \$q | ($PROFILE_IDS|index(\$q))!=null)"
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/queue admin 200 '.records|type=="array"'
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/queue kid 200 '(.records|type=="array") and (all(.records[]; .movie.tmdbId!=964 or true))'
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/history user 200 '.records|type=="array"'
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/wanted/missing user 200 '.records|type=="array"'
-chk "GET" "/api/instances/radarr-1a2b3c4d/api/v3/calendar?start=2026-01-01&end=2027-12-31" user 200 'type=="array"'
+chk GET "/api/instances/radarr-1a2b3c4d/api/v3/calendar?start=$calendar_start&end=$calendar_end" user 200 'type=="array"'
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/rootfolder admin 200 'type=="array" and .[0].path=="/movies"'
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/series user 200 'type=="array" and length==7 and (all(.[]; has("imdbId")|not)) and (all(.[]; has("network")))'
-SPROFILE_IDS=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/sonarr-5e6f7a8b/api/v3/qualityprofile" | jq -c '[.[].id]')
+SPROFILE_IDS=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/sonarr-5e6f7a8b/api/v3/qualityprofile" | jq -c '[.[].id]')
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/series admin 200 "all(.[]; .qualityProfileId as \$q | ($SPROFILE_IDS|index(\$q))!=null)"
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/series/5 user 200 '([.seasons[].seasonNumber]|sort)==[1,3]'
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/series kid 200 'type=="array" and length==4'
@@ -269,7 +361,9 @@ chk "GET" "/api/instances/sonarr-5e6f7a8b/api/v3/episode?seriesId=2" kid 200 'ty
 chk "GET" "/api/instances/sonarr-5e6f7a8b/api/v3/episode?seriesId=1" user 200 'type=="array" and length>0'
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/tag admin 200 'type=="array"'
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/queue admin 200 '.records|type=="array"'
-chk "GET" "/api/instances/sonarr-5e6f7a8b/api/v3/calendar?start=2026-01-01&end=2027-12-31" admin 200 'type=="array" and length>0'
+chk "GET" "/api/instances/sonarr-5e6f7a8b/api/v3/queue/details?seriesId=2" admin 200 'map(select(.downloadId=="SABnzbd_nzo_demo_reviewed")|.episodeId)|sort==[90002104,90002113]'
+chk "GET" "/api/instances/sonarr-5e6f7a8b/api/v3/manualimport?downloadId=SABnzbd_nzo_demo_reviewed" user 403 ''
+chk GET "/api/instances/sonarr-5e6f7a8b/api/v3/calendar?start=$calendar_start&end=$calendar_end" admin 200 'type=="array" and length>0'
 chk GET /api/instances/chaptarr-9c0d1e2f/api/v1/author user 200 'type=="array"'
 chk GET /api/instances/chaptarr-9c0d1e2f/api/v1/book user 200 'type=="array"'
 chk GET /api/instances/chaptarr-9c0d1e2f/api/v1/rootfolder admin 200 'type=="array"'
@@ -299,7 +393,7 @@ chk "GET" "$L/wanted/cutoff?page=1&pageSize=50" admin 200 '(.records|length)==1'
 # The two calendar fixture dates are relative to process start, so discover
 # their current dates rather than assuming a freshly restarted demo.
 for album_id in 5 9; do
-  album_date=$(curl -fsS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE$L/album/$album_id" | jq -r '.releaseDate[:10]')
+  album_date=$(demo_curl -f -H "Authorization: Bearer $ADMIN" "$BASE$L/album/$album_id" | jq -r '.releaseDate[:10]')
   chk "GET" "$L/calendar?start=$album_date&end=$album_date&includeArtist=true" admin 200 "type==\"array\" and length==1 and .[0].id==$album_id and (.[0].artist|type==\"object\")"
 done
 chk "GET" "$L/track?albumId=1" user 200 'type=="array" and length==10 and (all(.[]; has("trackNumber") and has("hasFile") and has("duration")))'
@@ -342,10 +436,24 @@ chk GET /api/watch-history/radarr-1a2b3c4d/activity admin 400 '.error|test("is n
 chk GET /api/watch-history/nope/activity admin 404 '.error=="instance not found"'
 chk GET /api/watch-history/tracearr-8e9f0a1b/activity user 403 ''
 # ── notifications / media servers / issues / ai / misc ───
-chk GET /api/notifications/preferences user 200 '(keys|length)==15 and .push_enabled==true and .new_music==true and .media_server_access==true and .request_auto_approved==false and .content_upgraded==false and (has("plex_invite_sent")|not)'
+chk GET /api/notifications/preferences user 200 '.push_enabled==true and .new_music==true and .media_server_access==true and .plex_invite_sent==.media_server_access and .request_auto_approved==false and .content_upgraded==false and .requester_only==false and .server_policy.enabled==true'
 chk GET /api/media-servers user 200 'type=="array"'
-chk "GET" "/api/media-servers/watch?media_type=movie&tmdb_id=961" user 200 'type=="array"'
+chk GET "/api/media-servers/watch?media_type=movie&tmdb_id=961" user 200 'length==1 and .[0].service_type=="jellyfin" and .[0].state=="found" and (.[0].url|startswith("https://jellyfin.demo.example/"))'
+chk GET "/api/media-servers/watch?media_type=tv&tmdb_id=90005" user 200 'length==1 and .[0].service_type=="jellyfin" and .[0].state=="missing" and (.[0]|has("url")|not)'
 chk GET /api/admin/media-servers/accounts admin 200 'type=="array"'
+EMBY_AVAIL=/api/admin/media-availability/emby-5b6a7988
+HOUSEHOLD=/api/admin/users/2/media-availability
+PLAYABLE_TV="/api/requests/90005/status?media_type=tv&instance_id=sonarr-5e6f7a8b"
+MISSING_TV='{"media_type":"tv","tmdb_id":90005,"instance_id":"sonarr-5e6f7a8b","request_mode":"missing","seasons":[1]}'
+chk GET "$EMBY_AVAIL/libraries" admin 200 'any(.libraries[]; .id=="emby-lib-shows")'
+chk GET "$EMBY_AVAIL/status" admin 200 '.item_count==2 and has("last_success_at")'
+chk GET "$EMBY_AVAIL/status" user 403 ''
+chk GET "$HOUSEHOLD" admin 200 'any(.associations[]; .library_ids==["emby-lib-shows"])'
+chk GET "$PLAYABLE_TV" user 200 '.availability.status=="partial" and .availability.status_known and any(.availability.sources[]; .access_mode=="household")'
+chk GET "$PLAYABLE_TV" kid 200 'has("availability")|not'
+chk POST '/api/metadata/presentation?metadata_language=fr-CA' user 200 '.presentations.show.title=="Contes du domaine public" and .presentations.movie.title=="La Dame du vendredi"' '{"references":[{"key":"show","media_type":"tv","tmdb_id":90005},{"key":"movie","media_type":"movie","tmdb_id":3085}]}'
+chk POST '/api/metadata/presentation?metadata_language=ja' user 200 '.presentations.show.title=="Tales from the Public Domain"' '{"references":[{"key":"show","media_type":"tv","tmdb_id":90005}]}'
+chk POST /api/requests/preview user 200 '.fits and ([.request_scope.missing_episodes[].tmdb_id]==[90005102,90005104]) and any(.request_scope.initially_satisfied_episodes[]; .tmdb_id==90005103)' "$MISSING_TV"
 chk GET /api/issues user 200 '(.issues|type=="array")'
 chk GET /api/admin/issues admin 200 '(.issues|type=="array") and ([.issues[]|select(.media_type=="music")]|length)>=1'
 chk GET /api/issues/1 admin 200 '.issue.can_reopen==true and .issue.status=="resolved"'
@@ -399,9 +507,14 @@ chk GET /api/admin/outbound-proxy admin 200 '.url=="" and .username=="" and .has
 chk GET /api/admin/outbound-proxy user 403 ''
 chk POST /api/admin/outbound-proxy/test admin 200 '.status=="ok"' '{"url":"http://proxy.lan:3128","username":"","password":""}'
 chk POST /api/admin/outbound-proxy/test admin 400 '(.error|test("scheme://host:port"))' '{"url":"proxy.lan:3128"}'
-chk GET /api/admin/discord-notifications admin 200 '.enabled==true and .has_webhook==true and .enable_mentions==false and (.events|type=="object") and (.role_events|type=="object") and (.role_id|type=="string") and (.thread_id|type=="string") and (.username|type=="string") and (.avatar_url|type=="string") and (.embed_poster|type=="boolean") and (.recent|length)==3 and (.recent[0]|.status=="sent" and (.updated_at|type=="number"))'
-chk POST /api/admin/discord-notifications/test admin 200 '.status=="sent" and (.detail|test("never contacts Discord"))' '{}'
+chk GET /api/admin/discord-notifications admin 200 '.enabled==true and .has_webhook==true and .enable_mentions==false and (.events|type=="object") and (.role_events|type=="object") and (.role_id|type=="string") and (.thread_id|type=="string") and (.username|type=="string") and (.avatar_url|type=="string") and (.embed_poster|type=="boolean") and .grouping_minutes==1 and (.recent|length)==3 and (.recent[0]|.status=="simulated" and (.updated_at|type=="number"))'
+chk POST /api/admin/discord-notifications/test admin 200 '.status=="simulated" and (.detail|test("No notification was delivered"))' '{}'
 chk POST /api/admin/discord-notifications/test admin 400 '(.error|test("discord.com/api/webhooks"))' '{"webhook_url":"https://example.com/hook"}'
+chk GET /api/admin/telegram-notifications admin 200 '.enabled==false and .has_bot_token==false and .recent==[]'
+chk GET /api/admin/webhook-notifications admin 200 '.enabled==false and .has_url==false and .has_secret==false and .recent==[]'
+chk GET /api/admin/webhook-notifications user 403 ''
+chk GET /api/admin/push-notifications/unifiedpush admin 200 '.enabled==false and .origin==""'
+chk GET /api/devices/push-registration user 200 '.managed==false and .relay==false and .unifiedpush==false'
 chk GET /api/admin/push-notifications admin 200 '.enabled==true and (.categories|length)==14 and .categories.media_server_access==true and .categories.request_auto_approved==true'
 chk GET /api/admin/push-notifications user 403 ''
 chk GET /api/admin/seerr-api admin 200 '.configured==false and (has("api_key")|not)'
@@ -459,8 +572,11 @@ chk GET /api/genres/music admin 200 '(.genres|length)==12'
 # ── delivery receipts ────────────────────────────────────
 chk GET "/api/requests/delivery-status?media_type=music&foreign_id=b0000000-d3a0-4000-8000-000000000003&instance_id=lidarr-4d5e6f7a&include_live=false" user 200 '(.delivery|type=="array") and (has("success"))'
 chk GET "/api/requests/delivery-status?media_type=book&foreign_id=1885&instance_id=chaptarr-9c0d1e2f&include_live=false" user 200 '(.delivery|type=="array")'
-chk GET "/api/requests/delivery-status?request_id=6&include_live=false" user 200 '.success==true and .request_id==6 and (.delivery|length)==1 and (.delivery[0]|.request_id==6 and .format=="ebook" and .state=="working" and .attempts>=1 and (.message|length)>0 and .can_manage==false and .can_cancel==true)'
-chk GET "/api/requests/delivery-status?request_id=7&include_live=false" user 200 '.success==true and .delivery[0].state=="attention" and .delivery[0].format=="both" and .delivery[0].can_manage==true and .delivery[0].can_cancel==true and (.delivery[0].code|length)>0'
+chk GET "/api/requests/delivery-status?request_id=6&include_live=false" user 200 '.success==true and .request_id==6 and .status_known==false and (.delivery|length)==1 and (.delivery[0]|.format=="ebook" and .state=="waiting_library" and .code=="author_import")'
+chk GET "/api/requests/delivery-status?request_id=6&include_live=false" admin 200 '.status_known==false and (.delivery[0]|.state=="waiting_library" and .can_manage==false and .can_cancel)'
+chk GET "/api/requests/delivery-status?request_id=6&include_live=false" kid 403 ''
+chk GET "/api/requests/delivery-status?request_id=7&include_live=false" user 200 '.success==true and ([.delivery[].format]|sort)==["audiobook","ebook"] and all(.delivery[]; .state=="attention" and .can_manage and .can_cancel and (.code|length)>0)'
+chk GET "/api/requests/delivery-status?request_id=14&include_live=false" admin 200 '.delivery[0]|.state=="attention" and .can_manage and .can_cancel and (.message|contains("album"))'
 chk GET "/api/requests/delivery-status?request_id=7&include_live=false" kid 403 ''
 chk GET "/api/requests/delivery-status?media_type=nope" user 400 ''
 chk GET "/api/requests/music-saved?instance_id=lidarr-4d5e6f7a" user 200 '(.requests|type=="array")'
@@ -476,6 +592,23 @@ chk POST /api/auth/passkey/setup-link user 403 ''
 chk DELETE /api/auth/passkeys/abc user 403 ''
 
 if [ $MUTATE = 1 ]; then
+  chk PUT "$HOUSEHOLD" admin 200 '.associations==[]' '{"associations":[]}'
+  chk GET "$PLAYABLE_TV" user 200 'has("availability")|not'
+  chk PUT /api/instances/emby-5b6a7988 admin 200 '.media_server_config.availability_scan.enabled' '{"name":"Emby","url":"http://emby:8096","media_server_config":{"public_address":"https://emby.demo.example","availability_scan":{"enabled":true,"library_ids":["emby-lib-movies","emby-lib-shows"]}}}'
+  chk POST "$EMBY_AVAIL/scan" admin 202 '.state=="running"'
+  chk GET "$EMBY_AVAIL/status" admin 200 '.item_count==3 and has("last_success_at")'
+  chk PUT "$HOUSEHOLD" admin 200 'any(.associations[]; .library_ids==["emby-lib-shows"])' '{"associations":[{"instance_id":"emby-5b6a7988","library_ids":["emby-lib-shows"]}]}'
+  chk GET "$PLAYABLE_TV" user 200 '.availability.status=="partial"'
+  chk POST /api/requests user 200 '.status=="pending" and ([.request_scope.missing_episodes[].tmdb_id]==[90005102,90005104])' "$MISSING_TV"
+  chk GET /api/admin/requests admin 200 'any(.[]; .tmdb_id==90005 and .request_mode=="missing")'
+  playable_request_id=$(jq -r '[.[]|select(.tmdb_id==90005 and .request_mode=="missing")][-1].id // empty' "$SMOKE_BODY")
+  if [ -n "$playable_request_id" ]; then
+    chk POST "/api/admin/requests/$playable_request_id/approve" admin 200 '.following[0].state=="active"'
+    chk POST "/api/requests/$playable_request_id/follow/stop" user 200 '.state=="stopped" and (.can_stop|not)'
+    chk GET "$PLAYABLE_TV" user 200 '.following[0].state=="stopped"'
+  fi
+  chk PUT "$HOUSEHOLD" admin 200 '.associations==[]' '{"associations":[]}'
+  chk GET "$PLAYABLE_TV" user 200 'has("availability")|not'
   # assignment edits change only the named account and preserve other users
   chk PATCH /api/instances/radarr-1a2b3c4d/assignments admin 200 '([.[]|select(.user_id==3)][0]|.assigned==true and .effective_default_id=="radarr-1a2b3c4d") and ([.[]|select(.user_id==2)][0].assigned==true)' '{"action":"add","user_ids":[3]}'
   chk PATCH /api/instances/radarr-1a2b3c4d/assignments admin 200 '([.[]|select(.user_id==3)][0]|.assigned==false and .effective_default_id=="") and ([.[]|select(.user_id==2)][0].assigned==true)' '{"action":"remove","user_ids":[3]}'
@@ -505,7 +638,7 @@ if [ $MUTATE = 1 ]; then
   chk POST /api/admin/issues/1/resolve admin 200 '.status=="resolved" and .resolution=="Marked resolved."' '{"disposition":"resolved"}'
   # key issuance and the session-independent Seerr-compatible transport
   chk POST /api/admin/seerr-api admin 200 '.configured==true and (.api_key|startswith("cantinarr-"))'
-  SEERR_KEY=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/admin/seerr-api" | jq -r '.api_key')
+  SEERR_KEY=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE/api/admin/seerr-api" | jq -r '.api_key')
   chk_key GET /api/v1/status 200 '.version=="demo" and .updateAvailable==false' "$SEERR_KEY"
   chk_key GET /api/v1/request/count 200 '.total>0 and (.movie|type=="number") and (.tv|type=="number")' "$SEERR_KEY"
   chk_key GET "/api/v1/request?take=5&skip=0" 200 '.pageInfo.pageSize==5 and (.results|length)>0 and (all(.results[]; .type=="movie" or .type=="tv"))' "$SEERR_KEY"
@@ -517,8 +650,23 @@ if [ $MUTATE = 1 ]; then
   chk GET /api/admin/users admin 200 '([.[]|select(.username=="user")][0].child==true)'
   chk DELETE /api/admin/users/2/content-policy admin 200 '.status=="cleared"'
   chk GET /api/admin/users/2/content-policy admin 404 ''
+  # Household TV request: exact nondefault library, profile, folder and season.
+  chk GET "$TV_OPTIONS" user 200 '.can_choose_destination'
+  tv_request=$(jq -c '{media_type:"tv",tmdb_id:90002,instance_id:.destination_instance_id,request_mode:"library_copy",quality_profile_id:2,seasons:[2],destination_revision,destination_key:(.destinations[]|select(.label=="tv-anthologies").key)}' "$SMOKE_BODY")
+  stale_request=$(jq -c '.destination_revision=("0"*64)' <<< "$tv_request")
+  chk POST /api/requests user 409 '.code=="destination_changed"' "$stale_request"
+  chk POST /api/requests user 200 '.status=="pending" and .instance_id=="sonarr-6f7a8b9c"' "$tv_request"
+  chk GET "$TV_STATUS" user 200 '([.seasons[]|select(.status=="pending")|.season_number]==[2]) and all(.seasons[]|select(.season_number!=2); .status=="unavailable")'
+  chk GET /api/admin/requests admin 200 'any(.[]; .tmdb_id==90002 and .instance_id=="sonarr-6f7a8b9c" and .season_scope=="[2]")'
+  tv_request_id=$(jq -r '[.[]|select(.tmdb_id==90002 and .instance_id=="sonarr-6f7a8b9c" and .season_scope=="[2]")][0].id' "$SMOKE_BODY")
+  chk GET "/api/admin/requests/$tv_request_id/destinations" user 403 ''
+  chk GET "/api/admin/requests/$tv_request_id/destinations" admin 200 '.original_destination.label=="tv-anthologies" and any(.destinations[]; .label=="tv-archive")'
+  tv_approval=$(jq -c '{destination_revision,destination_key:(.destinations[]|select(.label=="tv-archive").key)}' "$SMOKE_BODY")
+  chk POST "/api/admin/requests/$tv_request_id/approve" admin 200 '.success==true and .status=="requested" and .title=="Classic Science Theater"' "$tv_approval"
+  chk GET "$TV_STATUS" user 200 '([.seasons[]|select(.status=="requested")|.season_number]==[2]) and all(.seasons[]|select(.season_number!=2); .status=="unavailable")'
+  chk GET "/api/admin/requests/history?media_type=tv&user_id=2" admin 200 'any(.requests[]; .tmdb_id==90002 and .instance_id=="sonarr-6f7a8b9c" and .decision=="approved" and .original_destination.label=="tv-anthologies" and .effective_destination.label=="tv-archive")'
   # radarr edit round-trip
-  body=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/movie/1" | jq -c '.monitored=false | .tags=[1,2]')
+  body=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/movie/1" | jq -c '.monitored=false | .tags=[1,2]')
   chk PUT /api/instances/radarr-1a2b3c4d/api/v3/movie/1 admin 202 '.monitored==false and (.tags==[1,2])' "$body"
   chk POST /api/instances/radarr-1a2b3c4d/api/v3/command admin 201 '.name=="RefreshMovie"' '{"name":"RefreshMovie","movieIds":[1]}'
   # qBittorrent shape switch and back
@@ -529,36 +677,60 @@ if [ $MUTATE = 1 ]; then
   chk POST /api/downloads/qbittorrent-4b5c6d7e/pause admin 204 ''
   chk GET /api/downloads/qbittorrent-4b5c6d7e/queue admin 200 '.paused==true and (all(.items[]; .status=="pausedDL"))'
   chk POST /api/downloads/qbittorrent-4b5c6d7e/resume admin 204 ''
-  # music request loop (album 3, user requires approval)
-  chk POST /api/requests user 200 '.status=="pending"' '{"media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000003","title":"Vesti la giubba and Other Arias","instance_id":"lidarr-4d5e6f7a","search_term":"caruso"}'
-  RID=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/admin/requests" | jq -r '[.[]|select(.media_type=="music" and .foreign_id=="b0000000-d3a0-4000-8000-000000000003")][0].id')
-  chk POST /api/admin/requests/$RID/approve admin 200 '.status=="requested"'
-  chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000003" user 200 '.status=="requested"'
+  # Exact narration: approve the edition selected from the Discover identity.
+  chk GET "$NARRATION_CHOICES" user 200 'any(.choices[]; .label|contains("Mara Vale"))'
+  narration_request=$(jq -c '{instance_id:"chaptarr-9c0d1e2f",foreign_id:"hc:440001",book_id:2,key:(.choices[]|select(.label|contains("Mara Vale")).key)}' "$SMOKE_BODY")
+  bad_narration=$(jq -c '.book_id=7' <<< "$narration_request")
+  chk POST "$NARRATIONS" user 409 '' "$bad_narration"
+  chk POST "$NARRATIONS" user 200 '.delivery[0].state=="approval" and (.title|contains("Mara Vale"))' "$narration_request"
+  narration_id=$(jq -r '.request_id' "$SMOKE_BODY")
+  chk GET /api/admin/requests admin 200 'any(.[]; .book_format=="audiobook" and (.title|contains("Mara Vale")))'
+  chk POST "/api/admin/requests/$narration_id/approve" admin 200 '.book_formats.audiobook=="requested" and .delivery[0].code=="narration_search_accepted"'
+  # Music request loop: the CC0 cover and the dynamic library share this identity.
+  album_id=b0000000-d3a0-4000-8000-000000000016
+  music_status="/api/requests/music-status?foreign_id=$album_id&instance_id=lidarr-4d5e6f7a"
+  chk GET "/api/discover/music/artwork/$album_id?instance_id=lidarr-4d5e6f7a" user 200 ''
+  chk POST /api/requests user 200 '.status=="pending" and .delivery[0].state=="approval"' '{"media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000016","title":"minimal_worlds","instance_id":"lidarr-4d5e6f7a"}'
+  RID=$(jq -r '.request_id' "$SMOKE_BODY")
+  chk POST "/api/admin/requests/$RID/approve" admin 200 '.status=="requested" and .delivery[0].state=="complete"'
+  chk GET "$music_status" user 200 '.status=="requested"'
   sleep 14
-  chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000003" user 200 '.status=="downloading"'
+  chk GET "$music_status" user 200 '.status=="downloading"'
   sleep 24
-  chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000003" user 200 '.status=="available"'
-  chk "GET" "/api/requests/music-recent?limit=1" user 200 '.items[0].foreign_album_id=="b0000000-d3a0-4000-8000-000000000003"'
-  # unresolved park refuses approval; deny works
-  chk POST /api/admin/requests/14/approve admin 400 '.error|test("album not found for foreign id")'
-  chk POST /api/admin/requests/14/deny admin 200 '.success==true' '{"reason":"Not this one"}'
+  chk GET "$music_status" user 200 '.status=="available"'
+  chk GET "/api/requests/music-recent?limit=1" user 200 '.items[0].album_id==16'
+  chk GET "/api/requests/delivery-status?request_id=$narration_id" user 200 '.book_formats.audiobook=="available"'
+  chk GET "/api/instances/chaptarr-9c0d1e2f/api/v1/bookfile?bookId=201" user 200 '.[0].editionId==2001'
+  chk GET "/api/requests/book-recent?limit=1" user 200 '.items[0].book_id==201 and .items[0].edition_id==2001'
   # monitor in place (album 12, admin auto-approves)
   chk POST /api/requests admin 200 '.status=="requested"' '{"media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000012","title":"Stars and Stripes Forever: Rare Sides","instance_id":"lidarr-4d5e6f7a"}'
   chk GET $L/album/12 admin 200 '.monitored==true'
-  chk GET $L/album admin 200 'length==14'  # two CC0 albums were already owned; album 3 joined the library through the request loop above
+  chk GET $L/album admin 200 'length==14'  # album 16 joined the library through the request loop above
   # music validation strings
   chk POST /api/requests user 400 '.error=="foreign_id required for music requests"' '{"media_type":"music","title":"x"}'
   chk POST /api/requests user 400 '.error=="music requests carry no book_format"' '{"media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000003","title":"x","book_format":"ebook"}'
   # music issue
   chk POST /api/issues user 200 '(.issue_id|type=="number")' '{"instance_id":"lidarr-4d5e6f7a","media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000002","category":"bad_copy"}'
   # lidarr manual import completes album 9: import every candidate the fake lists, as the Import Doctor does
-  CANDS=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE$L/manualimport?downloadId=SABnzbd_nzo_demo_music_9" | jq -c '[.[]|{path,artistId:.artist.id,albumId:.album.id,albumReleaseId,trackIds:[.tracks[].id],quality,downloadId}]')
+  CANDS=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE$L/manualimport?downloadId=SABnzbd_nzo_demo_music_9" | jq -c '[.[]|{path,artistId:.artist.id,albumId:.album.id,albumReleaseId,trackIds:[.tracks[].id],quality,downloadId}]')
   chk POST $L/command admin 201 '.name=="ManualImport"' "{\"name\":\"ManualImport\",\"files\":$CANDS,\"importMode\":\"move\"}"
   chk GET $L/album/9 admin 200 '.statistics.trackFileCount==8 and .statistics.trackCount==8'
   chk "GET" "$L/queue?page=1&pageSize=50" admin 200 '(.records|length)==1'
+  chk POST /api/admin/requests/14/approve admin 400 '.error|contains("already saved for delivery")'
+  chk POST /api/requests/14/delivery admin 200 '.request_id==14 and .status=="requested" and .delivery[0].state=="complete"' '{"action":"retry"}'
+  chk GET "/api/requests/delivery-status?request_id=14&include_live=false" user 200 '.delivery[0]|.state=="complete" and .can_manage==false and .can_cancel==false'
+  chk POST /api/requests/6/delivery admin 200 '.delivery[0].state=="cancelled"' '{"action":"cancel"}'
+  chk GET "/api/requests/delivery-status?request_id=6&include_live=false" user 200 '.delivery[0].state=="cancelled" and (has("book_format_waits")|not)'
+  chk GET /api/admin/requests/waiting admin 200 'all(.[]; .id!=6 and .id!=14)'
+  echo "Rechecking the public read-only probes on the used simulator"
+  chk GET /api/admin/devices admin 200 'type=="array"'
+  devices_before=$(jq -c 'sort_by(.id)' "$SMOKE_BODY")
+  public_checks
+  chk GET /api/admin/devices admin 200 'type=="array"'
+  if [ "$(jq -c 'sort_by(.id)' "$SMOKE_BODY")" != "$devices_before" ]; then
+    fail=$((fail+1))
+    failures+=("read-only probes changed the device inventory or last-seen")
+  fi
 fi
 
-echo
-echo "passed: $pass  failed: $fail  (base $BASE, mutate=$MUTATE)"
-for f in ${failures[@]+"${failures[@]}"}; do echo "  FAIL $f"; done
-[ $fail = 0 ]
+report

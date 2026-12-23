@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -298,17 +299,33 @@ func msvAdminAccountRow(a *msvAccount) map[string]any {
 func registerMediaAccess(r chi.Router) {
 	r.Get("/media-servers", msvHandleList)
 	r.Get("/media-servers/watch", msvHandleWatch)
-	r.Post("/media-servers/{instanceID}/account", msvHandleCreateAccount)
-	r.Post("/media-servers/{instanceID}/account/link", msvHandleLinkOwnAccount)
+	r.Post("/media-servers/{instanceID}/account", msvScopeMutation(msvHandleCreateAccount))
+	r.Post("/media-servers/{instanceID}/account/link", msvScopeMutation(msvHandleLinkOwnAccount))
 	r.Post("/media-servers/plex/sign-in/begin", msvHandlePlexSignInBegin)
-	r.Post("/media-servers/plex/sign-in/check", msvHandlePlexSignInCheck)
+	r.Post("/media-servers/plex/sign-in/check", msvScopeMutation(msvHandlePlexSignInCheck))
 
 	admin := r.With(requireAdmin)
 	admin.Get("/admin/media-servers/accounts", msvHandleAdminAccounts)
 	admin.Get("/admin/media-servers/{instanceID}/users", msvHandleAdminRemoteUsers)
-	admin.Post("/admin/media-servers/{instanceID}/import", msvHandleAdminImport)
-	admin.Put("/admin/users/{userID}/media-servers/{instanceID}/account", msvHandleAdminLink)
-	admin.Delete("/admin/users/{userID}/media-servers/{instanceID}/account", msvHandleAdminUnlink)
+	admin.Post("/admin/media-servers/{instanceID}/import", msvScopeMutation(msvHandleAdminImport))
+	admin.Put("/admin/users/{userID}/media-servers/{instanceID}/account", msvScopeMutation(msvHandleAdminLink))
+	admin.Patch("/admin/users/{userID}/media-servers/{instanceID}/account/management", msvScopeMutation(msvHandleManagement))
+	admin.Delete("/admin/users/{userID}/media-servers/{instanceID}/account", msvScopeMutation(msvHandleAdminUnlink))
+}
+
+func msvScopeMutation(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		reqRoutingMu.Lock()
+		defer reqRoutingMu.Unlock()
+		handler(w, r)
+	}
+}
+
+// Call with msvMu held.
+func msvSaveLink(account *msvAccount) {
+	msvAccounts[msvKey(account.UserID, account.InstanceID)] = account
+	delete(demoHouseholds[account.UserID], account.InstanceID)
+	demoAvailabilityChanged()
 }
 
 // msvUserServers lists the media servers a user holds, in registry order.
@@ -370,13 +387,25 @@ func msvHandleWatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "tmdb_id or tvdb_id required")
 		return
 	}
-
-	status, _ := requestStatusForTmdb(tmdbID, mediaType)
-	found := status == statusAvailable || status == statusPartial
+	w.Header().Set("Cache-Control", "no-store")
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
+	if tmdbID <= 0 && mediaType == mediaTypeTV {
+		for _, show := range demoShows {
+			if show.TvdbID == tvdbID {
+				tmdbID = show.TmdbID
+				break
+			}
+		}
+	}
+	if tmdbID <= 0 || !cpAllowsTmdb(u, mediaType, tmdbID) {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
 
 	out := []map[string]any{}
 	for _, inst := range msvUserServers(u) {
-		if inst.ServiceType == servicePlex {
+		if inst.ServiceType != serviceJellyfin && inst.ServiceType != serviceEmby {
 			continue
 		}
 		address := msvPublicAddress(inst)
@@ -384,7 +413,7 @@ func msvHandleWatch(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		acct := msvAccountFor(u.ID, inst.ID)
-		if acct == nil || acct.Disabled {
+		if acct == nil || acct.Disabled || acct.Pending {
 			continue
 		}
 		entry := map[string]any{
@@ -393,14 +422,24 @@ func msvHandleWatch(w http.ResponseWriter, r *http.Request) {
 			"name":         inst.Name,
 			"state":        "missing",
 		}
-		if found {
-			entry["state"] = "found"
-			entry["url"] = fmt.Sprintf("%s/web/index.html#!/details?id=%s-%d",
-				strings.TrimRight(address, "/"), mediaType, tmdbID)
+		for _, library := range demoVideoLibraries(inst.ServiceType) {
+			if (library.Type == "movies") != (mediaType == mediaTypeMovie) {
+				continue
+			}
+			if cfg := inst.MediaServerConfig; cfg != nil && len(cfg.LibraryIDs) > 0 && !slices.Contains(cfg.LibraryIDs, library.ID) {
+				continue
+			}
+			if slices.ContainsFunc(demoVideoInventory[inst.ID][library.ID], func(item demoVideoItem) bool {
+				return item.tmdbID == tmdbID
+			}) {
+				entry["state"] = "found"
+				entry["url"] = fmt.Sprintf("%s/web/index.html#!/details?id=%s-%d",
+					strings.TrimRight(address, "/"), mediaType, tmdbID)
+				break
+			}
 		}
 		out = append(out, entry)
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -555,7 +594,7 @@ func msvCreateAccount(u *DemoUser, inst *DemoInstance, remote *msvRemoteUser, us
 		ManageAccess: !remote.IsAdministrator,
 		CreatedAt:    time.Now(),
 	}
-	msvAccounts[msvKey(u.ID, inst.ID)] = a
+	msvSaveLink(a)
 	out := *a
 	return &out
 }
@@ -821,6 +860,7 @@ func msvHandleAdminImport(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RemoteUserIDs []string `json:"remote_user_ids"`
 		ServerURL     string   `json:"server_url"`
+		ManageAccess  bool     `json:"manage_access"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request body")
@@ -836,12 +876,14 @@ func msvHandleAdminImport(w http.ResponseWriter, r *http.Request) {
 	}
 	// A saved external address wins over whatever the app believes its own
 	// address is — that is the whole point of configuring one.
-	origin := "app"
-	if extAddr := externalAddress(); extAddr != "" {
-		origin = "external_address"
-	} else if strings.TrimSpace(req.ServerURL) == "" {
-		writeErr(w, http.StatusBadRequest, "server_url required")
-		return
+	serverURL, origin := connectLinkOrigin()
+	if origin == "app" {
+		var problem string
+		serverURL, problem = instMgmtValidateURL(strings.TrimSpace(req.ServerURL))
+		if problem != "" {
+			writeErr(w, http.StatusBadRequest, "server_url must be a valid http(s) address")
+			return
+		}
 	}
 
 	roster := map[string]*msvRemoteUser{}
@@ -849,7 +891,13 @@ func msvHandleAdminImport(w http.ResponseWriter, r *http.Request) {
 		roster[remote.ID] = remote
 	}
 	results := []map[string]any{}
+	seen := map[string]bool{}
 	for _, remoteID := range req.RemoteUserIDs {
+		remoteID = strings.TrimSpace(remoteID)
+		if remoteID == "" || seen[remoteID] {
+			continue
+		}
+		seen[remoteID] = true
 		row := map[string]any{
 			"remote_user_id": remoteID, "remote_username": "",
 			"created": false, "linked": false,
@@ -876,39 +924,31 @@ func msvHandleAdminImport(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// Find or invite the Cantinarr account this media-server user maps to.
-		u := userByName(remote.Name)
-		created := false
+		u := createDemoInviteUser(remote.Name, true)
 		if u == nil {
-			u = createInvitedUser(remote.Name)
-			created = true
-		} else if msvAccountFor(u.ID, inst.ID) != nil {
-			row["error"] = "user_has_account"
+			row["error"] = "username_conflict"
 			results = append(results, row)
 			continue
 		}
 
 		grantInstanceToUser(u.ID, inst.ID)
 		msvMu.Lock()
-		msvAccounts[msvKey(u.ID, inst.ID)] = &msvAccount{
+		msvSaveLink(&msvAccount{
 			UserID: u.ID, InstanceID: inst.ID, RemoteUserID: remote.ID,
 			Username: remote.Name, CreatedByCantinarr: false,
-			Disabled: remote.IsDisabled, Administrator: remote.IsAdministrator,
-			CreatedAt: time.Now(),
-		}
+			Disabled: remote.IsDisabled, Administrator: remote.IsAdministrator, Pending: remote.Pending,
+			ManageAccess: req.ManageAccess && !remote.IsAdministrator,
+			CreatedAt:    time.Now(),
+		})
 		msvMu.Unlock()
 
 		row["user_id"] = u.ID
 		row["username"] = u.Username
-		row["created"] = created
+		row["created"] = true
 		row["linked"] = true
 		row["origin_source"] = origin
-		if created {
-			// A brand-new account needs a way in; an existing one already has
-			// its own sign-in and gets no link.
-			link, _ := mintConnectToken(u.Username)
-			row["link"] = link
-		}
+		link, _ := mintConnectTokenFor(u, serverURL)
+		row["link"] = link
 		results = append(results, row)
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -933,6 +973,7 @@ func msvHandleAdminLink(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		RemoteUserID string `json:"remote_user_id"`
+		ManageAccess bool   `json:"manage_access"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request body")
@@ -972,8 +1013,9 @@ func msvHandleAdminLink(w http.ResponseWriter, r *http.Request) {
 		Username: match.Name, CreatedByCantinarr: false,
 		Disabled: match.IsDisabled, Pending: match.Pending,
 		Administrator: match.IsAdministrator, CreatedAt: time.Now(),
+		ManageAccess: req.ManageAccess && !match.IsAdministrator,
 	}
-	msvAccounts[msvKey(u.ID, inst.ID)] = row
+	msvSaveLink(row)
 	msvMu.Unlock()
 	// Linking an account without the grant would hand someone an account they
 	// cannot see; the grant is what access actually is.
@@ -1000,5 +1042,34 @@ func msvHandleAdminUnlink(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no linked account")
 		return
 	}
+	demoAvailabilityChanged()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func msvHandleManagement(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(chi.URLParam(r, "userID"))
+	var body struct {
+		ManageAccess *bool `json:"manage_access"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body) != nil || body.ManageAccess == nil {
+		writeErr(w, http.StatusBadRequest, "manage_access required")
+		return
+	}
+	msvMu.Lock()
+	account := msvAccounts[msvKey(id, chi.URLParam(r, "instanceID"))]
+	if account == nil {
+		msvMu.Unlock()
+		writeErr(w, http.StatusNotFound, "no linked account")
+		return
+	}
+	if account.Administrator && *body.ManageAccess {
+		msvMu.Unlock()
+		writeErr(w, http.StatusConflict, "provider administrator access cannot be managed")
+		return
+	}
+	next := *account
+	next.ManageAccess = *body.ManageAccess
+	msvAccounts[msvKey(next.UserID, next.InstanceID)] = &next
+	msvMu.Unlock()
+	writeJSON(w, http.StatusOK, msvAdminAccountRow(&next))
 }

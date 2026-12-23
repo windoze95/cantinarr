@@ -26,6 +26,32 @@ func newTestStore(t *testing.T) *Store {
 	return NewStore(database, cipher)
 }
 
+func TestRepointingRadarrInvalidatesDestinationGeneration(t *testing.T) {
+	s := newTestStore(t)
+	movies := &Instance{ServiceType: "radarr", Name: "Movies", URL: "http://127.0.0.1:7878", APIKey: "fixture"}
+	if err := s.Create(movies); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		var generation int
+		if err := s.db.QueryRow(`SELECT destination_generation FROM service_instances WHERE id=?`, movies.ID).Scan(&generation); err != nil || generation != want {
+			t.Fatalf("generation=%d, want %d (%v)", generation, want, err)
+		}
+	}
+	check(0)
+	movies.Name = "Movies HD"
+	if err := s.Update(movies); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	movies.URL = "http://127.0.0.1:7879"
+	if err := s.Update(movies); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+}
+
 // createUser inserts a row directly so the user_default_instances FK is
 // satisfied (foreign_keys is ON). White-box: this test lives in package
 // instance to reach the unexported db handle.
@@ -40,6 +66,36 @@ func createUser(t *testing.T, s *Store, username string) int64 {
 	}
 	id, _ := res.LastInsertId()
 	return id
+}
+
+func TestAddUserGrantNotifiesOnlyNewCommittedPairs(t *testing.T) {
+	s := newTestStore(t)
+	user := createUser(t, s, "reader")
+	server := mkInstance(t, s, "jellyfin", "Library")
+	var notified []grant
+	s.SetGrantAddedObserver(func(userID int64, instanceID string) {
+		// The callback can read the committed row; no transaction holds the
+		// single SQLite connection while observers run.
+		grants, err := s.ListUserGrants(userID)
+		if err != nil || !reflect.DeepEqual(grants["jellyfin"], []string{server}) {
+			t.Errorf("observer saw grants = %v, %v", grants, err)
+		}
+		notified = append(notified, grant{userID, instanceID})
+	})
+	for i := 0; i < 2; i++ {
+		if err := s.AddUserGrant(user, server); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.AddUserGrant(9999, server); err == nil {
+		t.Fatal("unknown user accepted")
+	}
+	if err := s.AddUserGrant(user, "missing-server"); err == nil {
+		t.Fatal("unknown instance accepted")
+	}
+	if !reflect.DeepEqual(notified, []grant{{user, server}}) {
+		t.Fatalf("notifications = %v", notified)
+	}
 }
 
 func mkInstance(t *testing.T, s *Store, serviceType, name string) string {

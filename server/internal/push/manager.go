@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/secrets"
+	"github.com/windoze95/cantinarr-server/internal/unifiedpush"
 )
 
 const (
@@ -43,8 +44,11 @@ type Manager struct {
 	retryInterval    time.Duration
 	maxRetryInterval time.Duration
 
-	mu     sync.Mutex
-	client *Client
+	mu         sync.Mutex
+	relayMu    sync.Mutex
+	probeSlots chan struct{}
+	sendDirect func(unifiedpush.Destination, context.Context, unifiedpush.Subscription, string, string, []byte, int) (int, error)
+	client     *Client
 	// storedKeyEnc is the encrypted settings value the current client's key
 	// came from ("" for an explicit key). ReportUnauthorized deletes the row
 	// by this value, so a late report can never remove a newer key.
@@ -88,6 +92,8 @@ func NewManager(db *sql.DB, cipher *secrets.Cipher, gatewayURL, explicitKey, enr
 		logger:           logger,
 		retryInterval:    defaultRetryInterval,
 		maxRetryInterval: defaultMaxRetryInterval,
+		probeSlots:       make(chan struct{}, 4),
+		sendDirect:       unifiedpush.Destination.Publish,
 	}
 }
 
@@ -100,6 +106,9 @@ func NewManager(db *sql.DB, cipher *secrets.Cipher, gatewayURL, explicitKey, enr
 // maxRetryInterval) during which Ensure answers nil without contacting the
 // gateway; the first call after the window closes tries again.
 func (m *Manager) Ensure(ctx context.Context) *Client {
+	if m == nil || m.gatewayURL == "" {
+		return nil
+	}
 	m.mu.Lock()
 	if m.client != nil {
 		client := m.client
@@ -182,7 +191,12 @@ func (m *Manager) StartRetry(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if m.Client() == nil {
+				if _, err := m.db.ExecContext(ctx, `DELETE FROM push_bindings WHERE expires>0 AND expires<=unixepoch()`); err != nil {
+					continue
+				}
+				if client := m.Client(); client != nil {
+					m.maintainRelay(ctx, client, false)
+				} else {
 					m.Ensure(ctx)
 				}
 			}
@@ -280,46 +294,7 @@ func (m *Manager) ForwardStoredTokens(ctx context.Context) {
 // mutex held, and the rows cursor is drained before the first network call so
 // the single DB connection is free while the gateway is contacted.
 func (m *Manager) forwardStoredTokens(ctx context.Context, client *Client) {
-	rows, err := m.db.Query(`SELECT device_id, user_id, platform, token FROM push_tokens`)
-	if err != nil {
-		m.logger.Error("push: read stored tokens for reconciliation", "err", err)
-		return
-	}
-	defer rows.Close()
-
-	type token struct {
-		deviceID string
-		userID   int64
-		platform string
-		value    string
-	}
-	var tokens []token
-	for rows.Next() {
-		var t token
-		if err := rows.Scan(&t.deviceID, &t.userID, &t.platform, &t.value); err != nil {
-			m.logger.Error("push: scan stored token", "err", err)
-			return
-		}
-		tokens = append(tokens, t)
-	}
-	if err := rows.Err(); err != nil {
-		m.logger.Error("push: iterate stored tokens", "err", err)
-		return
-	}
-
-	forwarded := 0
-	for _, t := range tokens {
-		if err := client.RegisterDevice(ctx, t.userID, t.deviceID, t.platform, t.value); err != nil {
-			m.logger.Error("push: reconcile stored token with gateway", "err", err, "device_id", t.deviceID)
-			if IsUnauthorized(err) {
-				m.ReportUnauthorized(client)
-				break
-			}
-			continue
-		}
-		forwarded++
-	}
-	m.logger.Info("push: reconciled stored device tokens with gateway", "forwarded", forwarded, "total", len(tokens))
+	m.maintainRelay(ctx, client, true)
 }
 
 // resolveAPIKey resolves the per-app gateway key: an explicit operator key

@@ -1,11 +1,17 @@
+import 'package:cantinarr/l10n/doctor_labels.dart';
+import 'package:cantinarr/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/network/backend_client.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/app_sheet.dart';
+import '../../auth/logic/auth_provider.dart';
 import '../data/sonarr_api_service.dart';
 import '../data/sonarr_models.dart';
 import '../logic/import_doctor.dart';
+import '../logic/reviewed_import.dart';
+import 'reviewed_import_dialog.dart';
+import 'widgets/episode_status.dart';
 
 /// The "Import Doctor": explains why a download is stuck (full transparency,
 /// including the raw Sonarr messages) and offers one-click fixes. Destructive
@@ -13,6 +19,7 @@ import '../logic/import_doctor.dart';
 class ImportDoctorSheet extends ConsumerStatefulWidget {
   final String instanceId;
   final SonarrQueueItem item;
+  final List<SonarrQueueItem>? members;
 
   /// Called after a fix is applied so the caller can refresh.
   final VoidCallback onChanged;
@@ -21,6 +28,7 @@ class ImportDoctorSheet extends ConsumerStatefulWidget {
     super.key,
     required this.instanceId,
     required this.item,
+    this.members,
     required this.onChanged,
   });
 
@@ -47,7 +55,8 @@ class _ImportDoctorSheetState extends ConsumerState<ImportDoctorSheet> {
         .showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Future<bool> _confirm(String title, String message, String confirmLabel) async {
+  Future<bool> _confirm(
+      String title, String message, String confirmLabel) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -58,7 +67,7 @@ class _ImportDoctorSheetState extends ConsumerState<ImportDoctorSheet> {
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Cancel')),
+              child: Text(context.l10n.adminCancel)),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: TextButton.styleFrom(foregroundColor: AppTheme.error),
@@ -71,7 +80,8 @@ class _ImportDoctorSheetState extends ConsumerState<ImportDoctorSheet> {
   }
 
   /// Runs a fix and, on success, refreshes the caller and closes the sheet.
-  Future<void> _run(Future<void> Function() action, String successMessage) async {
+  Future<void> _run(
+      Future<void> Function() action, String successMessage) async {
     setState(() => _busy = true);
     try {
       await action();
@@ -82,39 +92,45 @@ class _ImportDoctorSheetState extends ConsumerState<ImportDoctorSheet> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _busy = false);
-      _toast('Failed: $e');
+      _toast(context.l10n.adminFailed((e).toString()));
     }
   }
 
   Future<void> _onAction(DoctorAction action) async {
+    if (_busy || ref.read(authProvider).valueOrNull?.user?.isAdmin != true) {
+      return;
+    }
+    final translations = context.l10n;
     final item = widget.item;
     switch (action) {
       case DoctorAction.process:
         await _run(_service.processMonitoredDownloads,
-            'Running the import pass…');
+            translations.adminRunningTheImportPass);
       case DoctorAction.rescan:
         if (item.seriesId == null) {
-          _toast('No series to rescan.');
+          _toast(translations.adminNoSeriesToRescan);
           return;
         }
         await _run(() => _service.rescanSeries(item.seriesId!),
-            'Rescanning the series…');
+            translations.adminRescanningTheSeries);
       case DoctorAction.manualImport:
         await _runManualImport(force: false);
       case DoctorAction.forceImport:
         await _runManualImport(force: true);
       case DoctorAction.remove:
-        if (!await _confirm('Remove download',
-            'This deletes the download from the client. The release is not blocklisted, so it could be grabbed again.',
-            'Remove')) {
+        if (!await _confirm(
+            translations.adminRemoveDownload2,
+            translations.adminThisDeletesTheDownloadFromTheClient,
+            translations.adminRemove)) {
           return;
         }
         await _run(() => _service.deleteQueueItem(item.id),
-            'Removed from the queue.');
+            translations.adminRemovedFromTheQueue);
       case DoctorAction.blocklistSearch:
-        if (!await _confirm('Remove, blocklist & search',
-            'This deletes the download, blocklists the release so it is not grabbed again, and starts a fresh search for a different one.',
-            'Do it')) {
+        if (!await _confirm(
+            translations.adminRemoveBlocklistSearch,
+            translations.adminThisDeletesTheDownloadBlocklistsTheRelease,
+            translations.adminDoIt)) {
           return;
         }
         await _run(() async {
@@ -122,75 +138,64 @@ class _ImportDoctorSheetState extends ConsumerState<ImportDoctorSheet> {
           if (item.episodeId != null) {
             await _service.searchEpisodes([item.episodeId!]);
           }
-        }, 'Blocklisted and searching for a replacement…');
+        }, translations.adminBlocklistedAndSearchingForAReplacement);
       case DoctorAction.changeCategory:
-        if (!await _confirm('Hand off to download client',
-            'This stops Sonarr managing the download and moves it to the post-import category (for tools like Unpackerr). It stays in your client.',
-            'Hand off')) {
+        if (!await _confirm(
+            translations.adminHandOffToDownloadClient,
+            translations.adminThisStopsSonarrManagingTheDownloadAnd,
+            translations.adminHandOff)) {
           return;
         }
         await _run(
             () => _service.deleteQueueItem(item.id,
                 removeFromClient: false, changeCategory: true),
-            'Handed off to the download client.');
+            translations.adminHandedOffToTheDownloadClient);
     }
   }
 
   Future<void> _runManualImport({required bool force}) async {
-    final downloadId = widget.item.downloadId;
-    if (downloadId == null || downloadId.isEmpty) {
-      _toast('This download has no client id yet — nothing to import.');
-      return;
-    }
-    setState(() => _busy = true);
-    List<SonarrManualImportCandidate> candidates;
-    try {
-      candidates = await _service.getManualImportCandidates(downloadId);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _busy = false);
-      _toast('Could not fetch files: $e');
-      return;
-    }
+    // The modal owns progress; keep a synchronous double-tap guard here
+    // without animating a second progress indicator behind it.
+    _busy = true;
+    final changed = await showReviewedImport(context,
+        instanceId: widget.instanceId,
+        service: _service,
+        targets: [
+          ImportTarget(widget.members ?? [widget.item])
+        ],
+        force: force);
     if (!mounted) return;
     setState(() => _busy = false);
-    if (candidates.isEmpty) {
-      _toast('No importable files found in the download folder.');
-      return;
+    if (changed == true) {
+      Navigator.of(context).pop();
+      widget.onChanged();
     }
-
-    final importable = candidates
-        .where((c) => c.isMapped && (force || !c.hasPermanentRejection))
-        .toList();
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (_) => _CandidatesDialog(
-        candidates: candidates,
-        importableCount: importable.length,
-        force: force,
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    if (importable.isEmpty) {
-      _toast(force
-          ? 'None of the files are matched to an episode, so they cannot be imported.'
-          : 'No files qualify — use Force import to import despite the warnings.');
-      return;
-    }
-
-    final files = importable.map((c) => c.toImportFile()).toList();
-    final mode = widget.item.protocol == 'torrent' ? 'copy' : 'move';
-    await _run(() => _service.executeManualImport(files, importMode: mode),
-        'Importing ${files.length} file(s)…');
   }
 
   @override
   Widget build(BuildContext context) {
+    if (ref.watch(authProvider).valueOrNull?.user?.isAdmin != true) {
+      return AppSheet(child: Text(context.l10n.settingsAdminOnly));
+    }
     final item = widget.item;
     final diagnosis = diagnoseSonarrQueueItem(item);
-    final (icon, color) = _severityVisual(diagnosis.severity);
+    final blocker = sonarrImportBlocker(item);
+    final hasClientId = item.downloadId?.trim().isNotEmpty == true;
+    final suggested = diagnosis.isHealthy && blocker != null
+        ? [DoctorAction.manualImport]
+        : diagnosis.actions;
+    final actions = suggested
+        .where((action) =>
+            hasClientId ||
+            (action != DoctorAction.manualImport &&
+                action != DoctorAction.forceImport))
+        .toList();
+    final missingImportAction = actions.length != suggested.length;
+    final manualUnavailable =
+        !hasClientId && (missingImportAction || blocker != null);
+    final (icon, color) = _severityVisual(blocker != null && diagnosis.isHealthy
+        ? DoctorSeverity.warning
+        : diagnosis.severity);
 
     final rawMessages = <String>[
       if (item.errorMessage != null && item.errorMessage!.isNotEmpty)
@@ -215,8 +220,10 @@ class _ImportDoctorSheetState extends ConsumerState<ImportDoctorSheet> {
               Expanded(
                 child: Text(
                   diagnosis.problem.isNotEmpty
-                      ? diagnosis.problem
-                      : 'Download status',
+                      ? localizeDoctorLabel(context, diagnosis.problem)
+                      : blocker != null
+                          ? context.l10n.adminImportBlocked
+                          : context.l10n.adminDownloadStatus,
                   style: const TextStyle(
                       color: AppTheme.textPrimary,
                       fontSize: 18,
@@ -227,19 +234,29 @@ class _ImportDoctorSheetState extends ConsumerState<ImportDoctorSheet> {
           ),
           const SizedBox(height: 4),
           Text(item.title,
-              style: const TextStyle(
-                  color: AppTheme.textSecondary, fontSize: 12),
+              style:
+                  const TextStyle(color: AppTheme.textSecondary, fontSize: 12),
               maxLines: 2,
               overflow: TextOverflow.ellipsis),
-          if (diagnosis.transparency.isNotEmpty) ...[
+          if (blocker != null &&
+              (blocker.problem != diagnosis.problem ||
+                  missingImportAction)) ...[
             const SizedBox(height: 14),
-            Text(diagnosis.transparency,
+            Text(importBlockerText(context, blocker)),
+          ],
+          if (!missingImportAction && diagnosis.transparency.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Text(localizeDoctorLabel(context, diagnosis.transparency),
                 style: const TextStyle(
                     color: AppTheme.textPrimary, fontSize: 14, height: 1.4)),
           ],
+          if (manualUnavailable) ...[
+            const SizedBox(height: 14),
+            Text(context.l10n.sonarrManualImportNeedsId),
+          ],
           if (rawMessages.isNotEmpty) ...[
             const SizedBox(height: 16),
-            const Text('Messages',
+            Text(context.l10n.adminMessages,
                 style: TextStyle(
                     color: AppTheme.textSecondary,
                     fontSize: 13,
@@ -275,15 +292,14 @@ class _ImportDoctorSheetState extends ConsumerState<ImportDoctorSheet> {
               child: Center(
                   child: CircularProgressIndicator(color: AppTheme.accent)),
             )
-          else if (diagnosis.actions.isEmpty)
-            const Text('No automatic fix is needed.',
-                style: TextStyle(
-                    color: AppTheme.textSecondary, fontSize: 13))
+          else if (actions.isEmpty && blocker == null && !manualUnavailable)
+            Text(context.l10n.adminNoAutomaticFixIsNeeded,
+                style: TextStyle(color: AppTheme.textSecondary, fontSize: 13))
           else
-            ...diagnosis.actions.asMap().entries.map((e) => Padding(
+            ...actions.asMap().entries.map((e) => Padding(
                   padding: const EdgeInsets.only(bottom: 8),
                   child: _ActionButton(
-                    meta: _actionMeta(e.value),
+                    meta: _actionMeta(e.value, strings: context.l10n),
                     primary: e.key == 0,
                     onTap: () => _onAction(e.value),
                   ),
@@ -296,7 +312,10 @@ class _ImportDoctorSheetState extends ConsumerState<ImportDoctorSheet> {
 
 (IconData, Color) _severityVisual(DoctorSeverity s) => switch (s) {
       DoctorSeverity.error => (Icons.error_outline, AppTheme.error),
-      DoctorSeverity.warning => (Icons.warning_amber_rounded, AppTheme.requested),
+      DoctorSeverity.warning => (
+          Icons.warning_amber_rounded,
+          AppTheme.requested
+        ),
       DoctorSeverity.info => (Icons.info_outline, AppTheme.downloading),
       DoctorSeverity.ok => (Icons.check_circle_outline, AppTheme.available),
     };
@@ -308,21 +327,38 @@ class _ActionMeta {
   const _ActionMeta(this.label, this.icon, {this.destructive = false});
 }
 
-_ActionMeta _actionMeta(DoctorAction action) => switch (action) {
-      DoctorAction.process =>
-        const _ActionMeta('Process now', Icons.play_arrow_rounded),
-      DoctorAction.manualImport =>
-        const _ActionMeta('Manual import', Icons.download_done),
-      DoctorAction.forceImport =>
-        const _ActionMeta('Force import', Icons.bolt),
-      DoctorAction.rescan =>
-        const _ActionMeta('Rescan files', Icons.refresh),
-      DoctorAction.remove =>
-        const _ActionMeta('Remove', Icons.delete_outline, destructive: true),
-      DoctorAction.blocklistSearch => const _ActionMeta(
-          'Remove, block & search', Icons.block, destructive: true),
-      DoctorAction.changeCategory =>
-        const _ActionMeta('Hand off to client', Icons.outbox, destructive: true),
+_ActionMeta _actionMeta(DoctorAction action, {AppLocalizations? strings}) =>
+    switch (action) {
+      DoctorAction.process => _ActionMeta(
+          (strings ?? lookupAppLocalizations(const Locale('en')))
+              .adminProcessNow,
+          Icons.play_arrow_rounded),
+      DoctorAction.manualImport => _ActionMeta(
+          (strings ?? lookupAppLocalizations(const Locale('en')))
+              .adminManualImport,
+          Icons.download_done),
+      DoctorAction.forceImport => _ActionMeta(
+          (strings ?? lookupAppLocalizations(const Locale('en')))
+              .adminForceImport,
+          Icons.bolt),
+      DoctorAction.rescan => _ActionMeta(
+          (strings ?? lookupAppLocalizations(const Locale('en')))
+              .adminRescanFiles,
+          Icons.refresh),
+      DoctorAction.remove => _ActionMeta(
+          (strings ?? lookupAppLocalizations(const Locale('en'))).adminRemove,
+          Icons.delete_outline,
+          destructive: true),
+      DoctorAction.blocklistSearch => _ActionMeta(
+          (strings ?? lookupAppLocalizations(const Locale('en')))
+              .adminRemoveBlockSearch,
+          Icons.block,
+          destructive: true),
+      DoctorAction.changeCategory => _ActionMeta(
+          (strings ?? lookupAppLocalizations(const Locale('en')))
+              .adminHandOffToClient,
+          Icons.outbox,
+          destructive: true),
     };
 
 class _ActionButton extends StatelessWidget {
@@ -347,8 +383,8 @@ class _ActionButton extends StatelessWidget {
             backgroundColor: AppTheme.accent,
             foregroundColor: AppTheme.background,
             padding: const EdgeInsets.symmetric(vertical: 13),
-            shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10)),
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           ),
         ),
       );
@@ -366,116 +402,6 @@ class _ActionButton extends StatelessWidget {
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         ),
       ),
-    );
-  }
-}
-
-/// Shows the importable files (with mappings + rejections) before importing —
-/// full transparency about exactly what will land.
-class _CandidatesDialog extends StatelessWidget {
-  final List<SonarrManualImportCandidate> candidates;
-  final int importableCount;
-  final bool force;
-
-  const _CandidatesDialog({
-    required this.candidates,
-    required this.importableCount,
-    required this.force,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      backgroundColor: AppTheme.surface,
-      title: Text(force ? 'Force import' : 'Manual import'),
-      content: SizedBox(
-        width: double.maxFinite,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              importableCount == 0
-                  ? 'None of these files can be imported as-is:'
-                  : 'Will import $importableCount of ${candidates.length} file(s):',
-              style:
-                  const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
-            ),
-            const SizedBox(height: 10),
-            Flexible(
-              child: ListView(
-                shrinkWrap: true,
-                children: candidates.map((c) {
-                  final willImport =
-                      c.isMapped && (force || !c.hasPermanentRejection);
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Icon(
-                              willImport
-                                  ? Icons.check_circle
-                                  : Icons.remove_circle_outline,
-                              size: 15,
-                              color: willImport
-                                  ? AppTheme.available
-                                  : AppTheme.textSecondary,
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(c.name,
-                                  style: const TextStyle(
-                                      color: AppTheme.textPrimary, fontSize: 12),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis),
-                            ),
-                          ],
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.only(left: 21, top: 2),
-                          child: Text(
-                            [
-                              c.sizeFormatted,
-                              if (c.episodeLabels.isNotEmpty)
-                                c.episodeLabels.join(', ')
-                              else
-                                'no episode match',
-                            ].join(' • '),
-                            style: const TextStyle(
-                                color: AppTheme.textSecondary, fontSize: 11),
-                          ),
-                        ),
-                        if (c.rejections.isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.only(left: 21, top: 2),
-                            child: Text(
-                              c.rejections.map((r) => r.reason).join('; '),
-                              style: const TextStyle(
-                                  color: AppTheme.requested, fontSize: 11),
-                            ),
-                          ),
-                      ],
-                    ),
-                  );
-                }).toList(),
-              ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel')),
-        TextButton(
-          onPressed:
-              importableCount == 0 ? null : () => Navigator.pop(context, true),
-          child: Text(force ? 'Force import' : 'Import'),
-        ),
-      ],
     );
   }
 }

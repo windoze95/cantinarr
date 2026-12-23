@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,7 +23,21 @@ func webhookDestination(c configuration) string {
 	return u.String()
 }
 
-func (s *Service) requestRecipients(ctx context.Context, a requestAlert, units []Unit) ([]int64, error) {
+type requestAudience map[int64]string // current recipient and requested book format
+
+func (audience requestAudience) wants(format string) bool {
+	for _, selected := range audience {
+		if selected == "" || selected == "both" || selected == format {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) requestRecipients(ctx context.Context, a requestAlert, units []Unit) (requestAudience, error) {
+	if s.source == nil {
+		return nil, ErrDeferred
+	}
 	ids := map[int64]string{a.UserID: a.BookFormat}
 	if a.MediaType == "book" {
 		rows, err := s.db.Query(`SELECT user_id,book_format FROM book_request_waiters WHERE request_id=?`, a.Subject.RequestID)
@@ -43,7 +59,7 @@ func (s *Service) requestRecipients(ctx context.Context, a requestAlert, units [
 			return nil, err
 		}
 	}
-	out := []int64{}
+	out := requestAudience{}
 	for id, format := range ids {
 		if id <= 0 {
 			continue
@@ -59,28 +75,67 @@ func (s *Service) requestRecipients(ctx context.Context, a requestAlert, units [
 				continue
 			}
 		}
-		if s.source != nil {
-			allowed, err := s.source.DiscordAuthorize(ctx, id, a.Subject)
-			if err != nil {
-				return nil, err
-			}
-			if !allowed {
-				continue
-			}
+		allowed, err := s.source.DiscordAuthorize(ctx, id, a.Subject)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, id)
+		if allowed {
+			out[id] = format
+		}
 	}
 	return out, nil
+}
+
+func sameMusicAlbum(a, b Subject) bool {
+	return a.MediaType == "music" && b.MediaType == "music" &&
+		a.InstanceID != "" && a.InstanceID == b.InstanceID &&
+		a.ForeignID != "" && a.ForeignID == b.ForeignID
+}
+
+func (s *Service) musicPosterMatches(ctx context.Context, announced, saved, live Subject) bool {
+	if !sameMusicAlbum(announced, live) {
+		return false
+	}
+	if saved.ForeignID == "" {
+		// Approval reconciliation can complete an already monitored catalog
+		// request without setting request_log.foreign_id. Its exact catalog
+		// match must agree with the completed dispatch and saved record.
+		err := s.db.QueryRowContext(ctx, `
+			SELECT d.canonical_foreign_id
+			FROM request_log r JOIN request_dispatch d ON d.request_id=r.id AND d.format=''
+			WHERE r.id=? AND r.instance_id=? AND r.media_type='music' AND COALESCE(r.foreign_id,'')=''
+			  AND r.catalog_provider='musicbrainz' AND r.catalog_id=d.canonical_foreign_id
+			  AND d.state='complete' AND d.book_record_id>0 AND r.book_record_id=d.book_record_id`,
+			saved.RequestID, live.InstanceID).Scan(&saved.ForeignID)
+		if err != nil {
+			return false
+		}
+	}
+	return sameMusicAlbum(saved, live)
 }
 
 func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configuration, external string) (map[string]any, error) {
 	kind := eventKind(a)
 	recipients := []int64{}
+	poster, _ := s.source.(interface {
+		DiscordPoster(context.Context, Subject, []Unit, []int64, string) string
+	})
+	wantPoster := poster != nil && (c.EmbedPoster || c.destination == destinationWebhook)
+	var musicPoster string
 	if kind == RequestAvailable {
 		if s.source == nil {
-			return nil, nil
+			return nil, ErrDeferred
 		}
-		units := map[string]Unit{}
+		a.Units, a.Username = nil, ""
+		announced := a.Subject
+		musicPosterEligible := wantPoster && announced.MediaType == "music"
+		type availableRequest struct {
+			id       int64
+			alert    requestAlert
+			units    []Unit
+			audience requestAudience
+		}
+		eligible := make([]availableRequest, 0, len(a.Parts))
 		for _, part := range a.Parts {
 			current, err := loadRequestAlert(s.db, part.RequestID)
 			if err == sql.ErrNoRows {
@@ -110,22 +165,64 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			if len(verified) == 0 {
 				continue
 			}
+			saved := current.Subject
 			current.Subject = live.Subject
-			ids, err := s.requestRecipients(ctx, current, verified)
+			audience, err := s.requestRecipients(ctx, current, verified)
 			if err != nil {
 				return nil, err
 			}
-			if len(ids) == 0 {
+			if len(audience) == 0 {
 				continue
 			}
-			a.Subject, a.Title, a.MediaType = live.Subject, live.Subject.Title, live.Subject.MediaType
-			recipients = append(recipients, ids...)
-			for _, u := range verified {
-				units[u.Key] = u
+			// A completed native record can acquire a different release-group
+			// ID. Only the still-authorized parts can prove the announced cover.
+			musicPosterEligible = musicPosterEligible && s.musicPosterMatches(ctx, announced, saved, live.Subject)
+			eligible = append(eligible, availableRequest{id: part.RequestID, alert: current, units: verified, audience: audience})
+		}
+		if musicPosterEligible && len(eligible) > 0 {
+			requestIDs := make([]int64, 0, len(eligible))
+			for _, part := range eligible {
+				requestIDs = append(requestIDs, part.id)
+			}
+			last := eligible[len(eligible)-1]
+			musicPoster = poster.DiscordPoster(ctx, last.alert.Subject, last.units, requestIDs, last.alert.BookFormat)
+			// Even an empty poster can follow a slow provider read. Recheck
+			// access before using any participant in the outgoing payload.
+			for i := range eligible {
+				part := &eligible[i]
+				audience, err := s.requestRecipients(ctx, part.alert, part.units)
+				if err != nil {
+					return nil, err
+				}
+				part.audience = audience
+			}
+		}
+		units := map[string]Unit{}
+		for _, part := range eligible {
+			current, audience := part.alert, part.audience
+			if len(audience) == 0 {
+				continue
+			}
+			live := current.Subject
+			a.Subject, a.Title, a.MediaType, a.TvdbID = live, live.Title, live.MediaType, current.TvdbID
+			if _, ok := audience[current.UserID]; ok && !slices.Contains(a.Requesters, current.Username) {
+				a.Requesters = append(a.Requesters, current.Username)
+			}
+			if !slices.Contains(a.RequestIDs, part.id) {
+				a.RequestIDs = append(a.RequestIDs, part.id)
+			}
+			recipients = slices.AppendSeq(recipients, maps.Keys(audience))
+			for _, u := range part.units {
+				if current.MediaType != "book" || audience.wants(u.Format) {
+					units[u.Key] = u
+				}
 			}
 		}
 		if len(units) == 0 {
 			return nil, nil
+		}
+		if c.destination == destinationTelegram {
+			a.Username = strings.Join(a.Requesters, ", ")
 		}
 		for _, u := range units {
 			a.Units = append(a.Units, u)
@@ -147,18 +244,29 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			a.ActorID = a.UserID
 		}
 		if !adminEvent(kind) {
-			recipients, err = s.requestRecipients(ctx, a, nil)
+			audience, err := s.requestRecipients(ctx, a, nil)
 			if err != nil {
 				return nil, err
 			}
-			if len(recipients) == 0 {
+			if len(audience) == 0 {
 				return nil, nil
+			}
+			recipients = slices.Collect(maps.Keys(audience))
+			if _, ok := audience[a.UserID]; !ok {
+				a.Username = ""
+			}
+			if a.MediaType == "book" {
+				if !audience.wants("ebook") {
+					a.BookFormat = "audiobook"
+				} else if !audience.wants("audiobook") {
+					a.BookFormat = "ebook"
+				}
 			}
 		}
 	} else if a.IssueID > 0 {
 		var reporter int64
 		var source string
-		if err := s.db.QueryRow(`SELECT COALESCE(reporter_id,0),source FROM issues WHERE id=?`, a.IssueID).Scan(&reporter, &source); err != nil {
+		if err := s.db.QueryRow(`SELECT COALESCE(i.reporter_id,0),i.source,COALESCE(u.username,'') FROM issues i LEFT JOIN users u ON u.id=i.reporter_id WHERE i.id=?`, a.IssueID).Scan(&reporter, &source, &a.Username); err != nil {
 			if err == sql.ErrNoRows {
 				return nil, nil
 			}
@@ -168,16 +276,17 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 			return nil, nil
 		}
 		if kind != IssueCreated && reporter > 0 {
-			allowed := true
-			var err error
-			if s.source != nil {
-				allowed, err = s.source.DiscordAuthorize(ctx, reporter, a.Subject)
+			if s.source == nil {
+				return nil, ErrDeferred
 			}
+			allowed, err := s.source.DiscordAuthorize(ctx, reporter, a.Subject)
 			if err != nil {
 				return nil, err
 			}
 			if allowed {
 				recipients = append(recipients, reporter)
+			} else {
+				a.Username = ""
 			}
 		}
 	}
@@ -199,6 +308,19 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 		if err != nil {
 			return nil, err
 		}
+	}
+	// Webhooks include the poster when available; the other destinations ask
+	// for it. A book's cover comes from a format the post announces.
+	if a.Subject.MediaType == "music" {
+		a.Subject.PosterURL = musicPoster
+	} else if wantPoster {
+		a.Subject.PosterURL = poster.DiscordPoster(ctx, a.Subject, a.Units, a.RequestIDs, a.BookFormat)
+	}
+	switch c.destination {
+	case destinationTelegram:
+		return telegramMessage(a, external, c), nil
+	case destinationWebhook:
+		return webhookMessage(a, external), nil
 	}
 	ids := []string{}
 	roles := []string{}
@@ -223,13 +345,6 @@ func (s *Service) prepareMessage(ctx context.Context, a requestAlert, c configur
 		}
 		if !a.SuppressRole && c.RoleID != "" && c.RoleEvents[kind] {
 			roles = append(roles, c.RoleID)
-		}
-	}
-	if c.EmbedPoster {
-		if source, ok := s.source.(interface {
-			DiscordPoster(context.Context, Subject) string
-		}); ok {
-			a.Subject.PosterURL = source.DiscordPoster(ctx, a.Subject)
 		}
 	}
 	payload := renderEvent(a, external, c)
@@ -262,17 +377,13 @@ func renderEvent(a requestAlert, external string, c configuration) map[string]an
 			fields = append(fields, map[string]any{"name": name, "value": plainText(value, 1000), "inline": true})
 		}
 	}
-	add("Type", map[string]string{"movie": "Movie", "tv": "TV show", "book": "Book", "music": "Music"}[a.MediaType])
+	add("Type", mediaTypeLabels[a.MediaType])
 	add("Requester", a.Username)
 	add("Library", a.Subject.Library)
 	if len(a.Units) > 0 {
-		labels := []string{}
-		for _, unit := range a.Units {
-			labels = append(labels, unit.Label)
-		}
-		add("Available", strings.Join(labels, ", "))
+		add("Available", unitLabels(a.Units))
 	} else if a.BookFormat != "" {
-		add("Format", map[string]string{"ebook": "eBook", "audiobook": "Audiobook", "both": "eBook and audiobook"}[a.BookFormat])
+		add("Format", bookFormatLabels[a.BookFormat])
 	}
 	if a.Subject.RequestID > 0 && len(a.Parts) <= 1 {
 		add("Request", fmt.Sprintf("#%d", a.Subject.RequestID))
@@ -289,6 +400,95 @@ func renderEvent(a requestAlert, external string, c configuration) map[string]an
 	}
 	payload := map[string]any{"embeds": []any{embed}, "tts": false, "allowed_mentions": map[string]any{"parse": []string{}, "users": []string{}, "roles": []string{}}}
 	return withAppearance(c, payload)
+}
+
+var mediaTypeLabels = map[string]string{"movie": "Movie", "tv": "TV show", "book": "Book", "music": "Music"}
+var bookFormatLabels = map[string]string{"ebook": "eBook", "audiobook": "Audiobook", "both": "eBook and audiobook"}
+
+// unitLabels names what a post announces. Episodes are summarized by season:
+// a season the post holds whole is "Season 3", consecutive whole seasons are
+// "Seasons 1–12", a season's first episode alone is "Season 16 premiere",
+// and part of a season lists its episodes.
+func unitLabels(units []Unit) string {
+	labels := []string{}
+	seasons := map[int][]Unit{}
+	for _, unit := range units {
+		if unit.Season > 0 && unit.Episode > 0 {
+			seasons[unit.Season] = append(seasons[unit.Season], unit)
+		} else {
+			labels = append(labels, unit.Label)
+		}
+	}
+	if len(seasons) == 0 {
+		return strings.Join(labels, ", ")
+	}
+	summary := []string{}
+	if len(labels) > 0 {
+		summary = append(summary, strings.Join(labels, ", "))
+	}
+	numbers := slices.Sorted(maps.Keys(seasons))
+	premiere := func(episodes []int) bool { return len(episodes) == 1 && episodes[0] == 1 }
+	for i := 0; i < len(numbers); i++ {
+		season := numbers[i]
+		episodes, whole := seasonEpisodes(seasons[season])
+		switch {
+		case premiere(episodes):
+			summary = append(summary, fmt.Sprintf("Season %d premiere", season))
+		case whole:
+			last := season
+			for i+1 < len(numbers) && numbers[i+1] == last+1 {
+				next, nextWhole := seasonEpisodes(seasons[numbers[i+1]])
+				if !nextWhole || premiere(next) {
+					break
+				}
+				last = numbers[i+1]
+				i++
+			}
+			if last == season {
+				summary = append(summary, fmt.Sprintf("Season %d", season))
+			} else {
+				summary = append(summary, fmt.Sprintf("Seasons %d–%d", season, last))
+			}
+		case len(episodes) == 1:
+			summary = append(summary, fmt.Sprintf("Season %d: episode %d", season, episodes[0]))
+		default:
+			summary = append(summary, fmt.Sprintf("Season %d: episodes %s", season, numberRanges(episodes)))
+		}
+	}
+	return strings.Join(summary, "; ")
+}
+
+// seasonEpisodes returns a post's episode numbers in order, and whether
+// they cover the full season.
+func seasonEpisodes(units []Unit) ([]int, bool) {
+	numbers := []int{}
+	size := 0
+	for _, unit := range units {
+		if !slices.Contains(numbers, unit.Episode) {
+			numbers = append(numbers, unit.Episode)
+		}
+		size = max(size, unit.SeasonEpisodes)
+	}
+	slices.Sort(numbers)
+	return numbers, size > 0 && len(numbers) >= size
+}
+
+// numberRanges writes sorted numbers with runs joined: 1, 2, 3, 5 is "1–3, 5".
+func numberRanges(numbers []int) string {
+	parts := []string{}
+	for i := 0; i < len(numbers); {
+		j := i
+		for j+1 < len(numbers) && numbers[j+1] == numbers[j]+1 {
+			j++
+		}
+		if j > i {
+			parts = append(parts, fmt.Sprintf("%d–%d", numbers[i], numbers[j]))
+		} else {
+			parts = append(parts, strconv.Itoa(numbers[i]))
+		}
+		i = j + 1
+	}
+	return strings.Join(parts, ", ")
 }
 
 func withAppearance(c configuration, payload map[string]any) map[string]any {

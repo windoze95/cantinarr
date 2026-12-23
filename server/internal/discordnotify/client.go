@@ -1,4 +1,5 @@
-// Package discordnotify delivers opt-in request and report updates to Discord.
+// Package discordnotify delivers opt-in request and report updates to Discord,
+// Telegram, and a generic webhook.
 package discordnotify
 
 import (
@@ -7,11 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -48,6 +47,11 @@ type requestAlert struct {
 	Username         string             `json:"username"`
 	RequiresApproval bool               `json:"requires_approval"`
 	BookFormat       string             `json:"book_format,omitempty"`
+	TvdbID           int                `json:"tvdb_id,omitempty"`
+	// Requesters and RequestIDs name the verified requests behind an
+	// availability post. They are filled at delivery and never queued.
+	Requesters []string `json:"-"`
+	RequestIDs []int64  `json:"-"`
 }
 
 type Delivery struct {
@@ -118,15 +122,7 @@ func send(ctx context.Context, client *http.Client, webhook string, payload map[
 			RetryAfter float64 `json:"retry_after"`
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&body)
-		seconds, _ := strconv.ParseFloat(resp.Header.Get("Retry-After"), 64)
-		seconds = math.Max(seconds, body.RetryAfter)
-		if math.IsNaN(seconds) || seconds <= 0 {
-			seconds = 60
-		}
-		if math.IsInf(seconds, 0) || seconds > 86400 {
-			seconds = 86400
-		}
-		return sendResult{Status: "pending", Detail: "Discord asked us to wait before sending again.", RetryAfter: time.Duration(math.Ceil(seconds)) * time.Second}
+		return sendResult{Status: "pending", Detail: "Discord asked us to wait before sending again.", RetryAfter: retryDelay(resp.Header.Get("Retry-After"), body.RetryAfter)}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var body struct {

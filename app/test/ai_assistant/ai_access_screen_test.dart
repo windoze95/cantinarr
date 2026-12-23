@@ -10,6 +10,54 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  testWidgets('sticky replacement saves the typed key with the chosen model',
+      (tester) async {
+    final service =
+        _FakeAiSettingsService(_personal(provider: 'openai', configured: true));
+    await _pump(tester, service);
+    tester.view.physicalSize = const Size(360, 640);
+    await tester.pumpAndSettle();
+    final field = find.widgetWithText(TextField, 'OpenAI API key');
+    await tester.scrollUntilVisible(field, 250,
+        scrollable: find.byType(Scrollable).first);
+    await tester.enterText(field, 'replacement');
+    await tester.pumpAndSettle();
+    tester
+        .state<ScrollableState>(find.byType(Scrollable).first)
+        .position
+        .jumpTo(0);
+    await tester.pumpAndSettle();
+    final save = find.text('Replace key & use').hitTestable();
+    expect(save, findsOneWidget);
+    expect(find.text('Save personal AI settings').hitTestable(), findsNothing);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(service.savedKeys, [('openai', 'replacement')]);
+    expect(service.personalSelections, [('openai', 'gpt-5.4-mini')]);
+    expect(save, findsNothing);
+  });
+
+  testWidgets(
+      'personal fallback opt-in saves without switching to included access',
+      (tester) async {
+    final service = _FakeAiSettingsService(
+        _personal(provider: 'grok', configured: true, model: 'retired'));
+    await _pump(tester, service);
+    final toggle = find.widgetWithText(
+        SwitchListTile, 'Use the provider’s fallback model');
+    await tester.ensureVisible(toggle);
+    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    final save = find.text('Save personal AI settings');
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(service.lastFallback, isTrue);
+    expect(service.personalSelections.single, ('grok', 'retired'));
+    expect(service.includedCalls, 0);
+  });
+
   testWidgets('broken personal selection is explicit and never falls back',
       (tester) async {
     final service = _FakeAiSettingsService(_personalBroken());
@@ -94,6 +142,7 @@ void main() {
     await tester.tap(find.widgetWithText(ChoiceChip, 'OpenAI (OAuth)'));
     await tester.pumpAndSettle();
     final connect = find.text('Connect personal OpenAI OAuth');
+    expect(find.text('Save key & use'), findsNothing);
     await tester.ensureVisible(connect);
     await tester.tap(connect);
     await tester.pumpAndSettle();
@@ -205,6 +254,7 @@ class _FakeAiSettingsService extends AiSettingsService {
 
   AiSettings current;
   int includedCalls = 0;
+  bool? lastFallback;
   final savedKeys = <(String, String)>[];
   final personalSelections = <(String, String)>[];
 
@@ -216,7 +266,9 @@ class _FakeAiSettingsService extends AiSettingsService {
     required String provider,
     required String model,
     String? apiKey,
+    bool? modelFallbackEnabled,
   }) async {
+    lastFallback = modelFallbackEnabled;
     if (apiKey != null) savedKeys.add((provider, apiKey));
     personalSelections.add((provider, model));
     current = _personal(provider: provider, configured: true, model: model);
@@ -249,8 +301,8 @@ const _providers = [
     credentialKey: 'anthropic_key',
     models: [
       AiModelOption(
-        id: 'claude-sonnet-4-6',
-        label: 'Claude Sonnet 4.6',
+        id: 'claude-sonnet-5-5',
+        label: 'Claude Sonnet 5.5',
         description: '',
       ),
     ],
@@ -261,8 +313,8 @@ const _providers = [
     credentialKey: 'gemini_key',
     models: [
       AiModelOption(
-        id: 'gemini-2.5-flash',
-        label: 'Gemini 2.5 Flash',
+        id: 'gemini-3.8-flash',
+        label: 'Gemini 3.8 Flash',
         description: '',
       ),
     ],
@@ -271,10 +323,14 @@ const _providers = [
     id: 'grok',
     label: 'xAI Grok',
     credentialKey: 'grok_key',
+    modelFallback: AiModelRecommendation(
+        model: '',
+        source: 'xAI latest alias',
+        description: 'Cost, latency, and capabilities may change.'),
     models: [
       AiModelOption(
-        id: 'grok-4.6',
-        label: 'Grok 4.6',
+        id: 'grok-4.7',
+        label: 'Grok 4.7',
         description: '',
       ),
     ],
@@ -288,6 +344,26 @@ const _providers = [
       AiModelOption(
         id: 'default',
         label: 'OpenAI recommended',
+        description: '',
+      ),
+      AiModelOption(
+        id: 'gpt-6-astra',
+        label: 'GPT-6 Astra',
+        description: '',
+      ),
+      AiModelOption(
+        id: 'gpt-6.1-sol',
+        label: 'GPT-6.1 Sol',
+        description: '',
+      ),
+      AiModelOption(
+        id: 'gpt-6-sol',
+        label: 'GPT-6 Sol',
+        description: '',
+      ),
+      AiModelOption(
+        id: 'gpt-6-luna',
+        label: 'GPT-6 Luna',
         description: '',
       ),
       AiModelOption(
@@ -305,7 +381,7 @@ const _providers = [
     models: [
       AiModelOption(
         id: 'grok-4.6',
-        label: 'Grok 4.6',
+        label: 'Grok Build 4.6',
         description: '',
       ),
     ],
@@ -453,6 +529,7 @@ AiSettings _personal({
           'openai': provider == 'openai' && configured,
           'anthropic': provider == 'anthropic' && configured,
           'gemini': provider == 'gemini' && configured,
+          'grok': provider == 'grok' && configured,
           'codex': provider == 'codex' && configured,
         },
       ),

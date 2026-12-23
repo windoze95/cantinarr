@@ -265,6 +265,48 @@ void main() {
         findsOneWidget);
     expect(find.text('Cancel request'), findsOneWidget);
   });
+  testWidgets('Formats requests one recording even when another is available',
+      (t) async {
+    final a = Adapter()
+      ..narrations = true
+      ..ownedFormat = 'audiobook';
+    await pump(t,
+        adapter: a,
+        location: '/detail/book/$nativeID?title=Selected&instance_id=books');
+    t.view.physicalSize = const Size(360, 720);
+    final toggle = find.text('Choose a narration');
+    await t.ensureVisible(toggle);
+    await t.tap(toggle);
+    await t.pumpAndSettle();
+    expect(find.textContaining('Rob Inglis'), findsNWidgets(2));
+    final button = find.text('Request this recording').first;
+    await t.ensureVisible(button);
+    a.rejectRecording = true;
+    await t.tap(button);
+    await t.pumpAndSettle();
+    expect(find.textContaining('This recording changed'), findsOneWidget);
+    expect(a.posts, isEmpty);
+    a.rejectRecording = false;
+    await t.ensureVisible(button);
+    await t.tap(button);
+    await t.pumpAndSettle();
+    expect(a.exactPosts.last, {
+      'instance_id': 'books',
+      'foreign_id': nativeID,
+      'book_id': 11,
+      'key': 'harper'
+    });
+    expect(find.text('Waiting for approval. Your request is saved.'),
+        findsOneWidget);
+    expect(find.text('Cancel request'), findsOneWidget);
+    expect(
+        find.descendant(
+            of: find.byKey(const ValueKey('book-format-row:audiobook')),
+            matching: find.text('Available')),
+        findsOneWidget);
+    expect(a.posts, isEmpty);
+    expect(t.takeException(), isNull);
+  });
   testWidgets('a native Open Library ID stays native after a link reload',
       (t) async {
     final h = await pump(t,
@@ -351,6 +393,8 @@ Future<({GoRouter router, ProviderContainer container, Adapter adapter})> pump(
 }
 
 class Adapter implements HttpClientAdapter {
+  bool narrations = false, rejectRecording = false;
+  final exactPosts = <Map<String, dynamic>>[];
   final lookupTerms = <String>[];
   String lookupID = nativeID;
   List<Map<String, dynamic>> trendingBooks = const [];
@@ -431,12 +475,40 @@ class Adapter implements HttpClientAdapter {
       if (failStatus) code = 503;
       data = {
         'status': 'unavailable',
+        if (narrations) 'narration_book_id': 11,
         'status_known': true,
         'book_formats': {
           for (final f in ['ebook', 'audiobook'])
             f: ownedFormat == f ? 'available' : 'unavailable'
         }
       };
+    } else if (o.path == '/api/requests/book-narrations') {
+      if (o.method == 'POST') {
+        exactPosts.add(Map<String, dynamic>.from(o.data as Map));
+        if (rejectRecording) code = 409;
+      } else {
+        data = {
+          'choices': [
+            {
+              'key': 'harper',
+              'label': 'Rob Inglis · HarperAudio',
+              'status': 'requestable',
+              if (exactPosts.isNotEmpty && !rejectRecording)
+                'receipt': {
+                  'state': 'approval',
+                  'request_id': 2,
+                  'message': 'Waiting for approval. Your request is saved.',
+                  'can_cancel': true
+                }
+            },
+            {
+              'key': 'other',
+              'label': 'Rob Inglis · Recorded Books',
+              'status': 'available'
+            },
+          ]
+        };
+      }
     } else if (o.path == '/api/requests' && o.method == 'POST') {
       posts.add(Map<String, dynamic>.from(o.data as Map));
       data = {

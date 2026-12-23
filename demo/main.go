@@ -1,18 +1,20 @@
 // main.go — router assembly, auth middleware, landing page, and process
-// startup for the Cantinarr demo server (demo.cantinarr.com). Part of the
-// frozen Stage A contract (see contract.md).
+// startup for the Cantinarr demo server (demo.cantinarr.com).
 package main
 
 import (
 	"context"
 	_ "embed"
 	"fmt"
+	"html"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -60,14 +62,25 @@ var demoFontLicense []byte
 var demoLandingRendered string
 
 func main() {
-	if v := os.Getenv("DEMO_SERVER_URL"); v != "" {
+	addr := fmt.Sprintf(":%d", demoListenPort())
+	var listener net.Listener
+	if len(os.Args) == 2 && os.Args[1] == "--smoke-local" {
+		var err error
+		listener, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer listener.Close()
+		addr = listener.Addr().String()
+		demoServerURL = "http://" + addr
+	} else if v := os.Getenv("DEMO_SERVER_URL"); v != "" {
 		demoServerURL = v
 	} else {
 		demoServerURL = fmt.Sprintf("http://localhost:%d", demoListenPort())
 	}
 	demoLandingRendered = strings.NewReplacer(
 		"__DEMO_SERVER_URL_QUERY__", url.QueryEscape(demoServerURL),
-		"__DEMO_SERVER_URL__", demoServerURL,
+		"__DEMO_SERVER_URL__", html.EscapeString(demoServerURL),
 	).Replace(demoLandingTemplate)
 
 	wsStartHub()
@@ -75,7 +88,10 @@ func main() {
 
 	r := buildRouter()
 
-	addr := fmt.Sprintf(":%d", demoListenPort())
+	if listener != nil {
+		fmt.Println(demoServerURL) // The smoke launcher reads this child's bound origin.
+		log.Fatal(http.Serve(listener, r))
+	}
 	log.Printf("Cantinarr Demo Server starting on %s", addr)
 	log.Printf("  Admin login: admin / demo")
 	log.Printf("  User login:  user / demo")
@@ -86,12 +102,17 @@ func main() {
 	}
 }
 
-// startSimulations wires the domain tickers. The downloads_queue snapshot
-// loop is the only standing ticker: request/book download simulations start
-// on demand (startDownloadSimulation / bookStartFormatSimulation) and the
-// Tautulli drift is applied per activity poll.
+// startSimulations starts queue snapshots and checks for newly aired followed
+// episodes. Request and book download simulations still start on demand.
 func startSimulations() {
 	dlStartDownloadsTicker()
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			demoSweepFollows(now)
+		}
+	}()
 }
 
 func buildRouter() chi.Router {
@@ -144,6 +165,9 @@ func buildRouter() chi.Router {
 		// Endpoints with their own auth transport (or none).
 		registerSeerrCompat(r) // /v1/* — X-Api-Key auth, no user session
 		registerWS(r)          // GET /ws — subprotocol auth
+		r.Put("/devices/push-registration/subscription", notifMaintainBinding)
+		r.Post("/devices/push-registration/confirm", notifMaintainBinding)
+		r.Delete("/devices/push-registration/binding", notifMaintainBinding)
 		r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		})
@@ -166,6 +190,8 @@ func buildRouter() chi.Router {
 			registerContentPolicy(r)
 			registerExternalAddress(r)
 			registerMediaAccess(r)
+			registerDemoAvailability(r)
+			r.Post("/metadata/presentation", demoPresentationHandler)
 			registerMediaApps(r)
 			registerNotifications(r)
 			registerRequests(r)
@@ -209,6 +235,7 @@ func buildRouter() chi.Router {
 // ─── Auth middleware & context ──────────────────────────
 
 type ctxUserKey struct{}
+type ctxDeviceKey struct{}
 
 // requireAuth validates the Bearer access JWT and stores the *DemoUser in the
 // request context (read it back with userFrom). All error bodies are JSON —
@@ -221,6 +248,11 @@ func requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		if !strings.HasPrefix(header, "Bearer ") {
+			if u := demoSmokeUser(r); u != nil {
+				w.Header().Set("Cache-Control", "no-store")
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxUserKey{}, u)))
+				return
+			}
 			writeErr(w, http.StatusUnauthorized, "invalid authorization format")
 			return
 		}
@@ -240,8 +272,27 @@ func requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), ctxUserKey{}, u)
+		ctx = context.WithValue(ctx, ctxDeviceKey{}, claims.DeviceID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// The public smoke uses seed passwords without issuing a session, creating a
+// device, or updating last-seen. Only these exact, audited reads accept Basic.
+func demoSmokeUser(r *http.Request) *DemoUser {
+	if r.Method != http.MethodGet || r.URL.RawQuery != "" {
+		return nil
+	}
+	switch r.URL.Path {
+	case "/api/auth/me", "/api/config", "/api/requests", "/api/admin/requests/history":
+	default:
+		return nil
+	}
+	name, password, ok := r.BasicAuth()
+	if !ok || (name != "admin" && name != "user") || password != "demo" {
+		return nil
+	}
+	return authPasswordUser(name, password)
 }
 
 // requireAdmin gates a route on the admin role. Mount it AFTER requireAuth

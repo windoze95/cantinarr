@@ -285,13 +285,14 @@ func rqMineHandler(w http.ResponseWriter, r *http.Request) {
 // rqPreviewHandler answers "would this fit?" without charging anything.
 func rqPreviewHandler(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
-	var body struct {
-		MediaType  string `json:"media_type"`
-		BookFormat string `json:"book_format"`
-		Seasons    []int  `json:"seasons"`
+	var body reqCreateBody
+	if !reqDecodeRouting(http.MaxBytesReader(w, r.Body, 64<<10), &body, "intake", false) {
+		reqInvalidFolder.write(w)
+		return
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body) != nil {
-		writeErr(w, http.StatusBadRequest, "invalid request body")
+	if (body.MediaType == mediaTypeMovie || body.MediaType == mediaTypeTV) && (body.TmdbID != 0 || body.RequestMode != "") {
+		body.preview = true
+		reqCreateMovieTV(w, u, &body)
 		return
 	}
 	k := rqKey{MediaType: body.MediaType, BookFormat: body.BookFormat}
@@ -304,7 +305,10 @@ func rqPreviewHandler(w http.ResponseWriter, r *http.Request) {
 	if body.MediaType == mediaTypeTV && len(body.Seasons) > 0 {
 		units = len(body.Seasons)
 	}
+	writeJSON(w, http.StatusOK, rqPreviewView(u, k, units, body.Seasons))
+}
 
+func rqPreviewView(u *DemoUser, k rqKey, units int, seasons []int) map[string]any {
 	rqMu.Lock()
 	defer rqMu.Unlock()
 	requested := map[rqKey]int{}
@@ -313,16 +317,16 @@ func rqPreviewHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	out := rqView(u, requested)
 	fits := true
-	if k.valid() && !rqExempt(u) {
+	if units > 0 && k.valid() && !rqExempt(u) {
 		rule, _ := rqRuleFor(u.ID, k)
 		if rule.Count != nil {
 			window := time.Duration(rule.WindowDays) * 24 * time.Hour
 			used := len(rqLive(u.ID, k, window, time.Now()))
 			fits = used+units <= *rule.Count
 			if !fits {
-				if room := *rule.Count - used; room > 0 && body.MediaType == mediaTypeTV {
+				if room := *rule.Count - used; room > 0 && room < len(seasons) && k.MediaType == mediaTypeTV {
 					out["reduce_selection"] = true
-					out["seasons"] = body.Seasons[:room]
+					out["seasons"] = seasons[:room]
 				}
 			}
 		}
@@ -340,7 +344,7 @@ func rqPreviewHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	return out
 }
 
 // rqAdminHandler serves all four admin shapes: the server defaults (no

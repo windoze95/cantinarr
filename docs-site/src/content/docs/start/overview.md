@@ -42,7 +42,7 @@ To acquire media, you need a working library manager, its sources, its storage, 
 
 To watch or listen, you need a playback app and access to the relevant media server. Request permission and playback permission are separate.
 
-AI, external sign-in, push notifications, Discord, monitoring, and Apple TV control are optional. You can use ordinary discovery and requesting without an AI account.
+AI, external sign-in, push notifications, Discord, Telegram, webhooks, monitoring, and Apple TV control are optional. You can use ordinary discovery and requesting without an AI account.
 
 ## Who sees what
 

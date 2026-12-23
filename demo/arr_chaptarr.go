@@ -32,8 +32,7 @@ import (
 func handleChaptarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInstance, isAdmin bool, rest string) {
 	if !isAdmin {
 		u := userFrom(r)
-		eff := effectiveInstanceFor(u, serviceChaptarr)
-		if eff == nil || eff.ID != inst.ID || !chapNonAdminAllowed(r.Method, rest) {
+		if !userAssignedInstance(u, inst.ID) || !chapNonAdminAllowed(r.Method, rest) {
 			writeErr(w, http.StatusForbidden, "permission denied")
 			return
 		}
@@ -44,6 +43,14 @@ func handleChaptarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInsta
 		return
 	}
 	method := r.Method
+	if inst.ID != instChaptarr && p != "rootfolder" {
+		if method == http.MethodGet && (p == "author" || p == "book" || p == "book/lookup" || p == "bookfile") {
+			writeJSON(w, http.StatusOK, []any{})
+		} else {
+			writeErr(w, http.StatusNotFound, "no matching record in this book library")
+		}
+		return
+	}
 	switch {
 	case p == "author" && method == http.MethodGet:
 		chapHandleAuthorList(w)
@@ -63,6 +70,8 @@ func handleChaptarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInsta
 		chapHandleBookGet(w, strings.TrimPrefix(p, "book/"))
 	case p == "bookfile" && method == http.MethodGet:
 		chapHandleBookFiles(w, r)
+	case p == "edition" && method == http.MethodGet:
+		chapHandleEditions(w, r)
 	case p == "queue" && method == http.MethodGet:
 		chapHandleQueue(w, r)
 	case strings.HasPrefix(p, "queue/") && method == http.MethodDelete:
@@ -103,7 +112,7 @@ func chapNonAdminAllowed(method, rest string) bool {
 		return false
 	}
 	switch p {
-	case "author", "book", "book/lookup", "bookfile", "calendar",
+	case "author", "book", "book/lookup", "bookfile", "edition", "calendar",
 		"queue", "history", "wanted/missing", "wanted/cutoff":
 		return true
 	}
@@ -247,6 +256,11 @@ func chapLockedBookJSON(bookID int, asLibrary bool) map[string]any {
 		"openLibraryEditionId": nil,
 		"isbn13":               nil,
 	}
+	anyEdition := true
+	if selected, ok := demoNarrationEditionForCopy(bookID); ok {
+		edition = chapNarrationEditionJSON(selected, id)
+		anyEdition = false
+	}
 	// Provider ids beside foreignBookId, exactly as Chaptarr's BookResource
 	// states them (prefixed gr:/ol:/hc:). Only the real classics carry any.
 	var goodreadsWork, openLibraryWork any
@@ -269,7 +283,7 @@ func chapLockedBookJSON(bookID int, asLibrary bool) map[string]any {
 		"monitored":         monitored,
 		"mediaType":         format,
 		"seriesTitle":       meta.SeriesTitle,
-		"anyEditionOk":      true,
+		"anyEditionOk":      anyEdition,
 		"pageCount":         meta.PageCount,
 		"author": map[string]any{
 			"id":              meta.AuthorID,
@@ -437,6 +451,12 @@ func chapHandleBookList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	for _, edition := range demoNarrationEditions {
+		if copy, state := chapRecToBook[edition.CopyID], chapRecStates[edition.CopyID]; copy != nil && state != nil && state.InLibrary &&
+			(authorID == 0 || chapMetaByFID[copy.ForeignID].AuthorID == authorID) {
+			out = append(out, chapLockedBookJSON(edition.CopyID, true))
+		}
+	}
 	chapMu.Unlock()
 	writeJSON(w, http.StatusOK, out)
 }
@@ -464,11 +484,12 @@ func chapHandleBookLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chapMu.Lock()
+	exact := chapBooksByFID[term]
 	for _, b := range chapBooks {
 		// A term that is a foreignBookId is an exact fetch of that record, the
 		// way Chaptarr answers term=<id> (local library first); everything else
 		// is a title or author search.
-		if strings.ToLower(b.ForeignID) != term &&
+		if b != exact && strings.ToLower(b.ForeignID) != term &&
 			!strings.Contains(strings.ToLower(b.Title), term) &&
 			!strings.Contains(strings.ToLower(b.AuthorName), term) {
 			continue
@@ -479,7 +500,11 @@ func chapHandleBookLookup(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			st := chapRecStates[bf.BookID]
-			out = append(out, chapLockedBookJSON(bf.BookID, st != nil && st.InLibrary))
+			row := chapLockedBookJSON(bf.BookID, st != nil && st.InLibrary)
+			if exact == b && term != b.ForeignID {
+				row["foreignBookId"] = term
+			}
+			out = append(out, row)
 		}
 	}
 	chapMu.Unlock()
@@ -565,34 +590,57 @@ func chapHandleBookFiles(w http.ResponseWriter, r *http.Request) {
 	authorID := queryInt(r, "authorId", 0)
 	chapMu.Lock()
 	out := []map[string]any{}
-	for _, b := range chapBooks {
+	for id, b := range chapRecToBook {
 		meta := chapMetaByFID[b.ForeignID]
-		if authorID > 0 && meta.AuthorID != authorID {
+		if (authorID > 0 && meta.AuthorID != authorID) || (bookID > 0 && id != bookID) {
 			continue
 		}
-		for _, format := range []string{bookFormatEbook, bookFormatAudiobook} {
-			bf := b.Formats[format]
-			if bf == nil || !bf.Downloaded || bf.FileID == 0 {
-				continue
-			}
-			if bookID > 0 && bf.BookID != bookID {
-				continue
-			}
-			st := chapRecStates[bf.BookID]
-			if st == nil || !st.InLibrary {
-				continue
-			}
-			out = append(out, map[string]any{
-				"id":        bf.FileID,
-				"authorId":  meta.AuthorID,
-				"bookId":    bf.BookID,
-				"editionId": 1000 + bf.BookID,
-				"path":      st.FilePath,
-				"size":      st.FileSize,
-				"dateAdded": st.DateAdded.UTC().Format(time.RFC3339),
-				"quality":   chapQualityBlob(st.Quality),
-			})
+		bf, st := b.Formats[chapRecFormat[id]], chapRecStates[id]
+		if bf == nil || !bf.Downloaded || bf.FileID == 0 || st == nil || !st.InLibrary {
+			continue
 		}
+		editionID := 1000 + id
+		if edition, ok := demoNarrationEditionForCopy(id); ok {
+			editionID = edition.ID
+		}
+		out = append(out, map[string]any{
+			"id": bf.FileID, "authorId": meta.AuthorID, "bookId": id, "editionId": editionID,
+			"path": st.FilePath, "size": st.FileSize, "dateAdded": st.DateAdded.UTC().Format(time.RFC3339),
+			"quality": chapQualityBlob(st.Quality),
+		})
+	}
+	chapMu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i]["bookId"].(int) < out[j]["bookId"].(int) })
+	writeJSON(w, http.StatusOK, out)
+}
+
+func chapNarrationEditionJSON(edition demoNarrationEdition, bookID int) map[string]any {
+	names := []string{}
+	if edition.Narrator != "" {
+		names = append(names, edition.Narrator)
+	}
+	return map[string]any{
+		"id": edition.ID, "bookId": bookID, "title": edition.label(), "format": "M4B",
+		"readingFormatId": 2, "narratorNames": names, "publisher": "Demo Classics Press",
+		"foreignEditionId": fmt.Sprintf("demo:edition:%d", edition.ID), "isEbook": false,
+		"monitored": bookID == edition.CopyID, "manualAdd": edition.CopyID > 0, "images": []any{},
+	}
+}
+
+func chapHandleEditions(w http.ResponseWriter, r *http.Request) {
+	id := queryInt(r, "bookId", 0)
+	out := []map[string]any{}
+	chapMu.Lock()
+	if id == demoNarrationSource {
+		for _, edition := range demoNarrationEditions {
+			row := chapNarrationEditionJSON(edition, id)
+			if chapRecToBook[edition.CopyID] != nil {
+				row["existingCopyId"] = edition.CopyID
+			}
+			out = append(out, row)
+		}
+	} else if edition, ok := demoNarrationEditionForCopy(id); ok && chapRecToBook[id] != nil {
+		out = append(out, chapNarrationEditionJSON(edition, id))
 	}
 	chapMu.Unlock()
 	writeJSON(w, http.StatusOK, out)

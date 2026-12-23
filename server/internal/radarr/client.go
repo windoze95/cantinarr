@@ -23,6 +23,28 @@ import (
 // from here, so callers must present both causes rather than diagnose one.
 var ErrCustomFormatsNotFound = errors.New("radarr: the custom format endpoint returned 404")
 
+const maxJSONResponseBytes int64 = 32 << 20
+
+var errResponseTooLarge = errors.New("radarr response exceeds 32 MiB")
+
+// decodeResponse bounds decoded arr data even when the upstream response is
+// chunked or decompressed by the transport and has no Content-Length.
+func decodeResponse(resp *http.Response, out any) error {
+	return decodeBoundedResponse(resp, out, maxJSONResponseBytes)
+}
+
+func decodeBoundedResponse(resp *http.Response, out any, maxBytes int64) error {
+	if resp.ContentLength > maxBytes {
+		return errResponseTooLarge
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: maxBytes + 1}
+	err := json.NewDecoder(limited).Decode(out)
+	if limited.N == 0 {
+		return errResponseTooLarge
+	}
+	return err
+}
+
 type Client struct {
 	baseURL    string
 	apiKey     string
@@ -66,20 +88,23 @@ func (g mutationGuard) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type Movie struct {
-	ID          int    `json:"id"`
-	Title       string `json:"title"`
-	TmdbID      int    `json:"tmdbId"`
-	Year        int    `json:"year"`
-	HasFile     bool   `json:"hasFile"`
-	MovieFileID int    `json:"movieFileId"`
-	MovieFile   struct {
+	ID            int      `json:"id"`
+	Title         string   `json:"title"`
+	TmdbID        int      `json:"tmdbId"`
+	Certification string   `json:"certification"`
+	Genres        []string `json:"genres"`
+	Year          int      `json:"year"`
+	HasFile       bool     `json:"hasFile"`
+	MovieFileID   int      `json:"movieFileId"`
+	MovieFile     struct {
 		ID int `json:"id"`
 		// DateAdded is when Radarr imported the file; absent without one.
 		DateAdded *time.Time `json:"dateAdded,omitempty"`
 	} `json:"movieFile"`
-	Monitored      bool   `json:"monitored"`
-	IsAvailable    bool   `json:"isAvailable"`
-	RootFolderPath string `json:"rootFolderPath,omitempty"`
+	Monitored        bool   `json:"monitored"`
+	QualityProfileID int    `json:"qualityProfileId"`
+	IsAvailable      bool   `json:"isAvailable"`
+	RootFolderPath   string `json:"rootFolderPath,omitempty"`
 	// InCinemas and DigitalRelease are the movie's theatrical and digital
 	// release dates. Radarr serves them as RFC3339 timestamps, but they are
 	// calendar dates with no meaningful time-of-day: read the Y/M/D components
@@ -203,7 +228,7 @@ func (c *Client) doWith(client *http.Client, method, path string, body, out any)
 		return fmt.Errorf("radarr %s %s returned status %d", method, requestPath, resp.StatusCode)
 	}
 	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		if err := decodeResponse(resp, out); err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}
 	}
@@ -237,7 +262,7 @@ func (c *Client) LookupByTMDB(tmdbID int) (*LookupResult, error) {
 	defer resp.Body.Close()
 
 	var results []LookupResult
-	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+	if err := decodeResponse(resp, &results); err != nil {
 		return nil, fmt.Errorf("decode radarr lookup: %w", err)
 	}
 	if len(results) == 0 {
@@ -247,14 +272,19 @@ func (c *Client) LookupByTMDB(tmdbID int) (*LookupResult, error) {
 }
 
 func (c *Client) GetMovie(id int) (*Movie, error) {
-	resp, err := c.doRequest("GET", fmt.Sprintf("/api/v3/movie/%d", id))
+	return c.GetMovieContext(context.Background(), id)
+}
+
+// GetMovieContext bounds optional presentation reads to the caller's lifetime.
+func (c *Client) GetMovieContext(ctx context.Context, id int) (*Movie, error) {
+	resp, err := c.doRequestContext(ctx, "GET", fmt.Sprintf("/api/v3/movie/%d", id))
 	if err != nil {
 		return nil, fmt.Errorf("radarr get movie: %w", err)
 	}
 	defer resp.Body.Close()
 
 	var movie Movie
-	if err := json.NewDecoder(resp.Body).Decode(&movie); err != nil {
+	if err := decodeResponse(resp, &movie); err != nil {
 		return nil, fmt.Errorf("decode radarr movie: %w", err)
 	}
 	return &movie, nil
@@ -282,18 +312,9 @@ func (c *Client) DeleteMovieFile(id int) error {
 }
 
 func (c *Client) GetMovieByTMDB(tmdbID int) (*Movie, error) {
-	resp, err := c.doRequest("GET", fmt.Sprintf("/api/v3/movie?tmdbId=%d", tmdbID))
-	if err != nil {
-		return nil, fmt.Errorf("radarr get movie: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("radarr GET /api/v3/movie returned status %d", resp.StatusCode)
-	}
-
 	var movies []Movie
-	if err := json.NewDecoder(resp.Body).Decode(&movies); err != nil {
-		return nil, fmt.Errorf("decode radarr movie: %w", err)
+	if err := c.moviesByTMDB(tmdbID, &movies); err != nil {
+		return nil, err
 	}
 	for _, movie := range movies {
 		if movie.TmdbID == tmdbID {
@@ -301,6 +322,45 @@ func (c *Client) GetMovieByTMDB(tmdbID int) (*Movie, error) {
 		}
 	}
 	return nil, nil
+}
+
+// MovieLocation is the server-side projection used to reconcile a possible
+// add. Keep the filesystem path out of the general movie projection.
+type MovieLocation struct {
+	Movie
+	Path string `json:"path"`
+}
+
+// GetVerifiedMovieByTMDB distinguishes verified absence from an ambiguous
+// response before a request can add or monitor a movie.
+func (c *Client) GetVerifiedMovieByTMDB(tmdbID int) (*MovieLocation, error) {
+	var movies []MovieLocation
+	if err := c.moviesByTMDB(tmdbID, &movies); err != nil {
+		return nil, err
+	}
+	if movies == nil || len(movies) > 1 || (len(movies) == 1 && (movies[0].TmdbID != tmdbID || movies[0].ID <= 0)) {
+		return nil, fmt.Errorf("library returned an unverified movie identity")
+	}
+	if len(movies) == 0 {
+		return nil, nil
+	}
+	return &movies[0], nil
+}
+
+func (c *Client) moviesByTMDB(tmdbID int, out any) error {
+	resp, err := c.doRequest("GET", fmt.Sprintf("/api/v3/movie?tmdbId=%d", tmdbID))
+	if err != nil {
+		return fmt.Errorf("radarr get movie: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("radarr GET /api/v3/movie returned status %d", resp.StatusCode)
+	}
+
+	if err := decodeResponse(resp, out); err != nil {
+		return fmt.Errorf("decode radarr movie: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) GetQualityProfiles() ([]QualityProfile, error) {
@@ -311,7 +371,7 @@ func (c *Client) GetQualityProfiles() ([]QualityProfile, error) {
 	defer resp.Body.Close()
 
 	var profiles []QualityProfile
-	if err := json.NewDecoder(resp.Body).Decode(&profiles); err != nil {
+	if err := decodeResponse(resp, &profiles); err != nil {
 		return nil, fmt.Errorf("decode quality profiles: %w", err)
 	}
 	return profiles, nil
@@ -335,7 +395,7 @@ func (c *Client) GetQualityProfilesRawContext(ctx context.Context) ([]json.RawMe
 		return nil, fmt.Errorf("radarr GET /api/v3/qualityprofile returned status %d", resp.StatusCode)
 	}
 	var profiles []json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&profiles); err != nil {
+	if err := decodeResponse(resp, &profiles); err != nil {
 		return nil, fmt.Errorf("decode quality profiles: %w", err)
 	}
 	return profiles, nil
@@ -367,7 +427,7 @@ func (c *Client) GetLanguagesRawContext(ctx context.Context) ([]json.RawMessage,
 		return nil, fmt.Errorf("radarr GET /api/v3/language returned status %d", resp.StatusCode)
 	}
 	var languages []json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&languages); err != nil {
+	if err := decodeResponse(resp, &languages); err != nil {
 		return nil, fmt.Errorf("decode radarr languages: %w", err)
 	}
 	return languages, nil
@@ -394,7 +454,7 @@ func (c *Client) GetCustomFormatsRawContext(ctx context.Context) ([]json.RawMess
 		return nil, fmt.Errorf("radarr GET /api/v3/customformat returned status %d", resp.StatusCode)
 	}
 	var formats []json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&formats); err != nil {
+	if err := decodeResponse(resp, &formats); err != nil {
 		return nil, fmt.Errorf("decode custom formats: %w", err)
 	}
 	return formats, nil
@@ -430,9 +490,24 @@ func (c *Client) GetRootFolders() ([]RootFolder, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("radarr GET /api/v3/rootfolder returned status %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxJSONResponseBytes {
+		return nil, errResponseTooLarge
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: maxJSONResponseBytes + 1}
+	decoder := json.NewDecoder(limited)
 	var folders []RootFolder
-	if err := json.NewDecoder(resp.Body).Decode(&folders); err != nil {
+	if err := decoder.Decode(&folders); err != nil {
 		return nil, fmt.Errorf("decode root folders: %w", err)
+	}
+	err = decoder.Decode(new(json.RawMessage))
+	if limited.N == 0 {
+		return nil, errResponseTooLarge
+	}
+	if err != io.EOF {
+		return nil, fmt.Errorf("invalid trailing data in root folders")
 	}
 	return folders, nil
 }

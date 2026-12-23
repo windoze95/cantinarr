@@ -46,6 +46,7 @@ class _FakeAdapter implements HttpClientAdapter {
   /// GET /api/instances answers 500 with this message when set — mimics the
   /// backend being down at screen mount.
   String? instancesError;
+  bool failGrantWrite = false;
   final String? webhookError;
 
   /// GET /webhook status body; null mimics an older server (404), which the
@@ -104,6 +105,7 @@ class _FakeAdapter implements HttpClientAdapter {
     } else if (options.method == 'GET' && path.endsWith('/grant-users')) {
       response = grants;
     } else if (options.method == 'PUT' && path.endsWith('/grant-users')) {
+      if (failGrantWrite) return ResponseBody.fromString('{}', 503);
       response = grants;
     } else if (options.method == 'GET' && path.endsWith('/users')) {
       response = pins;
@@ -574,7 +576,12 @@ void main() {
     await tester.pumpAndSettle();
 
     // Cancelling the takeover aborts the save entirely.
-    await tester.tap(find.widgetWithText(ElevatedButton, 'Add Instance'));
+    final submit = tester
+        .widget<ElevatedButton>(
+            find.widgetWithText(ElevatedButton, 'Add Instance'))
+        .onPressed!;
+    submit();
+    submit(); // A second activation before the confirmation is even built.
     await tester.pumpAndSettle();
     expect(find.text('Change default Radarr instance?'), findsOneWidget);
     expect(
@@ -1102,6 +1109,48 @@ void main() {
     expect(putGrants.body, {
       'user_ids': [1, 2]
     });
+  });
+
+  testWidgets('retrying failed grants keeps the saved replacement credential',
+      (tester) async {
+    final adapter =
+        _FakeAdapter(instances: [Map.of(_mainRadarr), Map.of(_radarrB)])
+          ..failGrantWrite = true;
+    await _pumpEdit(tester,
+        adapter: adapter,
+        users: [_user(1, 'alice')],
+        screen: const InstanceEditScreen(
+            instanceId: 'radarr-b',
+            initialServiceType: 'radarr',
+            initialName: 'Radarr B',
+            initialUrl: 'http://radarr-b'));
+    final key = find.byWidgetPredicate((w) =>
+        w is TextField &&
+        w.decoration?.labelText?.startsWith('API Key') == true);
+    await tester.enterText(key, 'replacement');
+    await tester.tap(find.widgetWithText(CheckboxListTile, 'alice'));
+    await tester.pumpAndSettle();
+    final save = find.widgetWithText(ElevatedButton, 'Save Changes');
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<UnsavedChangesGuard>(find.byType(UnsavedChangesGuard))
+            .hasChanges(),
+        isTrue);
+    expect(tester.widget<TextField>(key).controller!.text, isEmpty);
+    adapter.failGrantWrite = false;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    final updates = adapter.requests
+        .where((r) => r.method == 'PUT' && r.path == '/api/instances/radarr-b');
+    expect(updates.map((r) => r.body['api_key']), ['replacement', '']);
+    expect(
+        adapter.requests
+            .where((r) => r.method == 'PUT' && r.path.endsWith('/grant-users')),
+        hasLength(2));
   });
 
   testWidgets(

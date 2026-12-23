@@ -60,7 +60,7 @@ func (f *fakeContent) NotifyNewEpisode(seriesTitle string, tmdbID int, instanceI
 // Books record the full alert tuple: the dedupe claim and collapse id are built
 // from every field, so a test that only checked the title could not tell a
 // correct alert from one that would double-push against the queue witness.
-func (f *fakeContent) NotifyNewBook(title, foreignID, instanceID, format string) {
+func (f *fakeContent) NotifyNewBook(title, foreignID, instanceID, format string, bookID int) {
 	f.books = append(f.books, fmt.Sprintf("%s|%s|%s|%s", title, foreignID, instanceID, format))
 }
 

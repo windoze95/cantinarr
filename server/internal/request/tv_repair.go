@@ -80,11 +80,14 @@ func (s *Service) reviewTVApproval(id int64, r *resolvedRequest, override *Decis
 		r.seasonNumbers = normalizeSeasonNumbers(override.Seasons)
 		r.seasonScope = encodeSeasonNumbers(r.seasonNumbers)
 	}
-	if override.QualityProfileID != 0 {
-		r.qualityProfileID = override.QualityProfileID
-	}
 	if override.SeasonScope == "" && len(override.Seasons) == 0 {
 		return &tvApproval{target, target}, nil
+	}
+	// A follower's accepted episode exclusions are immutable. A different
+	// season scope must be a separately reviewed request, not a rewrite of
+	// already accepted per-episode delivery work.
+	if target.RequestMode == RequestModeMissing && target.MediaCoverageRequired {
+		return nil, errors.New("Stop this follow and submit a new request to change its selected seasons")
 	}
 	next, err := s.prepareTVTarget(r)
 	if err != nil {
@@ -97,6 +100,9 @@ func (s *Service) reviewTVApproval(id int64, r *resolvedRequest, override *Decis
 }
 
 func (s *Service) applyTVApproval(tx *sql.Tx, id int64, r *resolvedRequest, review *tvApproval) error {
+	if err := checkTVMatchRevision(tx, review.next.Match); err != nil {
+		return err
+	}
 	previous, _ := json.Marshal(review.previous)
 	next, _ := json.Marshal(review.next)
 	res, err := tx.Exec(`UPDATE request_tv_targets SET snapshot=? WHERE request_id=? AND snapshot=?`, string(next), id, string(previous))
@@ -135,11 +141,14 @@ func (s *Service) applyTVApproval(tx *sql.Tx, id int64, r *resolvedRequest, revi
 	if _, err = s.Quotas.Accept(tx, r.userID, units); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`UPDATE request_log SET season_scope=?,quality_profile_id=? WHERE id=?`, r.seasonScope, sqlNullInt(r.qualityProfileID), id)
+	_, err = tx.Exec(`UPDATE request_log SET season_scope=?,quality_profile_id=?,tv_profile_pinned=? WHERE id=?`, r.seasonScope, sqlNullInt(r.qualityProfileID), r.tvProfilePinned, id)
 	return err
 }
 
 type TVRepairPreview struct {
+	destination         *savedDestination
+	previousDestination *savedDestination
+	authority           string
 	RequestID           int64            `json:"request_id"`
 	Title               string           `json:"title"`
 	Status              string           `json:"status"`
@@ -170,8 +179,11 @@ func (s *Service) tvRepairPreview(adminID, id int64) (*TVRepairPreview, error) {
 	p := &TVRepairPreview{RequestID: id, Title: r.title, Status: status, InstanceID: r.instanceID, RecordedTVDBID: r.tvdbID, Message: "The previous target and files will be preserved. This creates a linked corrective request."}
 	_ = s.db.QueryRow(`SELECT name FROM service_instances WHERE id=?`, r.instanceID).Scan(&p.InstanceName)
 	_ = s.db.QueryRow(`SELECT request_id FROM request_tv_targets WHERE repair_of=?`, id).Scan(&p.RepairRequestID)
-	if target, _, _, e := s.loadTVTarget(id); e == nil {
+	var phase string
+	var boundID int
+	if target, recordedPhase, recordedID, e := s.loadTVTarget(id); e == nil {
 		p.RecordedTarget, p.RecordedTargetKnown = target, true
+		phase, boundID = recordedPhase, recordedID
 	} else if !errors.Is(e, sql.ErrNoRows) {
 		return nil, e
 	} else {
@@ -184,6 +196,10 @@ func (s *Service) tvRepairPreview(adminID, id int64) (*TVRepairPreview, error) {
 	if r.instanceID == "" {
 		p.Message = "The original library was not recorded. Choose a library and submit a new request from the title page."
 		return p, nil
+	}
+	p.authority, err = requestAuthority(s.db, r.userID)
+	if err != nil {
+		return nil, err
 	}
 	eff, err := s.effectiveSettings(r.userID, s.userIsAdmin(r.userID))
 	if err != nil {
@@ -199,8 +215,18 @@ func (s *Service) tvRepairPreview(adminID, id int64) (*TVRepairPreview, error) {
 		p.Message = err.Error()
 		return p, nil
 	}
+	p.previousDestination, err = loadDestination(s.db, id)
+	if err != nil {
+		p.Message = err.Error()
+		return p, nil
+	}
+	p.destination, err = s.repairTVDestination(r, p.RecordedTarget, p.previousDestination, target, status, phase, boundID)
+	if err != nil {
+		p.Message = err.Error()
+		return p, nil
+	}
 	p.IntendedTarget, p.CanRepair = target, true
-	fingerprint, _ := json.Marshal([]any{id, r.userID, r.tmdbID, r.instanceID, status, r.parkReason, r.seasonScope, r.qualityProfileID, target})
+	fingerprint, _ := json.Marshal([]any{id, r.userID, r.tmdbID, r.instanceID, status, r.parkReason, r.seasonScope, r.qualityProfileID, target, p.previousDestination, p.destination, target.destinationConfig, p.authority})
 	p.Revision = fmt.Sprintf("%x", sha256.Sum256(fingerprint))[:24]
 	return p, nil
 }
@@ -247,7 +273,7 @@ func (s *Service) TVRepairPreviews(adminID int64, tmdbID int) ([]TVRepairPreview
 // A completed delivery does not need repeating merely because an admin has
 // reviewed the same target. Queued work still needs its revision reviewed.
 func sameTVDeliveryScope(a, b *TVRequestTarget) bool {
-	if a.Match.TVDBID != b.Match.TVDBID || a.Pilot != b.Pilot {
+	if a.Match.TVDBID != b.Match.TVDBID || a.Pilot != b.Pilot || savedRequestMode(a.RequestMode) != savedRequestMode(b.RequestMode) || a.MediaCoverageRequired != b.MediaCoverageRequired || a.MediaScope != b.MediaScope || a.EpisodeIntent != b.EpisodeIntent {
 		return false
 	}
 	left, right := slices.Clone(a.TargetSeasons), slices.Clone(b.TargetSeasons)
@@ -280,8 +306,24 @@ func (s *Service) RepairTVMatch(adminID, id int64, revision string) (*CreateResp
 		return nil, err
 	}
 	r.tvdbID = p.IntendedTarget.Match.TVDBID
+	r.authority, r.tvDestination = p.authority, p.destination
+	r.tvPreviousDestination = p.previousDestination
+	policy, err := sonarrProfilePolicies.read(s.db, r.userID, r.instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if r.isMissingTV() {
+		blocked, err := s.reviewTVProfile(r, policy, 0)
+		if err != nil {
+			return nil, err
+		}
+		if blocked != "" {
+			return nil, errProfileNotAllowed
+		}
+	}
+	r.tvProfilePinned = r.checksTVProfile(policy)
 	// History keeps the original title, including any legacy display text.
-	repair, inserted, err := s.saveTVDelivery(r, p.IntendedTarget, p.RequiresApproval, id, adminID)
+	repair, inserted, err := s.saveTVDelivery(r, p.IntendedTarget, p.RequiresApproval, id, adminID, policy, destinationSelection{})
 	if err != nil {
 		return nil, err
 	}

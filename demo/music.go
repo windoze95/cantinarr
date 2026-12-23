@@ -23,10 +23,6 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// musicParkedMessage is the requester copy behind a music request Lidarr could
-// not match (verbatim from the real server).
-const musicParkedMessage = "This album couldn't be matched in the library, so it was saved as a request for an admin instead of being added automatically."
-
 // musicBrowseMaxItems caps the artists row, applied after the requested sort
 // (capping first would silently omit everyone below the cut).
 const musicBrowseMaxItems = 200
@@ -97,16 +93,14 @@ func musicResolveInstance(u *DemoUser, explicitID string) (*DemoInstance, int, s
 // library was searched and came up empty.
 func musicBrowseResolve(u *DemoUser, r *http.Request) (ok bool, status int, msg string) {
 	instanceID := strings.TrimSpace(r.URL.Query().Get("instance_id"))
-	if instanceID != "" {
-		if _, errStatus, errMsg := musicResolveInstance(u, instanceID); errStatus != 0 {
+	inst, errStatus, errMsg := musicResolveInstance(u, instanceID)
+	if inst == nil {
+		if instanceID != "" {
 			return false, errStatus, errMsg
 		}
-		return true, 0, ""
-	}
-	if u.Role != roleAdmin && effectiveInstanceFor(u, serviceLidarr) == nil {
 		return false, 0, ""
 	}
-	return true, 0, ""
+	return inst.ID == instLidarr, 0, ""
 }
 
 // ─── Status projection ──────────────────────────────────
@@ -123,9 +117,12 @@ func musicStatusFor(u *DemoUser, foreignID, instanceID string) (status, canonica
 	live := ""
 	// Live truth needs a library the caller can see.
 	if inst, errStatus, _ := musicResolveInstance(u, instanceID); errStatus == 0 && inst != nil {
-		live = lidarrAlbumLiveStatus(resolved)
-		if aliased && lidAlbumInLibrary(resolved) {
-			canonical = resolved
+		instanceID = inst.ID
+		if inst.ID == instLidarr {
+			live = lidarrAlbumLiveStatus(resolved)
+			if aliased && lidAlbumInLibrary(resolved) {
+				canonical = resolved
+			}
 		}
 	}
 	logged := musicLoggedStatus(u, foreignID, resolved, instanceID)
@@ -147,13 +144,13 @@ func musicLoggedStatus(u *DemoUser, foreignID, canonical, instanceID string) str
 	reqMu.Lock()
 	defer reqMu.Unlock()
 	for _, row := range reqLog {
-		if row.MediaType != mediaTypeMusic {
+		if row.MediaType != mediaTypeMusic || row.ParkReason == reqParkReasonDelivery {
 			continue
 		}
 		if row.ForeignID != foreignID && row.ForeignID != canonical {
 			continue
 		}
-		if instanceID != "" && row.InstanceID != "" && row.InstanceID != instanceID {
+		if instanceID == "" || row.InstanceID != instanceID {
 			continue
 		}
 		if row.UserID != u.ID && row.Status != statusPending {
@@ -187,6 +184,16 @@ func musicStatusHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	status, canonical := musicStatusFor(u, foreignID, instanceID)
+	if r.URL.Query().Get("include_saved") != "false" {
+		if inst, _, _ := musicResolveInstance(u, instanceID); inst != nil {
+			for _, row := range dlvRowsFor(u.ID, mediaTypeMusic, foreignID, 0, inst.ID) {
+				if row.Status == statusPending && row.ParkReason == reqParkReasonDelivery {
+					status = statusRequested
+					break
+				}
+			}
+		}
+	}
 	// Only the seven REST status words ever leave here: an unknown word reads
 	// as "unknown" in the app and hides the Request button.
 	resp := map[string]any{"status": status, "progress": 0}
@@ -370,13 +377,18 @@ func musicArtistHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "foreign_id required")
 		return
 	}
-	if ok, status, msg := musicBrowseResolve(u, r); !ok {
-		if status == 0 {
+	inst, status, msg := musicResolveInstance(u, strings.TrimSpace(r.URL.Query().Get("instance_id")))
+	if inst == nil {
+		if status == http.StatusInternalServerError {
 			// No Lidarr access is not "artist missing": saying not found would
 			// claim this library was searched.
 			status, msg = http.StatusForbidden, "lidarr instance is not available to you"
 		}
 		writeErr(w, status, msg)
+		return
+	}
+	if inst.ID != instLidarr {
+		writeErr(w, http.StatusNotFound, "artist is not in this music library")
 		return
 	}
 	view, found := lidLibraryArtistByForeignID(foreignID)
@@ -413,6 +425,8 @@ func musicArtistHandler(w http.ResponseWriter, r *http.Request) {
 // direct execution — which monitors an existing unmonitored record in place
 // and never creates a second one.
 func reqCreateMusic(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	foreignID := strings.TrimSpace(body.ForeignID)
 	title := strings.TrimSpace(body.Title)
 	searchTerm := strings.TrimSpace(body.SearchTerm)
@@ -437,16 +451,20 @@ func reqCreateMusic(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
 		writeErr(w, http.StatusForbidden, "lidarr instance is not available to you")
 		return
 	}
+	if inst.ID != instLidarr {
+		writeErr(w, http.StatusBadRequest, "This demo library has no music catalog.")
+		return
+	}
 	pol := reqEffectivePolicy(u)
 	album, found := albumByForeignID(foreignID)
 	canonical, aliased := lidCanonicalForeignID(foreignID)
 
 	if !found {
-		// No metadata record to add from: the add already ran and failed,
-		// which the queue card says out loud. Parks whether or not approval
-		// is required (there is no author-import analogue for music — a
-		// Lidarr add is synchronous and fails loudly).
-		musicPark(w, u, foreignID, title, inst.ID, searchTerm, reqAddFailureMetadataUnresolved, musicParkedMessage)
+		row := musicPark(u, foreignID, title, inst.ID, searchTerm, pol.RequireApproval)
+		if !pol.RequireApproval {
+			musicDispatch(*row)
+		}
+		writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(row.ID), true, u))
 		return
 	}
 	if pol.RequireApproval {
@@ -461,47 +479,45 @@ func reqCreateMusic(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		musicPark(w, u, foreignID, album.Title, inst.ID, searchTerm, "", "")
+		row := musicPark(u, foreignID, album.Title, inst.ID, searchTerm, true)
+		writeJSON(w, http.StatusOK, dlvReceipt(row, true, u))
 		return
 	}
 
 	status := musicExecute(canonical, inst.ID)
-	reqUpsertMusicRow(u.ID, foreignID, inst.ID, album.Title, searchTerm, status)
-	resp := map[string]any{"success": true, "status": status, "title": album.Title, "instance_id": inst.ID}
+	row := reqUpsertMusicRow(u.ID, foreignID, inst.ID, album.Title, searchTerm, status)
+	resp := dlvReceipt(row, true, u)
 	if aliased && lidAlbumInLibrary(canonical) {
 		resp["canonical_foreign_id"] = canonical
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// musicPark parks a music request in the approval queue. Music pending rows
-// are per user (no waiters): the same user re-requesting the same album on the
-// same instance is a duplicate. addFailure records an add that already ran
-// and failed (the metadata_unresolved lane); message rides the response.
-func musicPark(w http.ResponseWriter, u *DemoUser, foreignID, title, instanceID, searchTerm, addFailure, message string) {
-	duplicate := false
-	pendingCount := 0
+// A pending album is personal to the requester and its pinned library.
+func musicPark(u *DemoUser, foreignID, title, instanceID, searchTerm string, approval bool) *reqLogRow {
 	reqMu.Lock()
 	for _, row := range reqLog {
 		if row.UserID == u.ID && row.MediaType == mediaTypeMusic &&
 			row.ForeignID == foreignID && row.InstanceID == instanceID && row.Status == statusPending {
-			duplicate = true
-			break
+			copy := *row
+			reqMu.Unlock()
+			return &copy
 		}
 	}
-	if !duplicate {
-		reqLog = append(reqLog, &reqLogRow{
-			ID: reqNextID, UserID: u.ID, ForeignID: foreignID, InstanceID: instanceID,
-			MediaType: mediaTypeMusic, Title: title, Status: statusPending,
-			SearchTerm: searchTerm, AddFailureReason: addFailure,
-			RequestedAt: time.Now().UTC().Truncate(time.Second),
-			Waiters:     map[int]string{},
-		})
-		reqNextID++
-		pendingCount = reqLockedPendingCount()
+	row := reqLogRow{
+		ID: reqNextID, UserID: u.ID, ForeignID: foreignID, InstanceID: instanceID,
+		MediaType: mediaTypeMusic, Title: title, Status: statusPending, SearchTerm: searchTerm,
+		RequestedAt: time.Now().UTC().Truncate(time.Second),
 	}
+	if !approval {
+		row.ParkReason = reqParkReasonDelivery
+	}
+	copy := row
+	reqLog = append(reqLog, &copy)
+	reqNextID++
+	pendingCount := reqLockedPendingCount()
 	reqMu.Unlock()
-	if !duplicate {
+	if approval {
 		wsToAdmins(evtRequestPending, map[string]any{
 			"tmdb_id":       0,
 			"media_type":    mediaTypeMusic,
@@ -511,11 +527,7 @@ func musicPark(w http.ResponseWriter, u *DemoUser, foreignID, title, instanceID,
 			"instance_id":   instanceID,
 		})
 	}
-	resp := map[string]any{"success": true, "status": statusPending, "title": title, "instance_id": instanceID}
-	if message != "" {
-		resp["message"] = message
-	}
-	writeJSON(w, http.StatusOK, resp)
+	return &row
 }
 
 // musicExecute is the auto-approved add path over the live library: a
@@ -562,12 +574,16 @@ func musicStartSimulation(canonical, instanceID string) {
 		lidarrQueueAdvance(canonical, 0.12)
 		time.Sleep(7 * time.Second)
 		// Phase 3 — available: the files land, the digests flip.
-		lidarrOnAlbumAvailable(canonical)
-		musicMu.Lock()
-		delete(musicSimActive, canonical)
-		musicMu.Unlock()
-		musicRefreshLogRows(canonical)
+		musicFinishSimulation(canonical)
 	}()
+}
+
+func musicFinishSimulation(canonical string) {
+	lidarrOnAlbumAvailable(canonical)
+	musicMu.Lock()
+	delete(musicSimActive, canonical)
+	musicMu.Unlock()
+	musicRefreshLogRows(canonical)
 }
 
 // musicRefreshLogRows recomputes stored non-pending/non-denied music rows for
@@ -593,40 +609,35 @@ func musicRefreshLogRows(canonical string) {
 
 // ─── POST /api/admin/requests/{id}/approve (music) ──────
 
-// reqAdminApproveMusic executes a pending music request: the auto-approved
-// path over the library the request named. An id Lidarr still cannot match
-// answers 400 and leaves the row pending (deny, or re-request once the album
-// is in the library).
-func reqAdminApproveMusic(w http.ResponseWriter, target *reqLogRow, snapshot *reqLogRow) {
-	if snapshot.InstanceID == "" {
-		writeErr(w, http.StatusBadRequest, "pending music request has no pinned Lidarr instance")
-		return
-	}
+func musicDispatch(snapshot reqLogRow) {
+	status, title, failure := statusPending, snapshot.Title, "access_unavailable"
 	album, found := albumByForeignID(snapshot.ForeignID)
-	if !found {
-		writeErr(w, http.StatusBadRequest, "album not found for foreign id "+snapshot.ForeignID)
-		return
+	if snapshot.InstanceID == instLidarr && userAssignedInstance(userByID(snapshot.UserID), snapshot.InstanceID) {
+		failure = reqAddFailureMetadataUnresolved
+		if found {
+			canonical, _ := lidCanonicalForeignID(snapshot.ForeignID)
+			status, title, failure = musicExecute(canonical, snapshot.InstanceID), album.Title, ""
+		}
 	}
-	canonical, _ := lidCanonicalForeignID(snapshot.ForeignID)
-	status := musicExecute(canonical, snapshot.InstanceID)
 	reqMu.Lock()
-	target.Status = status
-	target.Title = album.Title
-	target.AddFailureReason = ""
+	for _, target := range reqLog {
+		if target.ID != snapshot.ID {
+			continue
+		}
+		target.Status, target.Title, target.DeliveryCode = status, title, failure
+		target.AddFailureReason, target.ParkReason = "", ""
+		if failure != "" {
+			target.ParkReason = reqParkReasonDelivery
+		}
+		break
+	}
 	reqMu.Unlock()
-	wsToUser(snapshot.UserID, evtRequestDecision, map[string]any{
-		"decision":    "approved",
-		"tmdb_id":     0,
-		"media_type":  mediaTypeMusic,
-		"title":       album.Title,
-		"status":      status,
-		"foreign_id":  snapshot.ForeignID,
-		"instance_id": snapshot.InstanceID,
-	})
-	writeJSON(w, http.StatusOK, map[string]any{
-		"success": true, "status": status, "title": album.Title,
-		"instance_id": snapshot.InstanceID,
-	})
+	if snapshot.ParkReason == "" {
+		wsToUser(snapshot.UserID, evtRequestDecision, map[string]any{
+			"request_id": snapshot.ID, "decision": "approved", "tmdb_id": 0, "media_type": mediaTypeMusic,
+			"title": title, "status": statusRequested, "foreign_id": snapshot.ForeignID, "instance_id": snapshot.InstanceID,
+		})
+	}
 }
 
 // ─── History overlay ────────────────────────────────────

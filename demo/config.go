@@ -156,19 +156,24 @@ func cfgHandleConfig(w http.ResponseWriter, r *http.Request) {
 		"plex_access_requestable": plexRequestable,
 		// Capability flags. Each one advertises that this server knows a
 		// surface at all — never that the caller is authorized for it.
-		"admin_catalog_browsing":   true,
-		"request_quotas":           true,
-		"requester_tagging":        true,
-		"instance_assignments":     true,
-		"initial_instance_setup":   false,
-		"cover_4k_badges":          cfgCover4KBadges(),
-		"tv_match_corrections":     true,
-		"tv_library_navigation":    true,
-		"downloads_activity":       true,
-		"downloads_user_scope":     dlActivityUserScope(),
-		"media_account_management": true,
-		"apple_tv_remote":          false,
-		"hidden_discover_tabs":     cfgHiddenDiscoverTabs(),
+		"admin_catalog_browsing":             true,
+		"media_user_import_explicit_linking": true,
+		"media_library_availability":         true,
+		"metadata_language_tags":             true,
+		"request_quotas":                     true,
+		"requester_tagging":                  true,
+		"instance_assignments":               true,
+		"initial_instance_setup":             false,
+		"cover_4k_badges":                    cfgCover4KBadges(),
+		"tv_match_corrections":               true,
+		"tv_library_navigation":              true,
+		"radarr_request_destinations":        true,
+		"sonarr_request_destinations":        true,
+		"downloads_activity":                 true,
+		"downloads_user_scope":               dlActivityUserScope(),
+		"media_account_management":           true,
+		"apple_tv_remote":                    false,
+		"hidden_discover_tabs":               cfgHiddenDiscoverTabs(),
 	})
 }
 
@@ -217,6 +222,16 @@ func cfgSetupItems() []map[string]any {
 	if !discoveryPrefsSaved() {
 		discoveryDesc = "Trakt is connected, so the headline rows already use it. Confirm the feed here — and whether to hide non-English titles."
 	}
+	aiMu.Lock()
+	sharedAI := aiLockedSharedUsable()
+	aiMu.Unlock()
+	issMu.Lock()
+	investigationEnabled := issSettings.Enabled
+	issMu.Unlock()
+	remediationDesc := "Persistent queue problems alert administrators. Choose whether AI should also investigate them."
+	if investigationEnabled && !sharedAI {
+		remediationDesc = "Remediation is ON but no shared AI provider is configured. Detected problems still alert administrators."
+	}
 
 	item := func(key, title, description string, configured, optional bool) map[string]any {
 		out := map[string]any{
@@ -246,8 +261,8 @@ func cfgSetupItems() []map[string]any {
 			"Browsing, search, and artwork are powered by TMDB. The built-in key works out of the box; add your own in the Discover settings to use your account instead.",
 			true, false),
 		item("push", "Push notifications",
-			"Approval, issue, and new-content alerts on devices. Set CANTINARR_PUSH_GATEWAY_URL on the server.",
-			false, true),
+			"Configure ntfy in Push Notifications to explore simulated Android registration.",
+			notifDirectEnabled(), true),
 		item("media_servers", "Media server access",
 			"Connect Plex, Jellyfin, or Emby so users can get access from the app: a Plex invite, or an account they create themselves.",
 			anyMediaServer, true),
@@ -279,13 +294,8 @@ func cfgSetupItems() []map[string]any {
 			haveType[serviceLidarr], true),
 		item("ai", "AI assistant",
 			"Conversational discovery, requests, and server management. Configure a shared provider; users may override it with their own credentials.",
-			true, true),
-		// The demo seeds remediation as deliberately decided-and-on, and a
-		// shared AI provider is always configured, so the graded
-		// broken-shape description can never apply here.
-		item("remediation", "Automatic problem detection",
-			"Decide whether Cantinarr should detect and investigate stuck downloads on its own. On or off — deciding is the step.",
-			true, true),
+			sharedAI, true),
+		item("remediation", "Automatic investigation", remediationDesc, true, true),
 	}
 }
 

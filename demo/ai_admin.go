@@ -85,6 +85,7 @@ var (
 	aiOpenAIReasoningEffort      = ""
 	aiLocalOpenAIBaseURL         = ""
 	aiLocalOpenAIReasoningEffort = ""
+	aiLocalOpenAIUseProxy        = false
 )
 
 // aiAdminUpdateMu serializes credential saves so one request's snapshot and
@@ -126,15 +127,15 @@ func aiAdminGetCredentials(w http.ResponseWriter, r *http.Request) {
 	if !aiHealthLastChecked.IsZero() {
 		lastChecked = aiHealthLastChecked.UTC().Format(time.RFC3339)
 	}
-	sharedConfig := map[string]any{"provider": aiSharedProvider, "model": aiSharedModel}
+	sharedConfig := aiConfigJSON(aiSharedProvider, aiSharedModel, aiSharedFallback)
 	out := map[string]any{
 		// Legacy + namespaced duplication — the five presence booleans appear
 		// both at top level and under "credentials"; keep both.
 		"credentials": presence,
 		// The demo presents admin-stored TMDB/Trakt credentials, so neither
 		// service runs on the server's built-in public fallbacks.
-		"tmdb_using_builtin":  false,
-		"trakt_using_builtin": false,
+		"tmdb_using_builtin":  !presence["tmdb_access_token"],
+		"trakt_using_builtin": !presence["trakt_client_id"],
 		"ai": map[string]any{
 			"config": sharedConfig,
 			// Flat siblings of config on purpose: the config object also
@@ -143,6 +144,7 @@ func aiAdminGetCredentials(w http.ResponseWriter, r *http.Request) {
 			"openai_reasoning_effort":       aiOpenAIReasoningEffort,
 			"local_openai_base_url":         aiLocalOpenAIBaseURL,
 			"local_openai_reasoning_effort": aiLocalOpenAIReasoningEffort,
+			"local_openai_use_proxy":        aiLocalOpenAIUseProxy,
 			"providers":                     aiProviderCatalog(),
 			"health_check": map[string]any{
 				"enabled":         aiHealthEnabled,
@@ -150,7 +152,7 @@ func aiAdminGetCredentials(w http.ResponseWriter, r *http.Request) {
 				"last_checked_at": lastChecked,
 			},
 			"shared": map[string]any{
-				"config":     map[string]any{"provider": aiSharedProvider, "model": aiSharedModel},
+				"config":     sharedConfig,
 				"configured": aiLockedSharedUsable(),
 			},
 		},
@@ -190,7 +192,8 @@ func aiResolveEndpointSettings(w http.ResponseWriter, body map[string]string,
 		}
 		if settings.BaseURL != "" {
 			parsed, err := url.Parse(settings.BaseURL)
-			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" ||
+				parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
 				writeErr(w, http.StatusBadRequest, baseURLKey+" must be an absolute http or https URL")
 				return settings, false
 			}
@@ -223,13 +226,14 @@ func aiAdminPutCredentials(w http.ResponseWriter, r *http.Request) {
 		"ai_provider": true, "ai_model": true, "ai_health_check_enabled": true,
 		"openai_reasoning_effort": true, "local_openai_base_url": true,
 		"local_openai_reasoning_effort": true,
+		"local_openai_use_proxy":        true, "ai_model_fallback_enabled": true,
 	}
 	for _, k := range aiSecretCredentialKeys {
 		allowed[k] = true
 	}
 	for key := range body {
 		if !allowed[key] {
-			writeErr(w, http.StatusBadRequest, "unknown credential key: "+key)
+			writeErr(w, http.StatusBadRequest, "unknown credential key")
 			return
 		}
 	}
@@ -261,6 +265,7 @@ func aiAdminPutCredentials(w http.ResponseWriter, r *http.Request) {
 
 	aiMu.Lock()
 	currentProvider, currentModel := aiSharedProvider, aiSharedModel
+	currentFallback := aiSharedFallback
 	storedOpenAIEffort := aiOpenAIReasoningEffort
 	storedLocalBaseURL, storedLocalEffort := aiLocalOpenAIBaseURL, aiLocalOpenAIReasoningEffort
 	aiMu.Unlock()
@@ -289,6 +294,29 @@ func aiAdminPutCredentials(w http.ResponseWriter, r *http.Request) {
 	}
 	if m := body["ai_model"]; m != "" {
 		candidateModel = m
+	}
+	fallback := currentFallback && candidateProvider == currentProvider
+	if raw, supplied := body["ai_model_fallback_enabled"]; supplied {
+		var err error
+		fallback, err = strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "ai_model_fallback_enabled must be true or false")
+			return
+		}
+		if _, supported := aiModelFallbacks[candidateProvider]; fallback && !supported {
+			writeErr(w, http.StatusBadRequest, "This provider does not supply a dynamic fallback model.")
+			return
+		}
+	}
+	useProxy := false
+	rawProxy, proxySupplied := body["local_openai_use_proxy"]
+	if proxySupplied {
+		var err error
+		useProxy, err = strconv.ParseBool(strings.TrimSpace(rawProxy))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "local_openai_use_proxy must be true or false")
+			return
+		}
 	}
 	// The local provider is unusable without an endpoint and has no model
 	// catalog to fall back on: selecting it demands both, explicitly.
@@ -324,6 +352,10 @@ func aiAdminPutCredentials(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	aiSharedProvider, aiSharedModel = candidateProvider, candidateModel
+	aiSharedFallback = fallback
+	if proxySupplied {
+		aiLocalOpenAIUseProxy = useProxy
+	}
 	// Plain settings, in contrast, are written whenever the key is present:
 	// an empty value clears the endpoint rather than skipping it.
 	if openaiEndpoint.EffortSet {

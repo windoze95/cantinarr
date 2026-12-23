@@ -25,15 +25,23 @@ class AuthService {
           method: method, accessToken: accessToken, data: data);
 
   Future<Map<String, dynamic>> oidcRequest(String server, String path,
-      {String method = 'GET', String? accessToken, Map<String, dynamic>? data}) async {
+      {String method = 'GET',
+      String? accessToken,
+      Map<String, dynamic>? data}) async {
     final dio = _createDio(server);
     try {
-      final response = await dio.request(path, data: data, options: Options(
-        method: method,
-        headers: {if (accessToken != null) 'Authorization': 'Bearer $accessToken'},
-      ));
+      final response = await dio.request(path,
+          data: data,
+          options: Options(
+            method: method,
+            headers: {
+              if (accessToken != null) 'Authorization': 'Bearer $accessToken'
+            },
+          ));
       return response.data as Map<String, dynamic>;
-    } finally { dio.close(); }
+    } finally {
+      dio.close();
+    }
   }
 
   Dio _createDio(String serverUrl) {
@@ -587,9 +595,13 @@ class ServerConfig {
   /// Whether a Plex server exists that an ungranted user can ask access to.
   final bool plexAccessRequestable;
   final bool adminCatalogBrowsing;
+  final List<String> metadataLanguages;
+  final bool metadataLanguageTags;
 
   /// Supports linking accounts independently from managing their access.
   final bool mediaAccountManagement;
+  final bool mediaUserImportExplicitLinking;
+  final bool mediaLibraryAvailability;
 
   /// Server supports paired Apple TV handoffs.
   final bool appleTvRemote;
@@ -598,6 +610,8 @@ class ServerConfig {
   final bool requestQuotas;
   final bool requesterTagging;
   final bool instanceAssignments;
+  final bool radarrRequestDestinations;
+  final bool sonarrRequestDestinations;
 
   /// Fresh-install admin discovery stays visible until the first instance.
   final bool initialInstanceSetup;
@@ -621,13 +635,19 @@ class ServerConfig {
     this.allowReporting = false,
     this.plexAccessRequestable = false,
     this.adminCatalogBrowsing = false,
+    this.metadataLanguages = const [],
+    this.metadataLanguageTags = false,
     this.mediaAccountManagement = false,
+    this.mediaUserImportExplicitLinking = false,
+    this.mediaLibraryAvailability = false,
     this.appleTvRemote = false,
     this.tvMatchCorrections = false,
     this.tvLibraryNavigation = false,
     this.requestQuotas = false,
     this.requesterTagging = false,
     this.instanceAssignments = false,
+    this.radarrRequestDestinations = false,
+    this.sonarrRequestDestinations = false,
     this.initialInstanceSetup = false,
     this.downloadsActivity = false,
     this.downloadsUserScope = 'all',
@@ -652,14 +672,24 @@ class ServerConfig {
       allowReporting: json['allow_reporting'] as bool? ?? false,
       plexAccessRequestable: json['plex_access_requestable'] as bool? ?? false,
       adminCatalogBrowsing: json['admin_catalog_browsing'] as bool? ?? false,
+      metadataLanguageTags: json['metadata_language_tags'] == true,
+      metadataLanguages:
+          (json['metadata_languages'] as List?)?.whereType<String>().toList() ??
+              const [],
       mediaAccountManagement:
           json['media_account_management'] as bool? ?? false,
+      mediaUserImportExplicitLinking:
+          json['media_user_import_explicit_linking'] as bool? ?? false,
+      mediaLibraryAvailability:
+          json['media_library_availability'] as bool? ?? false,
       appleTvRemote: json['apple_tv_remote'] as bool? ?? false,
       tvMatchCorrections: json['tv_match_corrections'] as bool? ?? false,
       tvLibraryNavigation: json['tv_library_navigation'] as bool? ?? false,
       requestQuotas: json['request_quotas'] as bool? ?? false,
       requesterTagging: json['requester_tagging'] as bool? ?? false,
       instanceAssignments: json['instance_assignments'] as bool? ?? false,
+      radarrRequestDestinations: json['radarr_request_destinations'] == true,
+      sonarrRequestDestinations: json['sonarr_request_destinations'] == true,
       initialInstanceSetup: json['initial_instance_setup'] as bool? ?? false,
       downloadsActivity: json['downloads_activity'] as bool? ?? false,
       downloadsUserScope: json['downloads_user_scope'] as String? ?? 'all',

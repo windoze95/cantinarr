@@ -1,6 +1,6 @@
-import 'dart:io';
+import 'notification_labels.dart';
+import 'package:cantinarr/l10n/l10n.dart';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -37,24 +37,31 @@ class _PushNotificationsScreenState
 
   /// Whether the push status section is shown at all (mobile only — web has
   /// no push registration, just the in-tab WebSocket updates).
-  static final bool _pushSupported =
-      !kIsWeb && (Platform.isIOS || Platform.isAndroid);
+  bool get _pushSupported => ref.read(pushServiceProvider).isSupported;
 
   /// Current OS notification authorization status. Mirrors the strings from
   /// [PushService.authorizationStatus]: `authorized`, `denied`,
   /// `notDetermined`, `provisional`, or `ephemeral`.
   String _authStatus = 'notDetermined';
   bool _sendingTest = false;
+  Map<String, dynamic>? _delivery;
+  ValueNotifier<int>? _deliveryChanges;
+  bool get _android => ref.read(pushServiceProvider).isAndroid;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (_android) {
+      _deliveryChanges = ref.read(pushServiceProvider).deliveryChanges;
+      _deliveryChanges!.addListener(_refreshDelivery);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
   @override
   void dispose() {
+    _deliveryChanges?.removeListener(_refreshDelivery);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -70,7 +77,7 @@ class _PushNotificationsScreenState
 
   String _friendlyError(Object e) {
     final m = RegExp(r'"error":"([^"]+)"').firstMatch(e.toString());
-    return m != null ? m.group(1)! : 'Something went wrong';
+    return m != null ? m.group(1)! : context.l10n.notificationSomethingWrong;
   }
 
   Future<void> _refreshAuthStatus() async {
@@ -97,12 +104,40 @@ class _PushNotificationsScreenState
         _authStatus = status;
         _isLoading = false;
       });
+      if (_android) await _refreshDelivery();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _error = _friendlyError(e);
         _isLoading = false;
       });
+    }
+  }
+
+  Future<void> _refreshDelivery() async {
+    try {
+      final status = await ref.read(pushServiceProvider).android.describe();
+      if (mounted) setState(() => _delivery = status);
+    } catch (_) {
+      if (mounted) setState(() => _delivery = {'state': 'unavailable'});
+    }
+  }
+
+  Future<void> _choose(String mode) async {
+    setState(() => _saving = true);
+    try {
+      await ref.read(pushServiceProvider).android.reconcile(choose: mode);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(context.l10n.pushSetupUnavailable)));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+        await _refreshDelivery();
+        await _refreshAuthStatus();
+      }
     }
   }
 
@@ -118,7 +153,7 @@ class _PushNotificationsScreenState
       final result = await ref.read(pushServiceProvider).sendTest();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(describePushTest(result))),
+        SnackBar(content: Text(localizedDescribePushTest(context, result))),
       );
     } catch (e) {
       if (!mounted) return;
@@ -144,6 +179,9 @@ class _PushNotificationsScreenState
           .updatePreferences(updated);
       if (!mounted) return;
       setState(() => _prefs = saved);
+      if (previous.pushEnabled && !saved.pushEnabled && _android) {
+        await ref.read(pushServiceProvider).registerForPush();
+      }
       if (!previous.pushEnabled &&
           saved.pushEnabled &&
           saved.serverEnabled &&
@@ -163,7 +201,7 @@ class _PushNotificationsScreenState
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Push Notifications')),
+      appBar: AppBar(title: Text(context.l10n.settingsPushNotifications)),
       body: CenteredContent(
           child: _isLoading
               ? const Center(
@@ -180,7 +218,8 @@ class _PushNotificationsScreenState
                                 textAlign: TextAlign.center),
                             const SizedBox(height: 12),
                             ElevatedButton(
-                                onPressed: _load, child: const Text('Retry')),
+                                onPressed: _load,
+                                child: Text(context.l10n.settingsRetry)),
                           ],
                         ),
                       ),
@@ -205,10 +244,10 @@ class _PushNotificationsScreenState
       cacheExtent: SettingsHighlight.cacheExtentFor(widget.highlightId),
       padding: const EdgeInsets.symmetric(vertical: 8),
       children: [
-        const Padding(
+        Padding(
           padding: EdgeInsets.fromLTRB(16, 8, 16, 12),
           child: Text(
-            'Choose which push notifications you receive on this account.',
+            context.l10n.notificationPreferencesHelp,
             style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
           ),
         ),
@@ -217,35 +256,30 @@ class _PushNotificationsScreenState
             anchorId: SettingsAnchors.notificationsEnabled,
             highlightId: widget.highlightId,
             child: SwitchListTile(
-              title: const Text('Receive push notifications'),
-              subtitle: const Text(
-                  'For this account on all devices connected to this server.'),
+              title: Text(context.l10n.notificationReceivePush),
+              subtitle: Text(context.l10n.notificationAllDevices),
               value: prefs.pushEnabled,
               onChanged: _saving || !prefs.supportsControls
                   ? null
                   : (value) => _save(prefs.copyWith(pushEnabled: value), prefs),
             )),
         if (!prefs.supportsControls)
-          const Padding(
+          Padding(
               padding: EdgeInsets.all(16),
-              child: Text(
-                  'Update your server to use the master switch and automatically approved request alerts.')),
+              child: Text(context.l10n.notificationUpdateServerControls)),
         if (!prefs.serverEnabled)
-          const Padding(
+          Padding(
               padding: EdgeInsets.all(16),
-              child: Text(
-                  'Push notifications are turned off by the server. Your choices are saved.')),
+              child: Text(context.l10n.notificationServerDisabledSaved)),
         if (prefs.serverEnabled && !prefs.pushEnabled)
-          const Padding(
+          Padding(
               padding: EdgeInsets.all(16),
-              child: Text(
-                  'Your push notifications are off. Your category choices are saved.')),
+              child: Text(context.l10n.notificationPersonalDisabledSaved)),
         if (isAdmin && prefs.supportsControls)
           ListTile(
             leading: const Icon(Icons.dns_outlined),
-            title: const Text('Server settings'),
-            subtitle: const Text(
-                'Choose which push notifications this server may send.'),
+            title: Text(context.l10n.notificationServerSettings),
+            subtitle: Text(context.l10n.notificationServerSettingsHelp),
             trailing: const Icon(Icons.chevron_right),
             onTap: _saving
                 ? null
@@ -254,13 +288,23 @@ class _PushNotificationsScreenState
                     if (mounted) await _load();
                   },
           ),
-        const _SectionHeader(title: 'My notifications'),
+        _SectionHeader(title: context.l10n.notificationMyNotifications),
+        if (prefs.supportsRequesterOnly)
+          _toggle(
+            title: context.l10n.notificationOnlyMyRequests,
+            subtitle: context.l10n.notificationOnlyMyRequestsHelp,
+            value: prefs.requesterOnly,
+            onChanged: _saving || !prefs.pushEnabled || !prefs.serverEnabled
+                ? null
+                : (value) => _save(prefs.copyWith(requesterOnly: value), prefs),
+            anchor: SettingsAnchors.notificationsRequesterOnly,
+          ),
         for (final category in pushCategories.where((c) => !c.admin))
           if ((category.service != 'chaptarr' || showBooks) &&
               (category.service != 'lidarr' || showMusic))
             _categoryToggle(category, prefs),
         if (isAdmin) ...[
-          const _SectionHeader(title: 'Administrator alerts'),
+          _SectionHeader(title: context.l10n.notificationAdminAlerts),
           for (final category in pushCategories.where((c) => c.admin))
             _categoryToggle(category, prefs),
         ],
@@ -282,7 +326,8 @@ class _PushNotificationsScreenState
         _authStatus == 'notDetermined' || _authStatus == 'ephemeral';
 
     return [
-      const _SectionHeader(title: 'Status'),
+      _SectionHeader(title: context.l10n.notificationStatus),
+      if (_android && _delivery != null) ..._deviceControls(canReceive),
       _statusRow(),
       if (denied)
         Padding(
@@ -290,9 +335,8 @@ class _PushNotificationsScreenState
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'Notifications are turned off. Enable them in system settings '
-                'to receive push notifications.',
+              Text(
+                context.l10n.notificationPermissionHelp,
                 style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
               ),
               const SizedBox(height: 12),
@@ -300,7 +344,7 @@ class _PushNotificationsScreenState
                 onPressed: () =>
                     ref.read(pushServiceProvider).openSystemSettings(),
                 icon: const Icon(Icons.settings_outlined, size: 18),
-                label: const Text('Open system settings'),
+                label: Text(context.l10n.notificationOpenSystemSettings),
               ),
             ],
           ),
@@ -313,7 +357,7 @@ class _PushNotificationsScreenState
             child: ElevatedButton.icon(
               onPressed: canReceive && !_saving ? _enableNotifications : null,
               icon: const Icon(Icons.notifications_active_outlined, size: 18),
-              label: const Text('Allow on this device'),
+              label: Text(context.l10n.notificationAllowOnDevice),
             ),
           ),
         ),
@@ -333,11 +377,60 @@ class _PushNotificationsScreenState
                         strokeWidth: 2, color: AppTheme.accent),
                   )
                 : const Icon(Icons.send_outlined, size: 18),
-            label: const Text('Send test notification'),
+            label: Text(context.l10n.notificationSendTest),
           ),
         ),
       ),
       const SizedBox(height: 8),
+    ];
+  }
+
+  List<Widget> _deviceControls(bool canReceive) {
+    final d = _delivery!;
+    final choice = d['choice'] as String?;
+    final text = switch (d['state']) {
+      'active' => context.l10n.pushActive,
+      'waiting' => context.l10n.pushWaitingDistributor,
+      'legacy' => context.l10n.pushLegacySaved,
+      'verifying' => context.l10n.pushVerifying,
+      'retrying' => context.l10n.pushRetrying,
+      'unavailable' || 'reconnecting' => context.l10n.pushSetupUnavailable,
+      _ when choice == 'off' => context.l10n.pushDeviceOff,
+      _ when d['google'] != true && d['distributors'] == 0 =>
+        context.l10n.pushInstallDistributor,
+      _ => context.l10n.pushNotRegistered,
+    };
+    final details = [
+      text,
+      if (d['previousRoute'] == 'android') context.l10n.pushFirebaseStillActive,
+      if (d['previousRoute'] == 'unifiedpush') context.l10n.pushDirectStillActive,
+      if (d['olderServer'] == true) context.l10n.pushServerUpdate,
+    ];
+    return [
+      ListTile(
+        title: Text(context.l10n.pushDeviceDelivery),
+        subtitle: Text(details.join('\n')),
+        trailing: PopupMenuButton<String>(
+          enabled: !_saving,
+          onSelected: _choose,
+          icon: const Icon(Icons.tune),
+          itemBuilder: (_) => [
+            PopupMenuItem(
+                value: 'android',
+                enabled:
+                    canReceive && d['google'] == true && d['relay'] == true,
+                child: const Text('Firebase')),
+            PopupMenuItem(
+                value: 'unifiedpush',
+                enabled: canReceive &&
+                    d['direct'] == true &&
+                    (d['distributors'] as int? ?? 0) > 0,
+                child: const Text('UnifiedPush')),
+            PopupMenuItem(
+                value: 'off', child: Text(context.l10n.pushDeviceOff)),
+          ],
+        ),
+      )
     ];
   }
 
@@ -351,21 +444,21 @@ class _PushNotificationsScreenState
       case 'provisional':
         icon = Icons.check_circle;
         color = AppTheme.available;
-        label = 'Granted';
+        label = context.l10n.notificationGranted;
         break;
       case 'denied':
         icon = Icons.cancel;
         color = AppTheme.error;
-        label = 'Denied';
+        label = context.l10n.notificationDenied;
         break;
       default:
         icon = Icons.help_outline;
         color = AppTheme.textSecondary;
-        label = 'Not yet requested';
+        label = context.l10n.notificationNotRequested;
     }
     return ListTile(
       leading: Icon(icon, color: color),
-      title: const Text('Notification permission',
+      title: Text(context.l10n.notificationPermission,
           style: TextStyle(
               color: AppTheme.textPrimary, fontWeight: FontWeight.w500)),
       subtitle: Text(label, style: TextStyle(color: color, fontSize: 13)),
@@ -378,14 +471,14 @@ class _PushNotificationsScreenState
     final unsupported =
         category.key == 'request_auto_approved' && !prefs.supportsControls;
     final reason = unsupported
-        ? 'Update your server to use this notification.'
+        ? context.l10n.notificationUpdateServer
         : unavailable
-            ? 'Turned off by the server'
+            ? context.l10n.notificationServerOff
             : !prefs.pushEnabled
-                ? 'Your push notifications are off'
-                : category.subtitle;
+                ? context.l10n.notificationPersonalOff
+                : category.localizedSubtitle(context.l10n);
     return _toggle(
-        title: category.title,
+        title: category.localizedTitle(context.l10n),
         subtitle: reason,
         value: prefs.toJson()[category.key] as bool,
         onChanged: _saving || unavailable || unsupported || !prefs.pushEnabled

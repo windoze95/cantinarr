@@ -1,3 +1,5 @@
+import '../../discover/ui/browse_labels.dart';
+import 'package:cantinarr/l10n/l10n.dart';
 import '../../request/ui/request_allowance_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,8 +8,11 @@ import '../../../core/network/backend_client.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/settings_highlight.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../data/request_settings_service.dart';
 import '../settings_anchors.dart';
+import '../../auth/logic/auth_provider.dart';
+import 'destination_settings_dialog.dart';
 import '../../request/data/request_service.dart';
 import '../../request/data/tv_match_service.dart';
 import 'package:go_router/go_router.dart';
@@ -47,7 +52,7 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
 
   String _friendlyError(Object e) {
     final m = RegExp(r'"error":"([^"]+)"').firstMatch(e.toString());
-    return m != null ? m.group(1)! : 'Something went wrong';
+    return m != null ? m.group(1)! : context.l10n.notificationSomethingWrong;
   }
 
   Future<void> _load() async {
@@ -87,7 +92,7 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
         _saving = false;
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Saved')),
+        SnackBar(content: Text(context.l10n.settingsSaved)),
       );
     } catch (e) {
       if (!mounted) return;
@@ -110,7 +115,7 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
 
   Widget _buildPage(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Request Defaults')),
+      appBar: AppBar(title: Text(context.l10n.settingsRequestDefaults)),
       body: CenteredContent(
           child: _isLoading
               ? const Center(
@@ -122,37 +127,56 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Text(_error ?? 'Something went wrong',
+                            Text(
+                                _error ??
+                                    context.l10n.notificationSomethingWrong,
                                 style: const TextStyle(color: AppTheme.error),
                                 textAlign: TextAlign.center),
                             const SizedBox(height: 12),
                             ElevatedButton(
-                                onPressed: _load, child: const Text('Retry')),
+                                onPressed: _load,
+                                child: Text(context.l10n.settingsRetry)),
                           ],
                         ),
                       ),
                     )
-                  : _buildBody(_admin!, _edited!)),
+                  : SettingsSaveAction(
+                      hasChanges: () => _draft.hasChanges(_edited!.toJson()),
+                      button: (focus) => SettingsSaveButton(
+                        focusNode: focus,
+                        label: context.l10n.settingsSave,
+                        saving: _saving,
+                        onPressed: _save,
+                      ),
+                      content: (save) => _buildBody(_admin!, _edited!, save),
+                    )),
     );
   }
 
-  Widget _buildBody(AdminRequestSettings admin, GlobalRequestSettings edited) {
+  Widget _buildBody(
+      AdminRequestSettings admin, GlobalRequestSettings edited, Widget save) {
+    final connection = ref.watch(authProvider).valueOrNull?.connection;
+    final instances = connection?.instances
+            .where((instance) => connection.supportsDestinations(instance.serviceType))
+            .toList() ??
+        [];
     return ListView(
       // Build every child while a settings-search highlight needs to find
       // its anchor (see SettingsHighlight).
       cacheExtent: SettingsHighlight.cacheExtentFor(widget.highlightId),
       padding: const EdgeInsets.symmetric(vertical: 8),
       children: [
-        const Padding(
+        Padding(
           padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
           child: Text(
-            'These defaults apply to every user unless overridden per user. '
-            'Changes take effect on new requests.',
+            context.l10n.settingsTheseDefaultsApplyToEveryUserUnlessOverridden,
             style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
           ),
         ),
-        const Padding(padding: EdgeInsets.all(16), child: RequestAllowanceSection(editDefaults: true)),
-        const _SectionLabel('Approval'),
+        const Padding(
+            padding: EdgeInsets.all(16),
+            child: RequestAllowanceSection(editDefaults: true)),
+        _SectionLabel(context.l10n.settingsApproval),
         SettingsHighlight(
           anchorId: SettingsAnchors.requestsRequireApproval,
           highlightId: widget.highlightId,
@@ -160,24 +184,27 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
             value: edited.requireApproval,
             onChanged: (v) =>
                 setState(() => _edited = edited.copyWith(requireApproval: v)),
-            title: const Text(
-              'Require approval for new requests',
+            title: Text(
+              context.l10n.settingsRequireApprovalForNewRequests,
               style: TextStyle(
                   color: AppTheme.textPrimary, fontWeight: FontWeight.w500),
             ),
-            subtitle: const Text(
-              'New requests wait in a queue for an admin to approve.',
+            subtitle: Text(
+              context.l10n.settingsNewRequestsWaitInAQueueForAn,
               style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
             ),
           ),
         ),
-        const _SectionLabel('Seasons'),
-        if (ref.watch(tvMatchesAllowedProvider)) ListTile(
-          leading: const Icon(Icons.rule), title: const Text('TV matches'),
-          subtitle: const Text('Correct series and season matching, and review affected requests.'),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => context.push('/settings/tv-matches'),
-        ),
+        _SectionLabel(context.l10n.settingsSeasons),
+        if (ref.watch(tvMatchesAllowedProvider))
+          ListTile(
+            leading: const Icon(Icons.rule),
+            title: Text(context.l10n.settingsTvMatches),
+            subtitle: Text(context
+                .l10n.settingsCorrectSeriesAndSeasonMatchingAndReviewAffected),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => context.push('/settings/tv-matches'),
+          ),
         SettingsHighlight(
           anchorId: SettingsAnchors.requestsSeasonChoice,
           highlightId: widget.highlightId,
@@ -185,13 +212,13 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
             value: edited.allowSeasonChoice,
             onChanged: (v) =>
                 setState(() => _edited = edited.copyWith(allowSeasonChoice: v)),
-            title: const Text(
-              'Let users choose seasons',
+            title: Text(
+              context.l10n.settingsLetUsersChooseSeasons,
               style: TextStyle(
                   color: AppTheme.textPrimary, fontWeight: FontWeight.w500),
             ),
-            subtitle: const Text(
-              'Allow users to pick which seasons to request for a show.',
+            subtitle: Text(
+              context.l10n.settingsAllowUsersToPickWhichSeasonsToRequest,
               style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
             ),
           ),
@@ -200,8 +227,8 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
           anchorId: SettingsAnchors.requestsSeasonScope,
           highlightId: widget.highlightId,
           child: ListTile(
-            title: const Text(
-              'Default season scope',
+            title: Text(
+              context.l10n.settingsDefaultSeasonScope,
               style: TextStyle(
                   color: AppTheme.textPrimary, fontWeight: FontWeight.w500),
             ),
@@ -214,7 +241,7 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
                 for (final c in SeasonScope.choices)
                   DropdownMenuItem<String>(
                     value: c.value,
-                    child: Text(c.label),
+                    child: Text(browseLabel(context, c.label)),
                   ),
               ],
               onChanged: (v) {
@@ -225,7 +252,7 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
             ),
           ),
         ),
-        const _SectionLabel('Quality'),
+        _SectionLabel(context.l10n.settingsQuality),
         SettingsHighlight(
           anchorId: SettingsAnchors.requestsQualityChoice,
           highlightId: widget.highlightId,
@@ -233,13 +260,13 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
             value: edited.allowQualityChoice,
             onChanged: (v) => setState(
                 () => _edited = edited.copyWith(allowQualityChoice: v)),
-            title: const Text(
-              'Let users choose quality',
+            title: Text(
+              context.l10n.settingsLetUsersChooseQuality,
               style: TextStyle(
                   color: AppTheme.textPrimary, fontWeight: FontWeight.w500),
             ),
-            subtitle: const Text(
-              'Off by default. When off, users get the default profile below.',
+            subtitle: Text(
+              context.l10n.settingsOffByDefaultWhenOffUsersGetThe,
               style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
             ),
           ),
@@ -248,7 +275,7 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
           anchorId: SettingsAnchors.requestsQualityRadarr,
           highlightId: widget.highlightId,
           child: _qualityTile(
-            label: 'Default Radarr quality',
+            label: context.l10n.settingsDefaultRadarrQuality,
             value: edited.defaultQualityRadarr,
             profiles: admin.radarrProfiles,
             onChanged: (v) => setState(
@@ -259,35 +286,31 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
           anchorId: SettingsAnchors.requestsQualitySonarr,
           highlightId: widget.highlightId,
           child: _qualityTile(
-            label: 'Default Sonarr quality',
+            label: context.l10n.settingsDefaultSonarrQuality,
             value: edited.defaultQualitySonarr,
             profiles: admin.sonarrProfiles,
             onChanged: (v) => setState(
                 () => _edited = edited.copyWith(defaultQualitySonarr: v)),
           ),
         ),
+        if (instances.isNotEmpty)
+          SettingsHighlight(
+            anchorId: SettingsAnchors.requestsDestinations,
+            highlightId: widget.highlightId,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _SectionLabel(context.l10n.requestDestinations),
+                for (final instance in instances)
+                  DestinationSettingsTile(instance: instance, service: _service),
+              ],
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 24, 16, 16),
           child: SizedBox(
             width: double.infinity,
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.accent,
-                foregroundColor: AppTheme.onAccent,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              onPressed: _saving ? null : _save,
-              child: _saving
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        color: AppTheme.onAccent,
-                        strokeWidth: 2,
-                      ),
-                    )
-                  : const Text('Save'),
-            ),
+            child: save,
           ),
         ),
       ],
@@ -314,9 +337,9 @@ class _RequestSettingsScreenState extends ConsumerState<RequestSettingsScreen> {
         underline: const SizedBox.shrink(),
         style: const TextStyle(color: AppTheme.textPrimary, fontSize: 14),
         items: [
-          const DropdownMenuItem<int>(
+          DropdownMenuItem<int>(
             value: 0,
-            child: Text('Server default'),
+            child: Text(context.l10n.settingsServerDefault),
           ),
           for (final p in profiles)
             DropdownMenuItem<int>(

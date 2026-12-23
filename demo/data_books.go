@@ -235,9 +235,13 @@ func chapSeedHistory(eventType string, bookID int, downloadID string, hoursAgo f
 	if st != nil && st.Quality != "" {
 		quality = st.Quality
 	}
+	title := b.Title
+	if edition, ok := demoNarrationEditionForCopy(bookID); ok {
+		title += " · " + edition.label()
+	}
 	chapHistory = append(chapHistory, &chapHistoryRec{
 		ID: chapNextHistoryID, AuthorID: meta.AuthorID, BookID: bookID,
-		SourceTitle: fmt.Sprintf("%s (%d) %s-DEMO", b.Title, b.Year, quality),
+		SourceTitle: fmt.Sprintf("%s (%d) %s-DEMO", title, b.Year, quality),
 		EventType:   eventType, Quality: quality, DownloadID: downloadID,
 		MediaType: chapRecFormat[bookID],
 		Date:      chapSeedTime.Add(-time.Duration(hoursAgo * float64(time.Hour))),
@@ -273,6 +277,9 @@ func chapLockedEnqueue(bookID int) *chapQueueItem {
 		Timeleft:   "00:38:12",
 		DownloadID: fmt.Sprintf("SABnzbd_nzo_demo_book_%d", bookID),
 		Quality:    quality,
+	}
+	if edition, ok := demoNarrationEditionForCopy(bookID); ok {
+		item.Title = b.Title + " · " + edition.label()
 	}
 	chapNextQueueID++
 	chapQueue = append(chapQueue, item)
@@ -495,7 +502,10 @@ func bookByForeignID(foreignID string) (*DemoBook, bool) {
 	chapMu.Lock()
 	defer chapMu.Unlock()
 	b := chapBooksByFID[foreignID]
-	return b, b != nil
+	if b == nil {
+		return nil, false
+	}
+	return chapLockedBookSnapshot(b), true
 }
 
 // allBooks returns every catalog book in seed order (including titles not yet
@@ -503,9 +513,23 @@ func bookByForeignID(foreignID string) (*DemoBook, bool) {
 func allBooks() []*DemoBook {
 	chapMu.Lock()
 	defer chapMu.Unlock()
-	out := make([]*DemoBook, len(chapBooks))
-	copy(out, chapBooks)
+	out := make([]*DemoBook, 0, len(chapBooks))
+	for _, b := range chapBooks {
+		out = append(out, chapLockedBookSnapshot(b))
+	}
 	return out
+}
+
+func chapLockedBookSnapshot(book *DemoBook) *DemoBook {
+	snapshot := *book
+	snapshot.Formats = make(map[string]*DemoBookFormat, len(book.Formats))
+	for format, record := range book.Formats {
+		if record != nil {
+			copy := *record
+			snapshot.Formats[format] = &copy
+		}
+	}
+	return &snapshot
 }
 
 // bookAuthorImportPending reports whether an add for this book would be
@@ -541,7 +565,7 @@ func chaptarrOnBookRequested(foreignID, format string) {
 	changed := false
 	chapMu.Lock()
 	if b := chapBooksByFID[foreignID]; b != nil {
-		meta := chapMetaByFID[foreignID]
+		meta := chapMetaByFID[b.ForeignID]
 		for _, f := range chapExpandFormats(format) {
 			bf := b.Formats[f]
 			if bf == nil {
@@ -573,7 +597,7 @@ func chaptarrOnBookAvailable(foreignID, format string) {
 	changed := false
 	chapMu.Lock()
 	if b := chapBooksByFID[foreignID]; b != nil {
-		meta := chapMetaByFID[foreignID]
+		meta := chapMetaByFID[b.ForeignID]
 		for _, f := range chapExpandFormats(format) {
 			bf := b.Formats[f]
 			if bf == nil {
@@ -625,7 +649,11 @@ func chapLockedMakeAvailable(b *DemoBook, meta *chapBookMeta, format string, bf 
 	if author != nil {
 		authorPath = author.Path
 	}
-	st.FilePath = fmt.Sprintf("%s/%s/%s (%d).%s", authorPath, b.Title, b.Title, b.Year, strings.ToLower(st.Quality))
+	fileName := b.Title
+	if edition, ok := demoNarrationEditionForCopy(bf.BookID); ok {
+		fileName += " - " + edition.Narrator
+	}
+	st.FilePath = fmt.Sprintf("%s/%s/%s (%d).%s", authorPath, b.Title, fileName, b.Year, strings.ToLower(st.Quality))
 	st.DateAdded = time.Now()
 	// Drop any queue items for this record and log the import.
 	downloadID := fmt.Sprintf("SABnzbd_nzo_demo_book_%d", bf.BookID)
@@ -740,7 +768,7 @@ func chapLockedAuthorView(a *chapAuthorRec) (chapAuthorView, bool) {
 		if !held {
 			continue
 		}
-		v.Titles = append(v.Titles, b)
+		v.Titles = append(v.Titles, chapLockedBookSnapshot(b))
 		if downloaded {
 			v.Available++
 		}
@@ -774,7 +802,7 @@ func chapLibrarySeries() []chapSeriesView {
 			i = len(out) - 1
 			index[key] = i
 		}
-		out[i].Titles = append(out[i].Titles, b)
+		out[i].Titles = append(out[i].Titles, chapLockedBookSnapshot(b))
 		if position != "" {
 			out[i].Positions[b.ForeignID] = position
 		}

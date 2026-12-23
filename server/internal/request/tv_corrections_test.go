@@ -29,8 +29,12 @@ type correctionLab struct {
 	metadataDown   bool
 	metadataDownID int
 	episodesDown   bool
+	queue          []map[string]any
+	queueDown      bool
 	extraSource    bool
 	missingTarget  bool
+	rootsDown      bool
+	rootReads      int
 	mutations      int
 	lookupTVDB     int
 	requesterTags  []map[string]any
@@ -165,6 +169,11 @@ func newCorrectionLab(t *testing.T) (*Service, int64, int64, *correctionLab) {
 		case r.URL.Path == "/api/v3/qualityprofile":
 			write([]map[string]any{{"id": 1, "name": "Any"}})
 		case r.URL.Path == "/api/v3/rootfolder":
+			l.rootReads++
+			if l.rootsDown {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			write([]map[string]any{{"id": 1, "path": "/tv"}})
 		case r.Method == "GET" && r.URL.Path == "/api/v3/episode":
 			if l.episodesDown {
@@ -179,6 +188,13 @@ func newCorrectionLab(t *testing.T) (*Service, int64, int64, *correctionLab) {
 				}
 			}
 			write(out)
+		case r.Method == "GET" && r.URL.Path == "/api/v3/queue":
+			if l.queueDown {
+				w.WriteHeader(503)
+				return
+			}
+			records := append([]map[string]any{}, l.queue...)
+			write(map[string]any{"totalRecords": len(records), "records": records})
 		case r.Method == "PUT" && r.URL.Path == "/api/v3/episode/monitor":
 			var body struct {
 				EpisodeIDs []int `json:"episodeIds"`
@@ -630,6 +646,54 @@ func TestConcurrentMonsterStoriesKeepBothSeasonScopes(t *testing.T) {
 	}
 }
 
+func TestExistingSeriesDestinationCannotRecreateParent(t *testing.T) {
+	s, uid, admin, l := newCorrectionLab(t)
+	if _, err := s.CreateMediaRequest(uid, tvRequest(113988, SeasonScopeAll)); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.rootsDown = true
+	l.parent["path"], l.parent["rootFolderPath"] = "/elsewhere/Monster", "/elsewhere"
+	before := l.rootReads
+	l.mu.Unlock()
+	instanceID := s.effectiveArrInstanceID(uid, "tv")
+	detail, err := s.TVLibraryDetail(uid, instanceID, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.RequestTVLibrary(uid, TVLibraryRequest{InstanceID: instanceID, SeriesID: 42, Revision: detail.Revision, Seasons: []int{4}})
+	if err != nil || !result.Success {
+		t.Fatalf("existing native-season request: %+v (%v)", result, err)
+	}
+	assertOnlySeasons(t, l, 1, 4)
+	l.mu.Lock()
+	if l.rootReads != before || l.parent["path"] != "/elsewhere/Monster" || l.parent["rootFolderPath"] != "/elsewhere" || len(l.adds) != 1 {
+		t.Errorf("native request used the root catalog or changed the location: %+v", l.parent)
+	}
+	l.mu.Unlock()
+	requireApproval(t, s)
+	pending, err := s.CreateMediaRequest(uid, tvRequest(225634, SeasonScopeAll))
+	if err != nil || pending.Status != StatusPending {
+		t.Fatalf("save existing parent: %+v (%v)", pending, err)
+	}
+	l.mu.Lock()
+	l.parent = nil
+	writes := l.mutations
+	l.mu.Unlock()
+	if _, err := s.ApproveRequest(admin, pending.RequestID, nil); !errors.Is(err, errDestinationChanged) {
+		t.Fatalf("approval accepted a disappeared parent: %v", err)
+	}
+	repair, err := s.tvRepairPreview(admin, pending.RequestID)
+	if err != nil || repair.CanRepair {
+		t.Fatalf("repair could recreate parent: %+v (%v)", repair, err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.mutations != writes || l.rootReads != before || len(l.adds) != 1 {
+		t.Fatal("disappeared parent caused a destination read or write")
+	}
+}
+
 func TestTVCorrectionLibrariesAndKidsPolicy(t *testing.T) {
 	s, uid, admin, l := newCorrectionLab(t)
 	other, otherUID, _, otherLab := newCorrectionLab(t)
@@ -678,6 +742,9 @@ func TestTVCorrectionLibrariesAndKidsPolicy(t *testing.T) {
 	if err = policies.Store.Set(uid, contentpolicy.Policy{MaxMovieRating: "PG", MaxTVRating: "TV-PG", RatingRegion: "US", BlockUnrated: true}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = s.GetRequestOptions(uid, false, "tv", primary, 299939); !errors.Is(err, ErrTitleNotAvailable) {
+		t.Fatalf("destination options revealed an age-restricted series: %v", err)
+	}
 	if _, err = s.CreateMediaRequest(uid, tvRequest(299939, "all")); err == nil {
 		t.Fatal("unrated kids request accepted")
 	}
@@ -724,7 +791,7 @@ func TestTVMatchHandlersRequireCurrentAdmin(t *testing.T) {
 }
 
 func TestTVRepairPreviewsOnlyRepeatChangedDeliveryScopes(t *testing.T) {
-	s, uid, admin, _ := newCorrectionLab(t)
+	s, uid, admin, lab := newCorrectionLab(t)
 	created, err := s.CreateMediaRequest(uid, tvRequest(299939, "all"))
 	if err != nil {
 		t.Fatal(err)
@@ -739,8 +806,20 @@ func TestTVRepairPreviewsOnlyRepeatChangedDeliveryScopes(t *testing.T) {
 			t.Fatal(err)
 		}
 		previews, err := s.TVRepairPreviews(admin, 299939)
-		if err != nil || (len(previews) == 0) != (target == 4) {
+		if err != nil || (len(previews) == 0) != (target == 4) || (target == 3 && !previews[0].CanRepair) {
 			t.Fatalf("target %d repair previews: %+v %v", target, previews, err)
+		}
+		if target == 3 {
+			lab.mu.Lock()
+			lab.parent["id"] = 43
+			lab.mu.Unlock()
+			replacement, err := s.tvRepairPreview(admin, created.RequestID)
+			if err != nil || replacement.CanRepair {
+				t.Fatalf("repair accepted a replacement at the same root: %+v (%v)", replacement, err)
+			}
+			lab.mu.Lock()
+			lab.parent["id"] = 42
+			lab.mu.Unlock()
 		}
 	}
 }

@@ -237,6 +237,44 @@ class _StubAdapter implements HttpClientAdapter {
         'issued_by': 'admin',
         'created_at': '2026-09-21T10:00:00Z',
       };
+    } else if (path.endsWith('/api/admin/telegram-notifications')) {
+      // A saved Telegram chat with a delivery, so the form and history lay
+      // out instead of the error state.
+      body = {
+        'enabled': true,
+        'has_bot_token': true,
+        'chat_id': '-1001234567890',
+        'topic_id': '42',
+        'silent': false,
+        'poster': true,
+        'events': {'request_pending': true, 'request_available': true},
+        'grouping_minutes': 2,
+        'recent': [
+          {
+            'event': 'request_available',
+            'status': 'sent',
+            'detail': 'Delivered to Telegram.',
+            'updated_at': 1800000000,
+          },
+        ],
+      };
+    } else if (path.endsWith('/api/admin/webhook-notifications')) {
+      body = {
+        'enabled': true,
+        'has_url': true,
+        'has_secret': false,
+        'use_proxy': false,
+        'events': {'request_pending': true, 'request_denied': true},
+        'grouping_minutes': 1,
+        'recent': [
+          {
+            'event': 'request_pending',
+            'status': 'pending',
+            'detail': 'The webhook answered HTTP 503. It will be tried again.',
+            'updated_at': 1800000000,
+          },
+        ],
+      };
     } else if (path.endsWith('/api/admin/discovery-settings')) {
       // Must beat the generic '/discover' branch below.
       body = {
@@ -498,7 +536,7 @@ class _StubAdapter implements HttpClientAdapter {
             'label': 'Anthropic',
             'credential_key': 'anthropic_key',
             'models': [
-              {'id': 'claude-sonnet-4-6', 'label': 'Claude Sonnet 4.6'},
+              {'id': 'claude-sonnet-5-5', 'label': 'Claude Sonnet 5.5'},
             ],
           },
           {
@@ -507,6 +545,10 @@ class _StubAdapter implements HttpClientAdapter {
             'credential_key': 'openai_key',
             'models': [
               {'id': 'gpt-5.4-mini', 'label': 'GPT-5.4 mini'},
+              {'id': 'gpt-6-astra', 'label': 'GPT-6 Astra'},
+              {'id': 'gpt-6-sol', 'label': 'GPT-6 Sol'},
+              {'id': 'gpt-6-luna', 'label': 'GPT-6 Luna'},
+              {'id': 'gpt-6.1-sol', 'label': 'GPT-6.1 Sol'},
             ],
           },
           {
@@ -514,7 +556,7 @@ class _StubAdapter implements HttpClientAdapter {
             'label': 'Google Gemini',
             'credential_key': 'gemini_key',
             'models': [
-              {'id': 'gemini-2.5-flash', 'label': 'Gemini 2.5 Flash'},
+              {'id': 'gemini-3.8-flash', 'label': 'Gemini 3.8 Flash'},
             ],
           },
           {
@@ -523,6 +565,10 @@ class _StubAdapter implements HttpClientAdapter {
             'credential_key': '',
             'auth_type': 'user_oauth',
             'models': [
+              {'id': 'gpt-6-astra', 'label': 'GPT-6 Astra'},
+              {'id': 'gpt-6.1-sol', 'label': 'GPT-6.1 Sol'},
+              {'id': 'gpt-6-sol', 'label': 'GPT-6 Sol'},
+              {'id': 'gpt-6-luna', 'label': 'GPT-6 Luna'},
               {'id': 'gpt-5.6-luna', 'label': 'GPT-5.6 Luna'},
             ],
           },

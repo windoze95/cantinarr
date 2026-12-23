@@ -88,8 +88,16 @@ class BackendConnection {
   /// External book/music metadata can be browsed by admins before setup.
   final bool adminCatalogBrowsing;
 
+  /// Localized metadata languages advertised by this server; empty on older servers.
+  final List<String> metadataLanguages;
+  final bool metadataLanguageTags;
+
   /// Supports linking accounts independently from managing their access.
   final bool mediaAccountManagement;
+
+  /// Imports create new users; existing identities require explicit linking.
+  final bool mediaUserImportExplicitLinking;
+  final bool mediaLibraryAvailability;
 
   /// Server supports paired Apple TV handoffs.
   final bool appleTvRemote;
@@ -98,6 +106,14 @@ class BackendConnection {
   final bool requestQuotas;
   final bool requesterTagging;
   final bool instanceAssignments;
+  final bool radarrRequestDestinations;
+  final bool sonarrRequestDestinations;
+
+  bool supportsDestinations(String service) => switch (service) {
+        'radarr' => radarrRequestDestinations,
+        'sonarr' => sonarrRequestDestinations,
+        _ => false,
+      };
 
   /// Fresh-install admin discovery stays visible until the first instance.
   final bool initialInstanceSetup;
@@ -128,13 +144,19 @@ class BackendConnection {
     this.allowReporting = false,
     this.plexAccessRequestable = false,
     this.adminCatalogBrowsing = false,
+    this.metadataLanguages = const [],
+    this.metadataLanguageTags = false,
     this.mediaAccountManagement = false,
+    this.mediaUserImportExplicitLinking = false,
+    this.mediaLibraryAvailability = false,
     this.appleTvRemote = false,
     this.tvMatchCorrections = false,
     this.tvLibraryNavigation = false,
     this.requestQuotas = false,
     this.requesterTagging = false,
     this.instanceAssignments = false,
+    this.radarrRequestDestinations = false,
+    this.sonarrRequestDestinations = false,
     this.initialInstanceSetup = false,
     this.downloadsActivity = false,
     this.downloadsUserScope = 'all',
@@ -156,13 +178,19 @@ class BackendConnection {
     bool? allowReporting,
     bool? plexAccessRequestable,
     bool? adminCatalogBrowsing,
+    List<String>? metadataLanguages,
+    bool? metadataLanguageTags,
     bool? mediaAccountManagement,
+    bool? mediaUserImportExplicitLinking,
+    bool? mediaLibraryAvailability,
     bool? appleTvRemote,
     bool? tvMatchCorrections,
     bool? tvLibraryNavigation,
     bool? requestQuotas,
     bool? requesterTagging,
     bool? instanceAssignments,
+    bool? radarrRequestDestinations,
+    bool? sonarrRequestDestinations,
     bool? initialInstanceSetup,
     bool? downloadsActivity,
     String? downloadsUserScope,
@@ -179,18 +207,28 @@ class BackendConnection {
         serverVersion: serverVersion ?? this.serverVersion,
         minAppVersion: minAppVersion ?? this.minAppVersion,
         adminCatalogBrowsing: adminCatalogBrowsing ?? this.adminCatalogBrowsing,
+        metadataLanguages: metadataLanguages ?? this.metadataLanguages,
+        metadataLanguageTags: metadataLanguageTags ?? this.metadataLanguageTags,
         appleTvRemote: appleTvRemote ?? this.appleTvRemote,
         tvMatchCorrections: tvMatchCorrections ?? this.tvMatchCorrections,
         tvLibraryNavigation: tvLibraryNavigation ?? this.tvLibraryNavigation,
         requestQuotas: requestQuotas ?? this.requestQuotas,
         requesterTagging: requesterTagging ?? this.requesterTagging,
         instanceAssignments: instanceAssignments ?? this.instanceAssignments,
+        radarrRequestDestinations:
+            radarrRequestDestinations ?? this.radarrRequestDestinations,
+        sonarrRequestDestinations:
+            sonarrRequestDestinations ?? this.sonarrRequestDestinations,
         initialInstanceSetup: initialInstanceSetup ?? this.initialInstanceSetup,
         downloadsActivity: downloadsActivity ?? this.downloadsActivity,
         downloadsUserScope: downloadsUserScope ?? this.downloadsUserScope,
         cover4KBadges: cover4KBadges ?? this.cover4KBadges,
         mediaAccountManagement:
             mediaAccountManagement ?? this.mediaAccountManagement,
+        mediaLibraryAvailability:
+            mediaLibraryAvailability ?? this.mediaLibraryAvailability,
+        mediaUserImportExplicitLinking: mediaUserImportExplicitLinking ??
+            this.mediaUserImportExplicitLinking,
         hiddenDiscoverTabs: clearHiddenDiscoverTabs
             ? null
             : hiddenDiscoverTabs ?? this.hiddenDiscoverTabs,

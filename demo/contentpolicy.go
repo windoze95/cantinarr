@@ -412,6 +412,8 @@ func cpGetPolicyHandler(w http.ResponseWriter, r *http.Request) {
 // lookup, like the real Validate before Store.Set; an admin is refused so
 // no account is ever both.
 func cpPutPolicyHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := cpUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user ID")
@@ -442,6 +444,8 @@ func cpPutPolicyHandler(w http.ResponseWriter, r *http.Request) {
 // cpDeletePolicyHandler — DELETE …/content-policy. Turns the kids account
 // off; clearing an account that has none (or does not exist) is still 200.
 func cpDeletePolicyHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := cpUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user ID")

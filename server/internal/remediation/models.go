@@ -167,6 +167,9 @@ var ProposableActionKinds = []ActionKind{
 // (category, reporter) are exposed as pointers so the JSON carries null, matching
 // the Wave-1 API contract exactly.
 type Issue struct {
+	// Number of native episodes observed on this Sonarr queue incident.
+	// Internal: the existing detail string carries the bounded public summary.
+	memberCount    int
 	ID             int64      `json:"id"`
 	Source         string     `json:"source"`        // "user" | "auto"
 	Status         string     `json:"status"`        // see Issue* consts
@@ -205,7 +208,8 @@ type Issue struct {
 	// the dedicated tile and disclose the closure verbs' mute durations
 	// (resolve 60d / dismiss 180d / close-without-fix 365d) at the point of
 	// decision instead of hiding a 12-month choice behind a generic button.
-	IsPrevention bool `json:"is_prevention"`
+	IsPrevention bool   `json:"is_prevention"`
+	SettingsPath string `json:"settings_path,omitempty"`
 
 	InstanceID string `json:"instance_id"`
 	DownloadID string `json:"-"`

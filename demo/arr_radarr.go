@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
 // handleRadarrProxy routes rest (the path after /api/instances/{id}/, e.g.
@@ -37,6 +39,10 @@ func handleRadarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInstanc
 	var gate *DemoUser
 	if !isAdmin {
 		gate = userFrom(r)
+	}
+	if r.Method != http.MethodGet {
+		reqRoutingMu.Lock()
+		defer reqRoutingMu.Unlock()
 	}
 
 	switch r.Method {
@@ -65,14 +71,11 @@ func handleRadarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInstanc
 		case path == "manualimport":
 			arrRServeManualImport(w, r)
 		case path == "qualityprofile":
-			writeJSON(w, http.StatusOK, arrQualityProfilesJSON())
+			writeJSON(w, http.StatusOK, reqProfiles(inst.ServiceType))
 		case path == "tag":
 			writeJSON(w, http.StatusOK, arrRadarrTagsJSON())
 		case path == "rootfolder":
-			writeJSON(w, http.StatusOK, []map[string]any{{
-				"id": 1, "path": "/movies", "accessible": true,
-				"freeSpace": int64(3_500_000_000_000), "unmappedFolders": []map[string]any{},
-			}})
+			writeJSON(w, http.StatusOK, reqRootFolderJSON(inst))
 		default:
 			writeErr(w, http.StatusNotFound, "not found")
 		}
@@ -97,7 +100,7 @@ func handleRadarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInstanc
 		case strings.HasPrefix(path, "queue/"):
 			arrRDeleteQueue(w, strings.TrimPrefix(path, "queue/"), inst)
 		case strings.HasPrefix(path, "movie/"):
-			arrRDeleteMovie(w, strings.TrimPrefix(path, "movie/"))
+			arrRDeleteMovie(w, inst, strings.TrimPrefix(path, "movie/"))
 		default:
 			writeErr(w, http.StatusNotFound, "not found")
 		}
@@ -295,29 +298,13 @@ func arrRServeMovies(w http.ResponseWriter, inst *DemoInstance, gate *DemoUser) 
 	arrMu.Lock()
 	docs := make([]map[string]any, 0, len(arrRMovies))
 	for _, m := range arrRMovies {
-		if !arrInSiblingLibrary(inst, m.TmdbID) || !arrRVisible(gate, m) {
+		if m.InstanceID != inst.ID || !arrRVisible(gate, m) {
 			continue
 		}
 		docs = append(docs, arrRMovieJSON(m))
 	}
 	arrMu.Unlock()
 	writeJSON(w, http.StatusOK, docs)
-}
-
-// arrInSiblingLibrary decides whether a title is in THIS library. The demo
-// runs one fixture set, so a second library of a type would otherwise be an
-// exact copy of the first and the Library chooser would have nothing to say.
-// A non-default sibling therefore holds a stable subset: enough to look like
-// a real second library, and enough for the per-library chips to differ.
-func arrInSiblingLibrary(inst *DemoInstance, id int) bool {
-	if inst == nil || inst.IsDefault {
-		return true
-	}
-	switch inst.ServiceType {
-	case serviceRadarr, serviceSonarr:
-		return id%3 == 0
-	}
-	return true
 }
 
 // arrRMovieInLibraryLocked resolves a movie id within THIS library: nil when
@@ -327,7 +314,15 @@ func arrRMovieInLibraryLocked(inst *DemoInstance, id int) *arrRadarrMovie {
 	m := arrRMovieByIDLocked(id)
 	// A library that does not list a title must not serve it by id either,
 	// or the drill-down contradicts the list it was opened from.
-	if m != nil && !arrInSiblingLibrary(inst, m.TmdbID) {
+	if m != nil && m.InstanceID != inst.ID {
+		return nil
+	}
+	return m
+}
+
+func arrRProxyMovieLocked(r *http.Request, id int) *arrRadarrMovie {
+	m := arrRMovieByIDLocked(id)
+	if m == nil || m.InstanceID != chi.URLParam(r, "instanceID") {
 		return nil
 	}
 	return m
@@ -363,7 +358,7 @@ func arrRServeQueue(w http.ResponseWriter, r *http.Request, gate *DemoUser) {
 	for _, q := range arrRQueue {
 		// A queue row is judged by its embedded movie (the real gate forces
 		// includeMovie=true for exactly this).
-		if gate != nil && !arrRVisible(gate, arrRMovieByIDLocked(q.MovieID)) {
+		if m := arrRProxyMovieLocked(r, q.MovieID); m == nil || !arrRVisible(gate, m) {
 			continue
 		}
 		records = append(records, arrRQueueItemJSON(q))
@@ -380,7 +375,7 @@ func arrRServeQueueDetails(w http.ResponseWriter, r *http.Request, gate *DemoUse
 		if movieID != 0 && q.MovieID != movieID {
 			continue
 		}
-		if gate != nil && !arrRVisible(gate, arrRMovieByIDLocked(q.MovieID)) {
+		if m := arrRProxyMovieLocked(r, q.MovieID); m == nil || !arrRVisible(gate, m) {
 			continue
 		}
 		records = append(records, arrRQueueItemJSON(q))
@@ -397,7 +392,7 @@ func arrRServeHistory(w http.ResponseWriter, r *http.Request, gate *DemoUser) {
 	for _, rec := range sorted {
 		// History rows carry movieId but no embedded movie; judging by the
 		// record is what the real gate gets by forcing includeMovie=true.
-		if gate != nil && !arrRVisible(gate, arrRMovieByIDLocked(rec.MovieID)) {
+		if m := arrRProxyMovieLocked(r, rec.MovieID); m == nil || !arrRVisible(gate, m) {
 			continue
 		}
 		records = append(records, arrRHistoryJSON(rec))
@@ -411,7 +406,7 @@ func arrRServeMovieHistory(w http.ResponseWriter, r *http.Request, gate *DemoUse
 	arrMu.Lock()
 	sorted := arrHistorySorted(arrRHistory)
 	records := make([]map[string]any, 0, 8)
-	if gate == nil || arrRVisible(gate, arrRMovieByIDLocked(movieID)) {
+	if m := arrRProxyMovieLocked(r, movieID); m != nil && arrRVisible(gate, m) {
 		for _, rec := range sorted {
 			if rec.MovieID == movieID {
 				records = append(records, arrRHistoryJSON(rec))
@@ -429,7 +424,7 @@ func arrRServeWanted(w http.ResponseWriter, r *http.Request, gate *DemoUser, cut
 	arrMu.Lock()
 	matched := make([]*arrRadarrMovie, 0, len(arrRMovies))
 	for _, m := range arrRMovies {
-		if !arrRVisible(gate, m) {
+		if m.InstanceID != chi.URLParam(r, "instanceID") || !arrRVisible(gate, m) {
 			continue
 		}
 		if cutoff {
@@ -473,7 +468,7 @@ func arrRServeCalendar(w http.ResponseWriter, r *http.Request, gate *DemoUser) {
 	arrMu.Lock()
 	docs := make([]map[string]any, 0, len(arrRMovies))
 	for _, m := range arrRMovies {
-		if !arrRVisible(gate, m) {
+		if m.InstanceID != chi.URLParam(r, "instanceID") || !arrRVisible(gate, m) {
 			continue
 		}
 		if inWindow(m.InCinemas) || inWindow(m.Digital) || inWindow(m.Physical) {
@@ -490,7 +485,7 @@ func arrRServeCalendar(w http.ResponseWriter, r *http.Request, gate *DemoUser) {
 func arrRServeReleases(w http.ResponseWriter, r *http.Request) {
 	movieID := queryInt(r, "movieId", 0)
 	arrMu.Lock()
-	m := arrRMovieByIDLocked(movieID)
+	m := arrRProxyMovieLocked(r, movieID)
 	var tmdbID int
 	if m != nil {
 		tmdbID = m.TmdbID
@@ -563,7 +558,7 @@ func arrRServeManualImport(w http.ResponseWriter, r *http.Request) {
 	}
 	candidates := make([]map[string]any, 0, 2)
 	if item != nil {
-		if m := arrRMovieByIDLocked(item.MovieID); m != nil {
+		if m := arrRProxyMovieLocked(r, item.MovieID); m != nil {
 			movieDoc := arrRMovieJSON(m)
 			candidates = append(candidates,
 				map[string]any{
@@ -674,10 +669,10 @@ func arrRGrabRelease(w http.ResponseWriter, r *http.Request, inst *DemoInstance)
 	changed := false
 	if parts := strings.Split(body.GUID, "-"); len(parts) == 4 && parts[0] == "demo" && parts[1] == "radarr" {
 		if tmdbID, err := strconv.Atoi(parts[2]); err == nil {
-			changed = arrStartMovieDownload(tmdbID)
+			changed = arrStartMovieDownload(tmdbID, inst.ID, reqFolders(inst)[0], arrDefaultQualityProfileID)
 			if changed {
 				arrMu.Lock()
-				if m := arrRMovieByTmdb[tmdbID]; m != nil {
+				if m := arrRequestMovieLocked(tmdbID, inst.ID); m != nil {
 					mv, ok := findMovie(tmdbID)
 					if ok {
 						arrRHistory = append(arrRHistory, arrNewHistory(&arrHistoryRec{
@@ -718,9 +713,9 @@ func arrRCommand(w http.ResponseWriter, r *http.Request, inst *DemoInstance) {
 	switch name {
 	case "ManualImport":
 		files, _ := body["files"].([]any)
-		changed = arrRApplyManualImport(files)
+		changed = arrRApplyManualImport(files, inst.ID)
 	case "ProcessMonitoredDownloads":
-		changed = arrRProcessMonitored()
+		changed = arrRProcessMonitored(inst.ID)
 	case "MoviesSearch", "RefreshMovie", "RescanMovie":
 		// Accepted no-ops.
 	}
@@ -739,7 +734,7 @@ func arrRCommand(w http.ResponseWriter, r *http.Request, inst *DemoInstance) {
 
 // arrRApplyManualImport imports the ManualImport command's files: each entry
 // with a movieId flips that movie to hasFile and clears its queue item.
-func arrRApplyManualImport(files []any) bool {
+func arrRApplyManualImport(files []any, instanceID string) bool {
 	changed := false
 	arrMu.Lock()
 	for _, f := range files {
@@ -760,7 +755,7 @@ func arrRApplyManualImport(files []any) bool {
 				}
 			}
 		}
-		if movieID == 0 {
+		if m := arrRMovieByIDLocked(movieID); m == nil || m.InstanceID != instanceID {
 			continue
 		}
 		if arrRImportLocked(movieID, downloadID) {
@@ -772,12 +767,12 @@ func arrRApplyManualImport(files []any) bool {
 }
 
 // arrRProcessMonitored imports every import-pending queue item.
-func arrRProcessMonitored() bool {
+func arrRProcessMonitored(instanceID string) bool {
 	changed := false
 	arrMu.Lock()
 	pending := make([]*arrQueueItem, 0, len(arrRQueue))
 	for _, q := range arrRQueue {
-		if q.TrackedDownloadState == "importPending" && q.MovieID != 0 {
+		if m := arrRMovieByIDLocked(q.MovieID); m != nil && m.InstanceID == instanceID && q.TrackedDownloadState == "importPending" {
 			pending = append(pending, q)
 		}
 	}
@@ -843,7 +838,7 @@ func arrRDeleteQueue(w http.ResponseWriter, idStr string, inst *DemoInstance) {
 	kept := arrRQueue[:0]
 	removed := false
 	for _, q := range arrRQueue {
-		if q.ID == id {
+		if m := arrRMovieByIDLocked(q.MovieID); q.ID == id && m != nil && m.InstanceID == inst.ID {
 			removed = true
 			continue
 		}
@@ -859,7 +854,7 @@ func arrRDeleteQueue(w http.ResponseWriter, idStr string, inst *DemoInstance) {
 
 // arrRDeleteMovie removes a movie from the library (deleteFiles /
 // addImportListExclusion flags accepted and ignored).
-func arrRDeleteMovie(w http.ResponseWriter, idStr string) {
+func arrRDeleteMovie(w http.ResponseWriter, inst *DemoInstance, idStr string) {
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "not found")
@@ -868,8 +863,10 @@ func arrRDeleteMovie(w http.ResponseWriter, idStr string) {
 	arrMu.Lock()
 	kept := arrRMovies[:0]
 	for _, m := range arrRMovies {
-		if m.ID == id {
-			delete(arrRMovieByTmdb, m.TmdbID)
+		if m.ID == id && m.InstanceID == inst.ID {
+			if inst.ID == instRadarr {
+				delete(arrRMovieByTmdb, m.TmdbID)
+			}
 			continue
 		}
 		kept = append(kept, m)

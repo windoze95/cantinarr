@@ -145,9 +145,15 @@ func issHandlePutSettings(w http.ResponseWriter, r *http.Request) {
 		ObservationSettleMinutes: issClamp(body.ObservationSettleMinutes, 2, 60),
 	}
 	// The client's model_override_provider is ignored (server-owned binding).
-	// The demo "validates" any non-empty override against the shared provider.
 	if s.ModelOverride != "" {
-		s.ModelOverrideProvider = "anthropic"
+		aiMu.Lock()
+		configured := aiLockedSharedUsable()
+		s.ModelOverrideProvider = aiSharedProvider
+		aiMu.Unlock()
+		if !configured {
+			writeErr(w, http.StatusBadRequest, "configure a shared AI provider before selecting an investigation model")
+			return
+		}
 	}
 
 	issMu.Lock()
@@ -571,6 +577,17 @@ func issDecideApprove(adminID, actionID int, override map[string]any, remember b
 	}
 
 	issue := issIssues[a.IssueID]
+	now := time.Now().UTC()
+	stalledRepair := a.ID == 2
+	var result string
+	if stalledRepair {
+		var ok bool
+		result, ok = issRepairStalledDownload(paramsToRun, now)
+		if !ok {
+			issMu.Unlock()
+			return nil, fmt.Errorf("the stalled queue item or its repair options have changed")
+		}
+	}
 	// A remember-armed rule is created before approving; an undeliverable
 	// remember (no problem label, unusable params) is silently dropped.
 	if remember && issue != nil && issue.ProblemKind != "" {
@@ -579,12 +596,13 @@ func issDecideApprove(adminID, actionID int, override map[string]any, remember b
 		}
 	}
 
-	now := time.Now().UTC()
 	title := ""
 	if issue != nil {
 		title = issue.Title
 	}
-	result := issExecutionResult(a.Kind, paramsToRun, title)
+	if !stalledRepair {
+		result = issExecutionResult(a.Kind, paramsToRun, title)
+	}
 	// The demo's executions are otherwise narrative, but a music search acts
 	// on the fake Lidarr for real: the album gains a healthy queue item, so
 	// the Queue screen shows the grab the approval promised. Runs after the
@@ -617,6 +635,9 @@ func issDecideApprove(adminID, actionID int, override map[string]any, remember b
 			now.Add(time.Second))
 		issue.Status = "resolved"
 		issue.Resolution = issResolutionText(a.Kind)
+		if stalledRepair {
+			issue.Resolution = result
+		}
 		issue.ResolutionKind = "agent_concluded"
 		closed := now
 		issue.ClosedAt = &closed
@@ -632,6 +653,9 @@ func issDecideApprove(adminID, actionID int, override map[string]any, remember b
 
 	if afterExecute != nil {
 		afterExecute()
+	}
+	if stalledRepair {
+		arrEmitQueueChanged(instRadarr, serviceRadarr)
 	}
 	wsToAdmins(evtAgentActionDecided, map[string]any{
 		"issue_id": issueID, "status": "executed", "pending_count": pending,

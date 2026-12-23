@@ -1,25 +1,37 @@
 default_platform(:ios)
 
 platform :ios do
-  desc "Get next build number from TestFlight"
+  desc "Get next build number across all iOS TestFlight versions"
   lane :next_build_number do
-    api_key = app_store_connect_api_key(
+    app_store_connect_api_key(
       key_id: ENV["APP_STORE_CONNECT_KEY_ID"],
       issuer_id: ENV["APP_STORE_CONNECT_ISSUER_ID"],
       key_content: Base64.decode64(ENV["APP_STORE_CONNECT_API_KEY_B64"]),
       is_key_content_base64: false,
+      set_spaceship_token: true,
     )
 
-    version = ENV["APP_VERSION"]
-    current = latest_testflight_build_number(
-      api_key: api_key,
-      app_identifier: "codes.julian.cantinarr",
-      version: version,
-      initial_build_number: 0,
+    app = Spaceship::ConnectAPI::App.find("codes.julian.cantinarr")
+    UI.user_error!("Cantinarr was not found in App Store Connect") unless app
+    # Apple treats 1.0 and 1.0.0 as the same upload train, while an exact
+    # version filter can miss the older spelling. Build.all reads every page
+    # and includes expired, processing, and failed uploads that consumed IDs.
+    builds = Spaceship::ConnectAPI::Build.all(
+      app_id: app.id,
+      platform: "IOS",
+      includes: "preReleaseVersion",
+      limit: 200,
     )
+    numbers = builds.map do |build|
+      number = /\A([0-9]+)(?:\.[0-9]+){0,2}\z/.match(build.version.to_s)
+      UI.user_error!("Unsupported TestFlight build number: #{build.version.inspect}") unless number
+      # A new integer above the leading component also exceeds dotted builds.
+      number[1].to_i
+    end
+    current = numbers.max || 0
     next_build = current + 1
 
-    UI.message("Latest TestFlight build: #{current}, next: #{next_build}")
+    UI.message("Highest iOS TestFlight build: #{current}, next: #{next_build}")
     File.write(ENV['GITHUB_OUTPUT'], "build_number=#{next_build}\n", mode: "a") if ENV['GITHUB_OUTPUT']
   end
 
@@ -40,6 +52,170 @@ platform :ios do
     )
   end
 
+  # Fastlane runs lane Ruby in app/ios/fastlane and actions one level up.
+  private_lane :frozen_screenshot_gallery do
+    require "deliver"
+    require "digest"
+    path = File.expand_path(ENV.fetch("APP_STORE_SCREENSHOTS_PATH", "./fastlane/screenshots"), "..")
+    gallery = File.readlines("screenshot_gallery.txt").map(&:split).group_by(&:shift)
+    counts = { "APP_IPHONE_67" => 10, "APP_IPAD_PRO_3GEN_129" => 10, "APP_IPHONE_DUO" => 2 }
+    unless gallery.transform_values(&:size) == counts
+      UI.user_error!("The reviewed iOS screenshot manifest must contain the en-US 10/10/2 gallery")
+    end
+
+    shots = Deliver::Loader.load_app_screenshots(path, false).group_by { |shot| [shot.language, shot.display_type] }
+    unless shots.size == gallery.size && gallery.keys.all? { |display| shots.key?(["en-US", display]) }
+      UI.user_error!("Local iOS screenshots must contain exactly the reviewed en-US display sets")
+    end
+    expected = gallery.to_h do |display, entries|
+      local = shots.fetch(["en-US", display])
+      unless local.map { |shot| File.basename(shot.path) }.sort == entries.map(&:first).sort
+        UI.user_error!("Local en-US #{display} screenshots must contain all #{entries.size} reviewed filenames exactly once")
+      end
+      checksums = entries.map do |name, dimensions, sha256|
+        shot = local.find { |entry| File.basename(entry.path) == name }
+        bytes = File.binread(shot.path)
+        unless FastImage.size(shot.path)&.join("x") == dimensions && Digest::SHA256.hexdigest(bytes) == sha256
+          UI.user_error!("Local en-US #{display} screenshot #{name} does not match the reviewed dimensions and bytes")
+        end
+        [name, Digest::MD5.hexdigest(bytes)]
+      end
+      [["en-US", display], checksums]
+    end
+    [path, expected]
+  end
+
+  private_lane :read_screenshot_gallery do |options|
+    version = options.fetch(:version)
+    client = Spaceship::ConnectAPI
+    begin
+      pages = lambda do |response, &check|
+        totals = []
+        models = response.all_pages.flat_map do |page|
+          records = page.body&.fetch("data", nil)
+          raise "Missing collection" unless records.is_a?(Array)
+          paging = page.body.dig("meta", "paging")
+          totals << paging["total"] if paging&.key?("total")
+          records.each(&check) if check
+          page.to_models
+        end
+        raise "Incomplete collection" unless totals.all? { |total| total == models.size }
+        models
+      end
+      localizations = pages.call(client.get_app_store_version_localizations(app_store_version_id: version.id))
+      unless localizations.all? { |entry| !entry.locale.to_s.empty? } && localizations.map(&:locale).uniq.size == localizations.size
+        raise "Invalid localizations"
+      end
+      localizations.flat_map do |entry|
+        response = client.get_app_screenshot_sets(app_store_version_localization_id: entry.id, includes: "appScreenshots")
+        sets = pages.call(response) do |record|
+          relationship = record.dig("relationships", "appScreenshots")
+          linkage = relationship&.fetch("data", nil)
+          total = relationship&.dig("meta", "paging", "total")
+          unless linkage.is_a?(Array) && !relationship.dig("links", "next") && (total.nil? || total == linkage.size)
+            raise "Incomplete screenshot relationship"
+          end
+        end
+        sets.map do |set|
+          # Spaceship inflates appScreenshots in relationship linkage order.
+          # Unresolved included records become nil entries, not omissions.
+          shots = set.app_screenshots
+          unless !set.screenshot_display_type.to_s.empty? && shots.is_a?(Array) &&
+                 shots.all? { |shot| shot.is_a?(Spaceship::ConnectAPI::AppScreenshot) && !shot.id.to_s.empty? } &&
+                 shots.map(&:id).uniq.size == shots.size
+            raise "Invalid screenshot relationship"
+          end
+          [[entry.locale, set.screenshot_display_type], shots]
+        end
+      end
+    rescue StandardError
+      UI.user_error!("Could not read the complete iOS screenshot gallery for #{version.version_string.to_s.dump}")
+    end
+  end
+
+  private_lane :check_screenshot_gallery do |options|
+    selected = ENV["APP_VERSION"].to_s
+    UI.user_error!("APP_VERSION must identify the selected iOS version") unless selected.match?(/\A[0-9]+(?:\.[0-9]+){1,2}\z/)
+    app = Spaceship::ConnectAPI::App.find("codes.julian.cantinarr")
+    UI.user_error!("Cantinarr was not found in App Store Connect") unless app
+    version = app.get_edit_app_store_version(platform: "IOS")
+    if options[:readback]
+      unless version && version.version_string == selected
+        UI.user_error!("App Store Connect does not have the selected editable iOS version #{selected}")
+      end
+    else
+      # deliver renames the current editable version, or creates one that can
+      # inherit the live gallery. It deletes sets in uploaded locales and sorts
+      # sets across all locales, so check the gallery it will start from.
+      version ||= app.get_live_app_store_version(platform: "IOS")
+    end
+
+    if version
+      expected = options.fetch(:expected)
+      gallery = {}
+      read_screenshot_gallery(version: version).each do |key, shots|
+        if !expected.key?(key) || gallery.key?(key)
+          locale, display = key.map(&:dump)
+          UI.user_error!("Unexpected or duplicate iOS screenshot set: version=#{version.version_string.to_s.dump} locale=#{locale} display=#{display} count=#{shots.size}")
+        end
+        gallery[key] = shots
+      end
+
+      if options[:readback]
+        matches = expected.map do |(locale, display), ordered|
+          shots = gallery.fetch([locale, display], [])
+          names = shots.map { |shot| shot.file_name.to_s }
+          order_matches = names == ordered.map(&:first)
+          checksums_match = shots.size == ordered.size && shots.zip(ordered).all? do |shot, (_, checksum)|
+            checksum.casecmp?(shot.source_file_checksum.to_s)
+          end
+          complete = shots.size == ordered.size && shots.all?(&:complete?)
+          UI.message("iOS screenshots: version=#{selected} locale=#{locale} display=#{display} count=#{shots.size}/#{ordered.size} order=#{names.map(&:dump).join(',')} checksum_match=#{checksums_match} complete=#{complete}")
+          order_matches && checksums_match && complete
+        end
+        UI.user_error!("App Store Connect screenshots do not match the frozen iOS gallery for #{selected}") unless matches.all?
+      end
+    end
+  end
+
+  private_lane :check_production_notes do |options|
+    version = ENV["APP_VERSION"].to_s
+    UI.user_error!("APP_VERSION must identify the selected iOS release") unless version.match?(/\A[0-9]+\.[0-9]+\.[0-9]+\z/)
+    metadata = File.expand_path(ENV.fetch("APP_STORE_METADATA_PATH", "./fastlane/metadata"), "..")
+    path = File.join(metadata, "en-US", "release_notes.txt")
+    UI.user_error!("Missing public iOS release notes: #{path}") unless File.file?(path)
+
+    local = File.read(path, encoding: "UTF-8").gsub("\r\n", "\n").strip
+    heading, body = local.split("\n", 2)
+    unless heading == "Cantinarr #{version}" && !body.to_s.strip.empty? && local.length <= 4000
+      UI.user_error!("Public iOS release notes must start with Cantinarr #{version}, describe this release, and be at most 4000 characters")
+    end
+
+    app = Spaceship::ConnectAPI::App.find("codes.julian.cantinarr")
+    UI.user_error!("Cantinarr was not found in App Store Connect") unless app
+    live = app.get_live_app_store_version(platform: "IOS")
+    if live
+      UI.user_error!("Cantinarr #{version} is already live") if live.version_string == version
+      previous = live.get_app_store_version_localizations.find { |entry| entry.locale == "en-US" }
+      previous_body = previous&.whats_new.to_s.strip.sub(/\ACantinarr [0-9]+(?:\.[0-9]+){1,2} *\r?\n/, "")
+      if previous_body.split.join(" ") == body.split.join(" ")
+        UI.user_error!("Public iOS release notes repeat the live version's notes; write the changes for Cantinarr #{version}")
+      end
+    end
+
+    if options[:readback]
+      editable = app.get_edit_app_store_version(platform: "IOS")
+      unless editable && editable.version_string == version
+        UI.user_error!("App Store Connect does not have the selected editable iOS version #{version}")
+      end
+      uploaded = editable.get_app_store_version_localizations.find { |entry| entry.locale == "en-US" }
+      unless uploaded&.whats_new.to_s.gsub("\r\n", "\n").strip == local
+        UI.user_error!("App Store Connect What's New does not match the frozen en-US notes for Cantinarr #{version}; not submitting")
+      end
+      UI.message("Verified App Store Connect What's New for Cantinarr #{version}")
+    end
+  end
+
   desc "Push App Store metadata + screenshots (no binary)"
   lane :metadata do
     api_key = app_store_connect_api_key(
@@ -47,7 +223,11 @@ platform :ios do
       issuer_id: ENV["APP_STORE_CONNECT_ISSUER_ID"],
       key_content: Base64.decode64(ENV["APP_STORE_CONNECT_API_KEY_B64"]),
       is_key_content_base64: false,
+      set_spaceship_token: true,
     )
+
+    check_production_notes if ENV["APP_STORE_PRODUCTION_SUBMISSION"] == "true"
+    screenshots_path, expected_gallery = frozen_screenshot_gallery
 
     # deliver unconditionally fetches the App Store review-detail record while
     # syncing metadata, and an app that has never had a review contact set has
@@ -103,28 +283,29 @@ platform :ios do
     # The ASC API intermittently returns empty bodies that spaceship surfaces
     # as "No data". Everything deliver does here is an idempotent PATCH/upload,
     # so retrying the whole call is safe.
-    attempts = 0
-    begin
-      attempts += 1
-      deliver(
-        api_key: api_key,
-        app_identifier: "codes.julian.cantinarr",
-        app_version: ENV["APP_VERSION"],
-        metadata_path: ENV["APP_STORE_METADATA_PATH"] || "./fastlane/metadata",
-        screenshots_path: ENV["APP_STORE_SCREENSHOTS_PATH"] || "./fastlane/screenshots",
-        skip_binary_upload: true,
-        overwrite_screenshots: true,
-        run_precheck_before_submit: false,
-        force: true,
-      )
-    rescue => e
-      if attempts < 3
-        UI.important("deliver attempt #{attempts} failed (#{e.message.to_s.lines.first&.strip}); retrying in 30s")
+    1.upto(3) do |attempt|
+      check_screenshot_gallery(expected: expected_gallery)
+      begin
+        deliver(
+          api_key: api_key,
+          app_identifier: "codes.julian.cantinarr",
+          app_version: ENV["APP_VERSION"],
+          metadata_path: ENV["APP_STORE_METADATA_PATH"] || "./fastlane/metadata",
+          screenshots_path: screenshots_path,
+          skip_binary_upload: true,
+          overwrite_screenshots: true,
+          run_precheck_before_submit: false,
+          force: true,
+        )
+        break
+      rescue => e
+        raise if attempt == 3
+
+        UI.important("deliver attempt #{attempt} failed (#{e.message.to_s.lines.first&.strip}); retrying in 30s")
         sleep 30
-        retry
       end
-      raise
     end
+    check_screenshot_gallery(expected: expected_gallery, readback: true)
   end
 
   desc "Submit the recorded APP_VERSION and APP_BUILD_NUMBER for App Store review"
@@ -134,11 +315,16 @@ platform :ios do
       issuer_id: ENV["APP_STORE_CONNECT_ISSUER_ID"],
       key_content: Base64.decode64(ENV["APP_STORE_CONNECT_API_KEY_B64"]),
       is_key_content_base64: false,
+      set_spaceship_token: true,
     )
 
     version = ENV["APP_VERSION"]
     build = ENV["APP_BUILD_NUMBER"].to_s
     UI.user_error!("APP_BUILD_NUMBER must identify the exact tested build") unless build.match?(/\A[1-9][0-9]*\z/)
+
+    check_production_notes(readback: true)
+    _, expected_gallery = frozen_screenshot_gallery
+    check_screenshot_gallery(expected: expected_gallery, readback: true)
 
     deliver(
       api_key: api_key,
@@ -149,6 +335,7 @@ platform :ios do
       automatic_release: false,
       phased_release: true,
       skip_binary_upload: true,
+      skip_app_version_update: true,
       skip_metadata: true,
       skip_screenshots: true,
       run_precheck_before_submit: false,

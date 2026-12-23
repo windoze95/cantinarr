@@ -1,3 +1,4 @@
+import 'package:cantinarr/l10n/l10n.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -6,8 +7,9 @@ import 'package:url_launcher/url_launcher.dart';
 import '../theme/app_theme.dart';
 import 'app_sheet.dart';
 
-const _iosBetaUrl = 'https://testflight.apple.com/join/bCPDwCsD';
-const _androidBetaUrl = 'https://cantinarr.com/#android-beta';
+const _iosStoreUrl = 'https://apps.apple.com/app/id6744379934';
+const _androidStoreUrl =
+    'https://play.google.com/store/apps/details?id=codes.julian.cantinarr';
 
 const _promptShownKey = 'phone_apps_prompt_shown';
 
@@ -40,7 +42,7 @@ class PhoneAppsSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const AppSheet(
+    return AppSheet(
       padding: EdgeInsets.fromLTRB(
         AppTheme.spaceXl,
         0,
@@ -53,7 +55,7 @@ class PhoneAppsSheet extends StatelessWidget {
           Icon(Icons.smartphone, color: AppTheme.accent, size: 36),
           SizedBox(height: AppTheme.spaceMd),
           Text(
-            'Get the Cantinarr app',
+            context.l10n.commonGetApp,
             style: TextStyle(
               color: AppTheme.textPrimary,
               fontSize: 20,
@@ -62,8 +64,7 @@ class PhoneAppsSheet extends StatelessWidget {
           ),
           SizedBox(height: AppTheme.spaceXs),
           Text(
-            'Browse and request from your phone, and get a push notification '
-            'the moment something is ready.',
+            context.l10n.commonPhoneAppExplanation,
             textAlign: TextAlign.center,
             style: TextStyle(color: AppTheme.textSecondary, fontSize: 14),
           ),
@@ -71,15 +72,15 @@ class PhoneAppsSheet extends StatelessWidget {
           _AppLinkTile(
             icon: Icons.phone_iphone,
             title: 'iPhone',
-            subtitle: 'Join the beta on TestFlight',
-            url: _iosBetaUrl,
+            subtitle: context.l10n.commonAppStore,
+            url: _iosStoreUrl,
           ),
           SizedBox(height: AppTheme.spaceSm),
           _AppLinkTile(
             icon: Icons.android,
             title: 'Android',
-            subtitle: 'Join the beta at cantinarr.com',
-            url: _androidBetaUrl,
+            subtitle: context.l10n.commonGooglePlay,
+            url: _androidStoreUrl,
           ),
         ],
       ),

@@ -35,6 +35,7 @@ var (
 var bookRecentSeedOnce sync.Once
 
 type bookRecentItem struct {
+	EditionID  int
 	BookID     int
 	ForeignID  string
 	Title      string
@@ -44,6 +45,8 @@ type bookRecentItem struct {
 }
 
 func registerBooks(r chi.Router) {
+	r.Get("/requests/book-narrations", demoNarrationsHandler)
+	r.Post("/requests/book-narrations", demoNarrationsHandler)
 	r.Get("/requests/book-status", bookStatusHandler)
 	r.Get("/requests/book-library", bookLibraryHandler)
 	r.Get("/requests/book-recent", bookRecentHandler)
@@ -218,17 +221,32 @@ func bookStatusHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	instanceID := strings.TrimSpace(r.URL.Query().Get("instance_id"))
-	if instanceID != "" {
-		if _, errStatus, errMsg := bookResolveInstance(u, instanceID); errStatus != 0 {
+	inst, errStatus, errMsg := bookResolveInstance(u, instanceID)
+	if inst == nil {
+		if instanceID != "" {
 			writeErr(w, errStatus, errMsg)
 			return
 		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": statusUnavailable})
+		return
 	}
 	book, found := bookByForeignID(foreignID)
-	formats, waits := bookFormatStatusesFor(u, book, found, foreignID, instanceID)
+	canonical := foreignID
+	if found {
+		canonical = book.ForeignID
+	}
+	formats, waits := bookFormatStatusesFor(u, book, found && inst.ID == instChaptarr, canonical, inst.ID)
 	resp := map[string]any{
 		"status":   bookCollapse(formats),
 		"progress": 0,
+	}
+	if found && inst.ID == instChaptarr {
+		if canonical != foreignID {
+			resp["canonical_foreign_id"] = canonical
+		}
+		if canonical == demoNarrationWork && userAssignedInstance(u, inst.ID) && demoNarrationSourceExists() {
+			resp["narration_book_id"] = demoNarrationSource
+		}
 	}
 	if len(formats) > 0 {
 		resp["book_formats"] = formats
@@ -257,10 +275,10 @@ func bookFormatStatusesFor(u *DemoUser, book *DemoBook, found bool, foreignID, i
 	reqMu.Lock()
 	for i := len(reqLog) - 1; i >= 0; i-- {
 		row := reqLog[i]
-		if row.MediaType != mediaTypeBook || row.ForeignID != foreignID {
+		if row.MediaType != mediaTypeBook || row.ForeignID != foreignID || row.Narration != nil {
 			continue
 		}
-		if instanceID != "" && row.InstanceID != "" && row.InstanceID != instanceID {
+		if row.InstanceID != instanceID {
 			continue
 		}
 		// The caller's own rows, plus ANYONE's pending rows.
@@ -316,14 +334,11 @@ func bookFormatStatusesFor(u *DemoUser, book *DemoBook, found bool, foreignID, i
 
 func bookLibraryHandler(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
-	instanceID := strings.TrimSpace(r.URL.Query().Get("instance_id"))
-	if instanceID != "" {
-		if _, errStatus, errMsg := bookResolveInstance(u, instanceID); errStatus != 0 {
-			writeErr(w, errStatus, errMsg)
+	if ok, status, msg := bookBrowseResolve(u, r); !ok {
+		if status != 0 {
+			writeErr(w, status, msg)
 			return
 		}
-	} else if u.Role != roleAdmin && effectiveInstanceFor(u, serviceChaptarr) == nil {
-		// No Chaptarr access: an empty digest, NOT an error.
 		writeJSON(w, http.StatusOK, map[string]any{"titles": []map[string]any{}})
 		return
 	}
@@ -381,13 +396,11 @@ func bookOwnershipJSON(rec *DemoBookFormat) map[string]any {
 
 func bookRecentHandler(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
-	instanceID := strings.TrimSpace(r.URL.Query().Get("instance_id"))
-	if instanceID != "" {
-		if _, errStatus, errMsg := bookResolveInstance(u, instanceID); errStatus != 0 {
-			writeErr(w, errStatus, errMsg)
+	if ok, status, msg := bookBrowseResolve(u, r); !ok {
+		if status != 0 {
+			writeErr(w, status, msg)
 			return
 		}
-	} else if u.Role != roleAdmin && effectiveInstanceFor(u, serviceChaptarr) == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{}})
 		return
 	}
@@ -415,14 +428,18 @@ func bookRecentHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(items))
 	for _, it := range items {
-		out = append(out, map[string]any{
+		row := map[string]any{
 			"book_id":         it.BookID,
 			"foreign_book_id": it.ForeignID,
 			"title":           it.Title,
 			"format":          it.Format,
 			"cover":           it.Cover,
 			"imported_at":     it.ImportedAt,
-		})
+		}
+		if it.EditionID > 0 {
+			row["edition_id"] = it.EditionID
+		}
+		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
@@ -538,7 +555,7 @@ func bookRefreshLogRows(foreignID string) {
 	reqMu.Lock()
 	defer reqMu.Unlock()
 	for _, row := range reqLog {
-		if row.MediaType != mediaTypeBook || row.ForeignID != foreignID {
+		if row.MediaType != mediaTypeBook || row.ForeignID != foreignID || row.Narration != nil {
 			continue
 		}
 		if row.Status == statusPending || row.Status == statusDenied {
@@ -593,13 +610,14 @@ const bookSeriesCoverDepth = 3
 // library was searched and came up empty.
 func bookBrowseResolve(u *DemoUser, r *http.Request) (ok bool, status int, msg string) {
 	instanceID := strings.TrimSpace(r.URL.Query().Get("instance_id"))
-	if instanceID != "" {
-		if _, errStatus, errMsg := bookResolveInstance(u, instanceID); errStatus != 0 {
+	inst, errStatus, errMsg := bookResolveInstance(u, instanceID)
+	if inst == nil {
+		if instanceID != "" {
 			return false, errStatus, errMsg
 		}
-		return true, 0, ""
+		return false, 0, ""
 	}
-	if u.Role != roleAdmin && effectiveInstanceFor(u, serviceChaptarr) == nil {
+	if inst.ID != instChaptarr {
 		return false, 0, ""
 	}
 	return true, 0, ""
@@ -917,11 +935,16 @@ func bookSeriesDetailHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name required")
 		return
 	}
-	if ok, status, msg := bookBrowseResolve(u, r); !ok {
-		if status == 0 {
+	inst, status, msg := bookResolveInstance(u, strings.TrimSpace(r.URL.Query().Get("instance_id")))
+	if inst == nil {
+		if status == http.StatusInternalServerError {
 			status, msg = http.StatusForbidden, "chaptarr instance is not available to you"
 		}
 		writeErr(w, status, msg)
+		return
+	}
+	if inst.ID != instChaptarr {
+		writeErr(w, http.StatusNotFound, "series is not in this book library")
 		return
 	}
 	view, found := chapLibrarySeriesByName(name)

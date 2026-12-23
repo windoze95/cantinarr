@@ -9,6 +9,14 @@ class NotificationPrefsService {
 
   NotificationPrefsService({required Dio backendDio}) : _dio = backendDio;
 
+  Future<Map<String, dynamic>> getUnifiedPush() async =>
+      (await _dio.get<Map<String, dynamic>>(
+              '/api/admin/push-notifications/unifiedpush'))
+          .data!;
+  Future<void> saveUnifiedPush(Map<String, dynamic> config) async {
+    await _dio.put('/api/admin/push-notifications/unifiedpush', data: config);
+  }
+
   Future<PushNotificationPolicy> getServerPolicy() async =>
       PushNotificationPolicy.fromJson(
           (await _dio.get('/api/admin/push-notifications')).data

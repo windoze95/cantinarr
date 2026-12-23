@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 import '../../discover/data/tmdb_models.dart';
 import 'book_ownership.dart';
+import 'request_destination.dart';
 import 'tv_match_service.dart';
 
 /// Status of a media request from the user's perspective.
@@ -192,6 +193,7 @@ Map<BookRequestFormat, BookFormatWait> _parseFormatWaits(Object? raw) {
 /// A null result means the status could not be checked; it must never be treated
 /// as "not requested" because doing so could create a duplicate request.
 class BookRequestStatusDetail {
+  final int? narrationBookId;
   final RequestStatus status;
   final Map<BookRequestFormat, RequestStatus> formats;
 
@@ -211,6 +213,7 @@ class BookRequestStatusDetail {
   final String? canonicalForeignId;
 
   const BookRequestStatusDetail({
+    this.narrationBookId,
     this.status = RequestStatus.unavailable,
     this.formats = const {},
     this.formatWaits = const {},
@@ -326,6 +329,21 @@ class BookRequestStatusDetail {
     if (format == BookRequestFormat.both) return 'Already covered';
     return statusFor(format)?.label;
   }
+}
+
+class BookNarration {
+  final String? key;
+  final String label;
+  final String status;
+  final Map<String, dynamic>? receipt;
+
+  const BookNarration(this.key, this.label, this.status, this.receipt);
+
+  factory BookNarration.fromJson(Map<String, dynamic> json) => BookNarration(
+      json['key'] as String?,
+      json['label'] as String,
+      json['status'] as String,
+      json['receipt'] as Map<String, dynamic>?);
 }
 
 class RequestSubmissionException implements Exception {
@@ -593,6 +611,53 @@ class RequestSeasonStatus {
   String get episodesLabel => '$episodeFileCount/$episodeCount';
 }
 
+/// Readable files across the authorized playback services and selected library.
+/// Acquisition status stays separate so an accessible copy never hides a
+/// pending request for a copy in another library.
+class MediaAvailability {
+  final RequestStatus status;
+  final bool isKnown;
+  final bool is4K;
+  final List<RequestSeasonStatus> seasons;
+  final List<MediaAvailabilitySource> sources;
+  final String? unknownReason;
+  const MediaAvailability({required this.status, this.isKnown = true,
+    this.is4K = false, this.seasons = const [], this.sources = const [], this.unknownReason});
+  bool get hasFiles => status == RequestStatus.available || status == RequestStatus.partial;
+  factory MediaAvailability.fromJson(Map<String, dynamic> json) => MediaAvailability(
+    status: RequestStatus.values.firstWhere((s) => s.name == json['status'], orElse: () => RequestStatus.unavailable),
+    isKnown: json['status_known'] != false, is4K: json['is_4k'] == true,
+    seasons: [for (final row in (json['seasons'] as List?) ?? const []) RequestSeasonStatus.fromJson(Map<String, dynamic>.from(row as Map))],
+    sources: [for (final row in (json['sources'] as List?) ?? const []) MediaAvailabilitySource.fromJson(Map<String, dynamic>.from(row as Map))],
+    unknownReason: json['status_unknown_reason'] as String?,
+  );
+}
+
+class MediaAvailabilitySource {
+  final String instanceId, name, serviceType, state, accessMode;
+  final bool is4K;
+  const MediaAvailabilitySource({required this.instanceId, required this.name,
+    required this.serviceType, required this.state, required this.accessMode, this.is4K = false});
+  factory MediaAvailabilitySource.fromJson(Map<String, dynamic> json) => MediaAvailabilitySource(
+    instanceId: json['instance_id'] as String? ?? '', name: json['name'] as String? ?? '',
+    serviceType: json['service_type'] as String? ?? '', state: json['state'] as String? ?? '',
+    accessMode: json['access_mode'] as String? ?? '', is4K: json['is_4k'] == true);
+}
+
+class MediaFollowing {
+  final int requestId;
+  final String state, message;
+  final List<int> seasons;
+  final bool canStop;
+  const MediaFollowing({required this.requestId, required this.state,
+    this.message = '', this.seasons = const [], this.canStop = false});
+  factory MediaFollowing.fromJson(Map<String, dynamic> json) => MediaFollowing(
+    requestId: (json['request_id'] as num?)?.toInt() ?? 0,
+    state: json['state'] as String? ?? '', message: json['message'] as String? ?? '',
+    seasons: [for (final n in (json['source_seasons'] as List?) ?? const []) (n as num).toInt()],
+    canStop: json['can_stop'] == true);
+}
+
 /// A movie's theatrical and digital release dates, mirroring the backend
 /// `StatusResponse.releases` payload. Only movies already in the library carry
 /// them; everything else is [none].
@@ -638,6 +703,8 @@ DateTime? _parseCalendarDate(String? value) {
 /// granted library's own status so the screen can show one chip per library.
 class RequestStatusDetail {
   final bool isKnown;
+  final MediaAvailability? availability;
+  final List<MediaFollowing> following;
   final TVMatch? match;
   final String? statusMessage;
   final List<String> deliveryMessages;
@@ -653,6 +720,8 @@ class RequestStatusDetail {
 
   const RequestStatusDetail({
     this.isKnown = true,
+    this.availability,
+    this.following = const [],
     this.match,
     this.statusMessage,
     this.deliveryMessages = const [],
@@ -686,6 +755,8 @@ class RequestStatusDetail {
       }
     }
     return RequestStatusDetail(
+      availability: json['availability'] is Map ? MediaAvailability.fromJson(Map<String, dynamic>.from(json['availability'] as Map)) : null,
+      following: [for (final row in (json['following'] as List?) ?? const []) MediaFollowing.fromJson(Map<String, dynamic>.from(row as Map))],
       isKnown: json['status_known'] != false,
       match: json['match'] is Map<String, dynamic>
           ? TVMatch.fromJson(json['match'] as Map<String, dynamic>) : null,
@@ -730,20 +801,41 @@ class RequestOptions {
   final bool canChooseQuality;
   final String defaultSeasonScope;
   final List<QualityProfileOption> qualityProfiles;
+  final bool tvProfileRestricted;
+  final DestinationOptions? destinations;
 
   const RequestOptions({
     required this.canChooseSeason,
     required this.canChooseQuality,
     required this.defaultSeasonScope,
     required this.qualityProfiles,
+    this.tvProfileRestricted = false,
+    this.destinations,
   });
 
   bool get hasChoices =>
-      canChooseSeason || (canChooseQuality && qualityProfiles.isNotEmpty);
+      canChooseSeason ||
+      (canChooseQuality && qualityProfiles.isNotEmpty) ||
+      (destinations?.canChoose == true && destinations!.choices.isNotEmpty);
+
+  DestinationSelection? get automaticDestination {
+    final destination = destinations;
+    if (destination?.existingTitleRevision case final revision?) {
+      return DestinationSelection.existingTitle(revision);
+    }
+    final revision = destination?.revision;
+    return destination?.applicable == true && revision != null
+        ? DestinationSelection(revision)
+        : null;
+  }
 
   factory RequestOptions.fromJson(Map<String, dynamic> json) => RequestOptions(
         canChooseSeason: json['can_choose_season'] as bool? ?? false,
         canChooseQuality: json['can_choose_quality'] as bool? ?? false,
+        tvProfileRestricted: json['tv_profile_restricted'] == true,
+        destinations: json['request_destinations'] == true
+            ? DestinationOptions.fromJson(json)
+            : null,
         defaultSeasonScope:
             json['default_season_scope'] as String? ?? SeasonScope.all,
         qualityProfiles: ((json['quality_profiles'] as List?) ?? const [])
@@ -764,6 +856,7 @@ class RequestService {
   final Dio _backendDio;
   String? lastRequestError;
   bool lastRequestQuotaExceeded = false;
+  String? lastDestinationError;
 
   RequestService({required Dio backendDio}) : _backendDio = backendDio;
 
@@ -806,21 +899,32 @@ class RequestService {
   /// Fetch the option set the current user may choose for [mediaType]. An
   /// [instanceId] scopes the quality profiles to that library (profiles live
   /// inside an instance, so a sibling's ids would be meaningless). Returns
-  /// null on error (the caller then submits with no options).
+  /// null on error. Title-specific callers require a verified option set.
   Future<RequestOptions?> fetchOptions(
     MediaType mediaType, {
     String? instanceId,
+    int? tmdbId,
   }) async {
     try {
       final resp = await _backendDio.get(
         '/api/requests/options',
         queryParameters: {
           'media_type': mediaType.name,
+          if (tmdbId != null) 'tmdb_id': tmdbId,
           if (instanceId != null && instanceId.isNotEmpty)
             'instance_id': instanceId,
         },
       );
-      return RequestOptions.fromJson(resp.data as Map<String, dynamic>);
+      final options = RequestOptions.fromJson(resp.data as Map<String, dynamic>);
+      if (tmdbId != null) {
+        final destination = options.destinations;
+        if (destination == null ||
+            destination.instanceId != instanceId ||
+            (destination.applicable && destination.revision == null)) {
+          return null;
+        }
+      }
+      return options;
     } catch (_) {
       return null;
     }
@@ -838,14 +942,19 @@ class RequestService {
     String? seasonScope,
     List<int>? seasons,
     int? qualityProfileId,
-    String? instanceId,
+  String? instanceId,
+    String? requestMode,
+    DestinationSelection? destination,
   }) async {
     lastRequestError = null;
+    lastDestinationError = null;
     lastRequestQuotaExceeded = false;
     try {
       final body = <String, dynamic>{
         'tmdb_id': tmdbId,
         'media_type': mediaType.name,
+        if (requestMode != null) 'request_mode': requestMode,
+        if (destination != null) ...destination.toJson(),
       };
       if (title != null) body['title'] = title;
       if (tvdbId != null && tvdbId != 0) body['tvdb_id'] = tvdbId;
@@ -872,11 +981,16 @@ class RequestService {
         orElse: () => RequestStatus.requested,
       );
     } catch (error) {
+      lastDestinationError = destinationErrorCode(error);
       final quota = requestQuotaError(error);
       lastRequestQuotaExceeded = quota != null;
       lastRequestError = quota ?? tvMatchError(error);
       return null;
     }
+  }
+
+  Future<void> stopFollowing(int requestId) async {
+    await _backendDio.post('/api/requests/$requestId/follow/stop');
   }
 
   /// Check the current user's request state for a book, keyed by the Chaptarr/
@@ -968,6 +1082,7 @@ class RequestService {
           ? rawCanonical.trim()
           : null;
       return BookRequestStatusDetail(
+        narrationBookId: data['narration_book_id'] as int?,
         status: status ?? RequestStatus.unavailable,
         formats: formats,
         formatWaits: _parseFormatWaits(data['book_format_waits']),
@@ -995,6 +1110,47 @@ class RequestService {
       return data['success'] == true ? data : null;
     } catch (_) {
       return null;
+    }
+  }
+
+  Future<List<BookNarration>> bookNarrations(
+      String instance, String work, int book) async {
+    try {
+      final response = await _backendDio.get('/api/requests/book-narrations',
+          queryParameters: {
+            'instance_id': instance,
+            'foreign_id': work,
+            'book_id': book
+          });
+      return (response.data['choices'] as List)
+          .map((choice) =>
+              BookNarration.fromJson(choice as Map<String, dynamic>))
+          .toList();
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 409 || e.response?.statusCode == 404)
+        return [];
+      throw RequestSubmissionException(_requestErrorMessage(e));
+    }
+  }
+
+  Future<void> requestNarration(
+      String instance, String work, int book, String key) async {
+    try {
+      await _backendDio.post('/api/requests/book-narrations', data: {
+        'instance_id': instance,
+        'foreign_id': work,
+        'book_id': book,
+        'key': key
+      });
+    } on DioException catch (e) {
+      final quota = requestQuotaError(e);
+      final message = switch (e.response?.statusCode) {
+        403 => 'Access to this library changed. Choose an assigned library.',
+        409 => 'This recording changed. Check the choices and select it again.',
+        _ =>
+          'Could not confirm this recording request. Check its saved status before trying again.',
+      };
+      throw RequestSubmissionException(quota ?? message);
     }
   }
 

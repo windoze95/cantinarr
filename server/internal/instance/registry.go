@@ -203,6 +203,27 @@ func (r *Registry) GetRadarrClient(instanceID string) (*radarr.Client, error) {
 	return client, nil
 }
 
+// FreshRadarrClient reads the connection directly from the store. Destination
+// checks bracket this read with the persisted generation, independent of cache
+// invalidation timing on instance edits.
+func (r *Registry) FreshRadarrClient(instanceID string) (*radarr.Client, error) {
+	inst, err := r.getInstanceOfType(instanceID, "radarr")
+	if err != nil {
+		return nil, err
+	}
+	return radarr.NewClient(inst.URL, inst.APIKey), nil
+}
+
+// FreshSonarrClient pairs a store read with the caller's destination-generation
+// guard, independently of when connection edits invalidate the client cache.
+func (r *Registry) FreshSonarrClient(instanceID string) (*sonarr.Client, error) {
+	inst, err := r.getInstanceOfType(instanceID, "sonarr")
+	if err != nil {
+		return nil, err
+	}
+	return sonarr.NewClient(inst.URL, inst.APIKey), nil
+}
+
 // GetSonarrClient returns a cached or new Sonarr client for the given instance ID.
 func (r *Registry) GetSonarrClient(instanceID string) (*sonarr.Client, error) {
 	r.mu.RLock()
@@ -629,6 +650,10 @@ func (r *Registry) GetDefaultLidarrClient() (*lidarr.Client, string, error) {
 // services that need the id without constructing a client.
 func (r *Registry) EffectiveDefaultInstanceID(userID int64, serviceType string) (string, error) {
 	return r.store.EffectiveDefaultInstanceID(userID, serviceType)
+}
+
+func (r *Registry) AssignedDefaultInstanceID(userID int64, serviceType string) (string, error) {
+	return r.store.AssignedDefaultInstanceID(userID, serviceType)
 }
 
 // VisibleInstanceIDs exposes explicit assignments in configured order for

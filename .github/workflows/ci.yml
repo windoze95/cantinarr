@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.23.4'
           cache: npm
           cache-dependency-path: docs-site/package-lock.json
       - uses: actions/setup-python@v5
@@ -67,6 +67,7 @@ jobs:
   go:
     name: Go
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: server
@@ -88,26 +89,26 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/codex-app-server-x86_64-unknown-linux-musl.tar.gz
-          key: codex-app-server-linux-amd64-0.144.3-6fa4467489ac5a0a
+          key: codex-app-server-linux-amd64-0.162.0-629ef675191921f6
 
       - name: Download pinned Codex app-server
         if: steps.codex-cache.outputs.cache-hit != 'true'
         run: |
           archive="$RUNNER_TEMP/codex-app-server-x86_64-unknown-linux-musl.tar.gz"
           curl --fail --location --retry 3 \
-            https://github.com/openai/codex/releases/download/rust-v0.144.3/codex-app-server-x86_64-unknown-linux-musl.tar.gz \
+            https://github.com/openai/codex/releases/download/rust-v0.162.0/codex-app-server-x86_64-unknown-linux-musl.tar.gz \
             --output "$archive"
 
       - name: Verify and enable real Codex protocol smoke
         run: |
           archive="$RUNNER_TEMP/codex-app-server-x86_64-unknown-linux-musl.tar.gz"
-          echo "6fa4467489ac5a0ae5bf0057d39f6d14a7f50f5fa70b8a10933888d92d1b75ab  $archive" | sha256sum -c -
+          echo "629ef675191921f687ed1e016ba6d3dfc8c171c62fa506e3082a9db32817dc3e  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           install -m 0755 "$RUNNER_TEMP/codex-app-server-x86_64-unknown-linux-musl" "$RUNNER_TEMP/codex-app-server"
           echo "CANTINARR_CODEX_APP_SERVER_SMOKE_BINARY=$RUNNER_TEMP/codex-app-server" >> "$GITHUB_ENV"
 
       - name: Test
-        run: go test -race ./...
+        run: go test -timeout=15m -race ./...
 
       - name: Build
         run: CGO_ENABLED=0 go build -o cantinarr ./cmd/server
@@ -119,7 +120,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          # Match the Python version provided by the Alpine 3.24 runtime.
+          python-version: '3.14'
           cache: pip
           cache-dependency-path: server/tools/apple_tv/requirements.lock
       - name: Install pinned helper dependencies
@@ -156,20 +158,37 @@ jobs:
       - name: Install dependencies
         run: flutter pub get --enforce-lockfile
 
+      - name: Test localization tooling
+        run: python3 -m unittest discover -s tool -p 'test_*.py' -v
+
       - name: Analyze
         run: flutter analyze --no-fatal-infos --no-pub
 
       - name: Test
         run: flutter test --no-pub
 
+      - name: Save golden comparison failures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-golden-failures-${{ github.run_attempt }}
+          path: app/test/**/failures/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Build web
         run: flutter build web --release --no-pub
+
+      - name: Verify single-file language onboarding
+        run: python3 tool/check_language_onboarding.py
 
   release-tooling:
     name: Release tooling
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Validate mobile release notes and publishing metadata
+        run: python3 -m unittest discover -s scripts/tests -p 'test_mobile_release_notes.py' -v
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
@@ -179,8 +198,11 @@ jobs:
           cache: false
       - name: Test store submission and promotion boundaries
         run: |
-          gem install fastlane minitest --no-document
+          gem install fastlane --version 2.241.2 --no-document
+          gem install minitest --version 6.0.6 --no-document
           ruby scripts/tests/test_appstore_release.rb
           ruby scripts/tests/test_playstore_release.rb
+          ruby scripts/tests/test_play_signed_apk.rb
+          python3 -m unittest discover -s scripts/tests -p test_publish_android_apk.py
       - name: Validate workflow wiring
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck=''

@@ -1,3 +1,5 @@
+import 'package:cantinarr/l10n/app_localizations.dart';
+import 'package:flutter/widgets.dart';
 import 'package:cantinarr/core/models/user_profile.dart';
 import 'package:cantinarr/features/settings/data/settings_search_index.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,6 +41,8 @@ const _routableSettingsPaths = {
   '/settings/request-settings',
   '/settings/discord-notifications',
   '/settings/discord-notifications/server',
+  '/settings/telegram-notifications',
+  '/settings/webhook-notifications',
   '/settings/seerr-api',
   '/settings/discovery',
   '/settings/devices',
@@ -60,19 +64,86 @@ const _routableSettingsPaths = {
 };
 
 void main() {
+  test('Telegram and webhook destinations are admin search results', () {
+    for (final (query, id, route) in [
+      ('telegram', 'screen.telegram-notifications', '/settings/telegram-notifications'),
+      ('signing secret', 'screen.webhook-notifications', '/settings/webhook-notifications'),
+    ]) {
+      final hit = searchSettingsIndex(query, _adminGates)
+          .singleWhere((entry) => entry.id == id);
+      expect(hit.route, route);
+      expect(hit.section, 'Notifications');
+      expect(searchSettingsIndex(query, _userGates).where((e) => e.id == id),
+          isEmpty);
+    }
+  });
+
+  test('French search resolves translated labels and keeps routes and gates',
+      () {
+    final french = lookupAppLocalizations(const Locale('fr'));
+    final language =
+        searchSettingsIndex('lang français', _userGates, localizations: french)
+            .singleWhere((entry) => entry.id == 'root.language');
+    expect(language.title, 'Langue de l’application');
+    expect(language.route, '/settings');
+    expect(language.anchorId, 'root.language');
+
+    final users =
+        searchSettingsIndex('utilisateurs', _adminGates, localizations: french)
+            .singleWhere((entry) => entry.id == 'screen.users');
+    expect(users.title, 'Utilisateurs');
+    expect(users.route, '/settings/users');
+    expect(
+        searchSettingsIndex('utilisateurs', _userGates, localizations: french)
+            .any((entry) => entry.id == 'screen.users'),
+        isFalse);
+
+    final password =
+        searchSettingsIndex('mot de passe', _adminGates, localizations: french)
+            .singleWhere((entry) => entry.id == 'screen.password');
+    expect(password.title, 'Mot de passe');
+    expect(password.route, '/settings/password');
+    expect(
+        searchSettingsIndex('mot de passe', _userGates, localizations: french)
+            .any((entry) => entry.id == 'screen.password'),
+        isFalse);
+  });
+
   test('Apple TVs require an admin and server capability', () {
-    final entry = settingsSearchIndex.singleWhere((e) => e.id == 'screen.apple-tvs');
-    expect(entry.gate(const SettingsSearchGates(user: _admin, appleTvRemote: true)), isTrue);
+    final entry =
+        settingsSearchIndex.singleWhere((e) => e.id == 'screen.apple-tvs');
+    expect(
+        entry
+            .gate(const SettingsSearchGates(user: _admin, appleTvRemote: true)),
+        isTrue);
     expect(entry.gate(const SettingsSearchGates(user: _admin)), isFalse);
-    expect(entry.gate(const SettingsSearchGates(user: _user, appleTvRemote: true)), isFalse);
+    expect(
+        entry.gate(const SettingsSearchGates(user: _user, appleTvRemote: true)),
+        isFalse);
+  });
+
+  test('Destinations search is localized and gated by server capability', () async {
+    final french = await AppLocalizations.delegate.load(const Locale('fr'));
+    const enabled = SettingsSearchGates(user: _admin, requestDestinations: true);
+    final match = searchSettingsIndex('dossier', enabled, localizations: french)
+        .singleWhere((entry) => entry.id == 'requests.destinations');
+    expect(match.title, 'Destinations');
+    expect(match.route, '/settings/request-settings');
+    expect(match.anchorId, 'requests.destinations');
+    expect(searchSettingsIndex('dossier', _adminGates)
+        .where((entry) => entry.id == match.id), isEmpty);
   });
 
   test('video app search follows the configured video-server gate', () {
-    final entry = settingsSearchIndex.singleWhere((e) => e.id == 'screen.video-apps');
+    final entry =
+        settingsSearchIndex.singleWhere((e) => e.id == 'screen.video-apps');
     expect(entry.route, '/settings/video-apps');
     expect(entry.keywords, containsAll(['infuse', 'plex', 'jellyfin', 'emby']));
     expect(entry.gate(const SettingsSearchGates(user: null)), isFalse);
-    expect(entry.gate(const SettingsSearchGates(user: null, videoServersVisible: true)), isTrue);
+    expect(
+        entry.gate(
+            const SettingsSearchGates(user: null, videoServersVisible: true)),
+        isTrue);
   });
 
   group('registry invariants', () {
@@ -111,13 +182,37 @@ void main() {
   });
 
   group('matching', () {
-    test('listening apps is searchable for either role with Audiobookshelf', () {
+    test('media-user import and linking terms find Users for administrators',
+        () {
+      for (final query in [
+        'import Plex users',
+        'import Jellyfin users',
+        'import Emby users',
+        'import Audiobookshelf users',
+        'sync users',
+        'shared users',
+        'account linking',
+      ]) {
+        expect(searchSettingsIndex(query, _adminGates).map((entry) => entry.id),
+            contains('screen.users'),
+            reason: query);
+        expect(searchSettingsIndex(query, _userGates).map((entry) => entry.id),
+            isNot(contains('screen.users')),
+            reason: query);
+      }
+    });
+
+    test('listening apps is searchable for either role with Audiobookshelf',
+        () {
       for (final user in [_admin, _user]) {
         for (final query in ['ShelfPlayer', 'TheShelf', 'listening apps']) {
           expect(
-            searchSettingsIndex(query, SettingsSearchGates(
-              user: user, audiobookshelfVisible: true,
-            )).map((e) => e.route),
+            searchSettingsIndex(
+                query,
+                SettingsSearchGates(
+                  user: user,
+                  audiobookshelfVisible: true,
+                )).map((e) => e.route),
             contains('/settings/listening-apps'),
           );
           expect(
@@ -221,8 +316,7 @@ void main() {
         mediaServersVisible: true,
       );
       expect(
-        searchSettingsIndex('media server access', requester)
-            .map((e) => e.id),
+        searchSettingsIndex('media server access', requester).map((e) => e.id),
         contains('screen.media-servers'),
       );
     });

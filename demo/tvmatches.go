@@ -240,6 +240,8 @@ func tvmCandidatesHandler(w http.ResponseWriter, r *http.Request) {
 // match (DELETE). A revision that no longer matches is refused: somebody else
 // decided this while the form was open.
 func tvmSaveHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := tvmPathID(w, r)
 	if !ok {
 		return

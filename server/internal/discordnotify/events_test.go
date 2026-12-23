@@ -190,12 +190,12 @@ func TestAvailabilityBaselinesBatchingRestartAndNoUpgradeReplay(t *testing.T) {
 	s.SetSource(f)
 	c, _ := s.readConfig(s.db)
 	for _, id := range []int64{old, id, other} {
-		if err := s.recordAvailability(c, id, f.views[id], ""); err != nil {
+		if err := s.recordAvailability(c, id, f.views[id], "", false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	f.views[id] = makeView(id, "S01E01")
-	if err := s.recordAvailability(c, id, f.views[id], ""); err != nil {
+	if err := s.recordAvailability(c, id, f.views[id], "", false); err != nil {
 		t.Fatal(err)
 	}
 	start := s.now()
@@ -203,7 +203,7 @@ func TestAvailabilityBaselinesBatchingRestartAndNoUpgradeReplay(t *testing.T) {
 	f.views[id] = makeView(id, "S01E01", "S01E02")
 	f.views[other] = makeView(other, "S01E02")
 	for _, id := range []int64{id, other} {
-		if err := s.recordAvailability(c, id, f.views[id], ""); err != nil {
+		if err := s.recordAvailability(c, id, f.views[id], "", false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -228,7 +228,7 @@ func TestAvailabilityBaselinesBatchingRestartAndNoUpgradeReplay(t *testing.T) {
 		t.Fatalf("restart deliveries %d", len(*messages))
 	}
 	for range 2 {
-		if err := restarted.recordAvailability(c, other, f.views[other], ""); err != nil {
+		if err := restarted.recordAvailability(c, other, f.views[other], "", false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -243,7 +243,7 @@ func TestAvailabilityBaselinesBatchingRestartAndNoUpgradeReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, _ = s.readConfig(s.db)
-	if err := s.recordAvailability(c, other, f.views[other], ""); err != nil {
+	if err := s.recordAvailability(c, other, f.views[other], "", false); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM discord_notifications`).Scan(&count); err != nil || count != 1 {
@@ -268,7 +268,7 @@ func TestSharedBookAudienceUsesRequestedFormatAndCurrentAccess(t *testing.T) {
 	}
 	for format, want := range map[string]int64{"ebook": 1, "audiobook": 2} {
 		ids, err := s.requestRecipients(context.Background(), a, []Unit{{Key: format, Format: format}})
-		if err != nil || !reflect.DeepEqual(ids, []int64{want}) {
+		if _, ok := ids[want]; err != nil || !ok || len(ids) != 1 {
 			t.Fatalf("%s: %v %v", format, ids, err)
 		}
 	}
@@ -300,6 +300,22 @@ func TestAuthorizationOutageDoesNotConsumeHTTPAttemptsOrBlockOtherEvents(t *test
 	}
 	if status(t, s, id).Status != "cancelled" {
 		t.Fatal("revoked grant did not cancel")
+	}
+}
+
+func TestDecisionWaitsForAuthorizationSource(t *testing.T) {
+	s := fixture(t)
+	allEvents(t, s)
+	s.SetSource(nil)
+	id := seed(t, s, "movie")
+	s.NotifyUser(1, "request_decision", map[string]any{"request_id": id, "decision": "denied"})
+	messages := capture(s)
+	if err := s.deliverOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	d := status(t, s, id)
+	if d.Status != "pending" || d.Attempts != 0 || len(*messages) != 0 {
+		t.Fatal("a missing authorization source allowed a decision to send")
 	}
 }
 
@@ -641,11 +657,11 @@ func TestRepairFirstObservationIsSilentBaseline(t *testing.T) {
 		}
 		return n
 	}
-	if err := s.recordAvailability(c, id, view, ""); err != nil || count() != 0 {
+	if err := s.recordAvailability(c, id, view, "", false); err != nil || count() != 0 {
 		t.Fatalf("repair re-announced existing work: %v", err)
 	}
 	view.Units = append(view.Units, Unit{Key: "e2", Label: "S01E02"})
-	if err := s.recordAvailability(c, id, view, ""); err != nil || count() != 1 {
+	if err := s.recordAvailability(c, id, view, "", false); err != nil || count() != 1 {
 		t.Fatalf("a new episode after the repair baseline: %v", err)
 	}
 }

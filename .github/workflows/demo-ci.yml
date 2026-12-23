@@ -3,14 +3,8 @@ name: Demo CI
 on:
   pull_request:
     branches: [demo]
-    paths:
-      - "demo/**"
-      - ".github/workflows/demo-ci.yml"
   push:
     branches: [demo]
-    paths:
-      - "demo/**"
-      - ".github/workflows/demo-ci.yml"
 
 concurrency:
   group: demo-ci-${{ github.event.pull_request.number || github.sha }}
@@ -44,3 +38,10 @@ jobs:
 
       - name: Build
         run: CGO_ENABLED=0 go build -o cantinarr-demo .
+
+      - name: Fresh fixture, mutation, and used-instance smoke
+        run: |
+          sudo unshare --net bash -ec '
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- env PATH="$1" bash tools/smoke.sh --mutate
+          ' bash "$PATH"

@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="docs-site/public/icon.png" alt="Cantinarr logo" width="120">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/play-sun-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="branding/play-sun-lockup-light.svg">
+    <img src="branding/play-sun-lockup-light.svg" alt="Cantinarr" width="520">
+  </picture>
 </p>
-
-<h1 align="center">Cantinarr</h1>
 
 <p align="center">Self-hosted media requests and server management.</p>
 
@@ -14,8 +16,8 @@
 </p>
 
 <p align="center">
-  <a href="https://testflight.apple.com/join/bCPDwCsD"><img src="https://img.shields.io/badge/TestFlight-iOS%20beta-0D96F6?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="iPhone and iPad beta on TestFlight"></a>
-  <a href="https://play.google.com/apps/testing/codes.julian.cantinarr"><img src="https://img.shields.io/badge/Google_Play-Android%20beta-414141?style=for-the-badge&amp;logo=googleplay&amp;logoColor=white" alt="Android beta on Google Play"></a>
+  <a href="https://apps.apple.com/app/id6744379934"><img src="https://img.shields.io/badge/App%20Store-iPhone%20%26%20iPad-0D96F6?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="iPhone and iPad on the App Store"></a>
+  <a href="https://play.google.com/store/apps/details?id=codes.julian.cantinarr"><img src="https://img.shields.io/badge/Google_Play-Android-414141?style=for-the-badge&amp;logo=googleplay&amp;logoColor=white" alt="Android on Google Play"></a>
 </p>
 
 <p align="center">
@@ -24,23 +26,21 @@
   <a href="https://demo.cantinarr.com">Live demo</a>
 </p>
 
-Cantinarr lets your household browse and request movies, TV shows, ebooks, audiobooks, and music. Administrators manage requests, libraries, and download clients from the same app. It connects to Radarr, Sonarr, Chaptarr, and Lidarr.
+Cantinarr lets your household and friends browse and request movies, TV shows, ebooks, audiobooks, and music. Administrators manage requests, libraries, and download clients from the same app. It connects to Radarr, Sonarr, Chaptarr, Lidarr, and more.
 
 ## Preview
 
 <p align="center">
-  <a href="app/ios/fastlane/screenshots/en-US/iphone69_01_discover.png"><img src="app/ios/fastlane/screenshots/en-US/iphone69_01_discover.png" alt="Discover movies and see what is available or requested" width="24%"></a>
-  <a href="app/ios/fastlane/screenshots/en-US/iphone69_02_seasons.png"><img src="app/ios/fastlane/screenshots/en-US/iphone69_02_seasons.png" alt="Choose TV seasons to request and follow their availability" width="24%"></a>
-  <a href="app/ios/fastlane/screenshots/en-US/iphone69_04_books.png"><img src="app/ios/fastlane/screenshots/en-US/iphone69_04_books.png" alt="Browse ebooks and audiobooks by title, author, or series" width="24%"></a>
+  <a href="docs/images/readme-discover.jpg"><img src="docs/images/readme-discover.jpg" alt="Discover movies and see what is available or requested" width="24%"></a>
+  <a href="docs/images/readme-seasons.jpg"><img src="docs/images/readme-seasons.jpg" alt="Choose TV seasons to request and follow their availability" width="24%"></a>
+  <a href="docs/images/readme-books.jpg"><img src="docs/images/readme-books.jpg" alt="Browse ebooks and audiobooks by title, author, or series" width="24%"></a>
   <a href="docs/images/music.jpg"><img src="docs/images/music.jpg" alt="Discover albums and genres with Music enabled in the navigation" width="24%"></a>
 </p>
-
-Navigation adapts to your services and permissions.
 
 ## Features
 
 - Movie, season, ebook, audiobook, and album requests with approvals and per-user limits.
-- Live availability, download progress, and push or Discord notifications.
+- Live availability, download progress, and Discord, Telegram, webhook, or push (free for the foreseeable future) notifications.
 - Library and download queue management across multiple service instances.
 - Plex, Jellyfin, Emby, and Audiobookshelf account access and playback links.
 - Connect links, passkeys, Plex sign-in, and OpenID Connect.
@@ -52,10 +52,10 @@ Navigation adapts to your services and permissions.
 
 Run the server with [Docker](https://docs.cantinarr.com/install/docker/), [Unraid](https://docs.cantinarr.com/install/platforms/), or a [Linux binary](https://docs.cantinarr.com/install/linux/), then follow the [setup guide](https://docs.cantinarr.com/start/quickstart/) to connect your services and invite your household.
 
-The web app is included. Mobile apps connect to your server and are available in beta:
+The web app is included. Mobile apps connect to your server. Install the iPhone and iPad app from the App Store or the Android app from Google Play:
 
-- **iPhone and iPad:** [TestFlight](https://testflight.apple.com/join/bCPDwCsD)
-- **Android:** [Google Play](https://play.google.com/apps/testing/codes.julian.cantinarr)
+- **iPhone and iPad:** [App Store](https://apps.apple.com/app/id6744379934)
+- **Android:** [Google Play](https://play.google.com/store/apps/details?id=codes.julian.cantinarr)
 
 ## Documentation
 
@@ -69,6 +69,8 @@ The web app is included. Mobile apps connect to your server and are available in
 Join [Discord](https://discord.gg/zAgRwGwmVB) for help and discussion. Report bugs on [GitHub](https://github.com/windoze95/cantinarr/issues) or suggest and vote on features on the [roadmap](https://cantinarr.com/roadmap/).
 
 Pull requests are welcome. See the [contributor guide](https://docs.cantinarr.com/contributing/development/) and [repository instructions](AGENTS.md). You can support development through [GitHub Sponsors](https://github.com/sponsors/windoze95).
+
+Speak another language? [Improve a translation or add a language](https://docs.cantinarr.com/contributing/translations/) with an ARB file, without editing application code.
 
 ## License
 

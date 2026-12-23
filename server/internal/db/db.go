@@ -141,6 +141,9 @@ CREATE TABLE IF NOT EXISTS request_log (
     status TEXT NOT NULL DEFAULT 'requested',
     season_scope TEXT,
     quality_profile_id INTEGER,
+    movie_profile_pinned INTEGER NOT NULL DEFAULT 0,
+    tv_profile_pinned INTEGER NOT NULL DEFAULT 0,
+    destination_pinned INTEGER NOT NULL DEFAULT 0,
     book_format TEXT,
     book_record_id INTEGER,
     search_term TEXT,
@@ -167,8 +170,7 @@ CREATE TABLE IF NOT EXISTS book_request_waiters (
     PRIMARY KEY (request_id, user_id)
 );
 
--- Discord records delivery history, never current library availability.
--- Stable event receipts survive retries and process restarts.
+-- Older servers treat every row in this outbox as a Discord post.
 CREATE TABLE IF NOT EXISTS discord_notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id INTEGER REFERENCES request_log(id) ON DELETE CASCADE,
@@ -183,6 +185,23 @@ CREATE TABLE IF NOT EXISTS discord_notifications (
     next_attempt_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS discord_notifications_due ON discord_notifications(status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS channel_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    destination TEXT NOT NULL CHECK(destination IN ('telegram','webhook')),
+    request_id INTEGER REFERENCES request_log(id) ON DELETE CASCADE,
+    event_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    detail TEXT NOT NULL DEFAULT 'Waiting to send.',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(destination,event_key)
+);
+CREATE INDEX IF NOT EXISTS channel_notifications_due ON channel_notifications(destination,status,next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS discord_user_preferences (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -200,6 +219,14 @@ CREATE TABLE IF NOT EXISTS discord_availability (
     seen TEXT NOT NULL DEFAULT '[]',
     observed_key TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS channel_availability (
+    destination TEXT NOT NULL CHECK(destination IN ('telegram','webhook')),
+    request_id INTEGER NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
+    epoch INTEGER NOT NULL,
+    seen TEXT NOT NULL DEFAULT '[]',
+    observed_key TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(destination,request_id)
+);
 
 -- Durable delivery is separate from approval and from live library state.
 CREATE TABLE IF NOT EXISTS request_dispatch (
@@ -208,6 +235,9 @@ CREATE TABLE IF NOT EXISTS request_dispatch (
     state TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     delivery_started_at INTEGER NOT NULL DEFAULT 0,
+    music_search_phase TEXT NOT NULL DEFAULT '',
+    music_search_attempt TEXT NOT NULL DEFAULT '',
+    music_search_command INTEGER NOT NULL DEFAULT 0,
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     last_attempt_at INTEGER NOT NULL DEFAULT 0,
     lease_until INTEGER NOT NULL DEFAULT 0,
@@ -219,6 +249,22 @@ CREATE TABLE IF NOT EXISTS request_dispatch (
     PRIMARY KEY (request_id, format)
 );
 CREATE INDEX IF NOT EXISTS request_dispatch_due ON request_dispatch(state, next_attempt_at);
+
+-- An exact performance is a separate single-reader intent. Older requests have
+-- no row here and retain their ordinary, format-wide meaning.
+CREATE TABLE IF NOT EXISTS request_narrations (
+    request_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
+    choice_key TEXT NOT NULL,
+    source_book INTEGER NOT NULL,
+    source_edition INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    foreign_edition TEXT NOT NULL,
+    label TEXT NOT NULL,
+    library_revision BLOB NOT NULL,
+    search_book INTEGER NOT NULL DEFAULT 0,
+    search_floor INTEGER NOT NULL DEFAULT 0,
+    search_command INTEGER NOT NULL DEFAULT 0
+);
 
 -- Captured only when a new request is admitted with requester tagging enabled.
 -- A tagging receipt is independent of approval, delivery and live library state.
@@ -300,6 +346,7 @@ CREATE TABLE IF NOT EXISTS service_instances (
     service_type TEXT NOT NULL,
     name TEXT NOT NULL,
     url TEXT NOT NULL,
+    destination_generation INTEGER NOT NULL DEFAULT 0,
     api_key TEXT NOT NULL,
     username TEXT NOT NULL DEFAULT '',
     password TEXT NOT NULL DEFAULT '',
@@ -405,6 +452,44 @@ CREATE TABLE IF NOT EXISTS push_tokens (
     UNIQUE(device_id)
 );
 
+-- A selected transport replaces its predecessor only after registration.
+CREATE TABLE IF NOT EXISTS push_device_state (
+    device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL DEFAULT 0,
+    managed INTEGER NOT NULL DEFAULT 0,
+    last_probe INTEGER NOT NULL DEFAULT 0,
+    probe_period INTEGER NOT NULL DEFAULT 0,
+    probes INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS push_bindings (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    slot TEXT NOT NULL CHECK(slot IN ('active','candidate')),
+    transport TEXT NOT NULL CHECK(transport IN ('android','ios','unifiedpush')),
+    credential TEXT NOT NULL DEFAULT '',
+    maintenance TEXT NOT NULL DEFAULT '',
+    retirement TEXT NOT NULL DEFAULT '',
+    config_revision TEXT NOT NULL DEFAULT '',
+    proof_hash TEXT NOT NULL DEFAULT '',
+    proof_until INTEGER NOT NULL DEFAULT 0,
+    subscription_seq INTEGER NOT NULL DEFAULT 0,
+    expires INTEGER NOT NULL DEFAULT 0,
+    gateway_row TEXT NOT NULL DEFAULT '',
+    relay_alias TEXT NOT NULL DEFAULT '',
+    UNIQUE(device_id,slot)
+);
+CREATE TABLE IF NOT EXISTS push_relay_cleanup (target TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS push_retire_relay AFTER DELETE ON push_bindings
+WHEN OLD.transport IN ('ios','android') BEGIN
+    INSERT OR IGNORE INTO push_relay_cleanup(target) VALUES(COALESCE(NULLIF(OLD.relay_alias,''),OLD.id));
+END;
+CREATE TRIGGER IF NOT EXISTS push_revoke_device AFTER UPDATE OF revoked_at ON devices
+WHEN NEW.revoked_at IS NOT NULL BEGIN
+    DELETE FROM push_bindings WHERE device_id=NEW.id;
+    INSERT OR IGNORE INTO push_relay_cleanup(target)
+        SELECT device_id FROM push_tokens WHERE device_id=NEW.id;
+    DELETE FROM push_tokens WHERE device_id=NEW.id;
+END;
 -- Personal video-app choices inherit each video instance's default by service.
 CREATE TABLE IF NOT EXISTS video_app_preferences (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -429,6 +514,7 @@ CREATE TABLE IF NOT EXISTS listening_app_preferences (
 CREATE TABLE IF NOT EXISTS notification_prefs (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     push_enabled INTEGER NOT NULL DEFAULT 1,
+    requester_only INTEGER NOT NULL DEFAULT 0,
     request_auto_approved INTEGER NOT NULL DEFAULT 0,
     request_decision INTEGER NOT NULL DEFAULT 0,
     request_pending  INTEGER NOT NULL DEFAULT 1,
@@ -576,6 +662,7 @@ CREATE TABLE IF NOT EXISTS user_ai_settings (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
+    model_fallback_enabled BOOLEAN NOT NULL DEFAULT 0,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -666,6 +753,10 @@ CREATE TABLE IF NOT EXISTS issues (
 -- idempotency guarantee for auto-dispatch.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_issues_open_dedupe
     ON issues(dedupe_key) WHERE dedupe_key IS NOT NULL AND closed_at IS NULL;
+-- A model fallback is a notification event, not a recurrent incident. Closing
+-- it must not allow another copy of that same event on the next AI request.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_issues_model_fallback_dedupe
+    ON issues(dedupe_key) WHERE dedupe_key GLOB 'system:ai-model-fallback:*';
 CREATE INDEX IF NOT EXISTS idx_issues_status ON issues(status);
 -- The admin list reads open issues in full and the most recent slice of closed
 -- ones. Closed history is the half that grows without bound, so both halves are
@@ -736,6 +827,29 @@ CREATE TABLE IF NOT EXISTS issue_observation_downloads (
 	queue_file_id INTEGER CHECK (queue_file_id >= 0), -- exact media file: NULL unknown, 0 absent, positive present
     PRIMARY KEY(issue_id, download_id)
 );
+
+-- Durable members and per-attempt evidence for positively identified Sonarr downloads.
+CREATE TABLE IF NOT EXISTS issue_sonarr_members (
+    issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    series_id INTEGER NOT NULL,
+    episode_id INTEGER NOT NULL,
+    episode_number INTEGER NOT NULL,
+    queue_id INTEGER NOT NULL,
+    download_key TEXT NOT NULL,
+    download_id TEXT NOT NULL COLLATE NOCASE,
+    client_name TEXT NOT NULL,
+    added_at DATETIME,
+    queue_file_id INTEGER,
+    baseline_observed_at DATETIME, -- witness for an undated attempt; NULL if unknown or ambiguous
+    signature TEXT NOT NULL,
+    problem_since DATETIME,
+    quiet_since DATETIME NOT NULL,
+    last_seen DATETIME NOT NULL,
+    history_id INTEGER,
+    imported_file_id INTEGER,
+    PRIMARY KEY(issue_id, download_key, episode_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sonarr_members_download ON issue_sonarr_members(download_key,episode_id);
 
 -- Most recent successful COMPLETE queue snapshot per instance. This small,
 -- bounded cache lets a user report join an already-observed arr retry without
@@ -1033,6 +1147,50 @@ CREATE INDEX IF NOT EXISTS idx_profile_change_proposals_status
     ON profile_change_proposals(status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_change_proposals_one_pending
     ON profile_change_proposals(service_type, instance_id, profile_id) WHERE status = 'pending';
+` + mediaAvailabilitySQL + mediaFollowSQL
+
+// Create these after the ALTER ladder so fresh databases don't reparse
+// the request policy tables on every schema change in the ladder.
+const requestProfilePolicySQL = `
+-- Movie request policy. Profile IDs are local to the named Radarr instance.
+CREATE TABLE IF NOT EXISTS user_radarr_request_profiles (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
+    profile_ids TEXT NOT NULL,
+    PRIMARY KEY (user_id, instance_id)
+);
+
+-- Series request policy. Profile IDs are local to the named Sonarr instance.
+CREATE TABLE IF NOT EXISTS user_sonarr_request_profiles (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
+    profile_ids TEXT NOT NULL,
+    PRIMARY KEY (user_id, instance_id)
+);
+`
+
+const requestDestinationSQL = `
+CREATE TABLE IF NOT EXISTS instance_request_destinations (
+    instance_id TEXT PRIMARY KEY REFERENCES service_instances(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    root TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_request_destinations (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    destination_scope TEXT NOT NULL CHECK(destination_scope IN ('default_only','all','restricted')),
+    allow_choice INTEGER NOT NULL CHECK(allow_choice IN (0,1)),
+    allowed_roots TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY(user_id, instance_id)
+);
+
+CREATE TABLE IF NOT EXISTS request_destinations (
+    request_id INTEGER PRIMARY KEY REFERENCES request_log(id) ON DELETE CASCADE,
+    snapshot TEXT NOT NULL
+);
 `
 
 type schemaMigration struct {
@@ -1065,9 +1223,13 @@ func Open(dbPath string) (*sql.DB, error) {
 	// are ignored). Backfill statements run only when the column is first added
 	// so they execute exactly once per database.
 	migrations := []schemaMigration{
+		{alter: "ALTER TABLE user_ai_settings ADD COLUMN model_fallback_enabled BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN auto_add_users BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN tag_requests BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE request_dispatch ADD COLUMN delivery_started_at INTEGER NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE request_dispatch ADD COLUMN music_search_phase TEXT NOT NULL DEFAULT ''"},
+		{alter: "ALTER TABLE request_dispatch ADD COLUMN music_search_attempt TEXT NOT NULL DEFAULT ''"},
+		{alter: "ALTER TABLE request_dispatch ADD COLUMN music_search_command INTEGER NOT NULL DEFAULT 0"},
 		{
 			// Old request intake cached client hints without verification. Clear
 			// that cache once; subsequent bridge entries retain their normal TTL.
@@ -1191,6 +1353,16 @@ func Open(dbPath string) (*sql.DB, error) {
 		{alter: "ALTER TABLE agent_actions ADD COLUMN target_download_id TEXT"},
 		{alter: "ALTER TABLE issue_observation_downloads ADD COLUMN arr_added_at DATETIME"},
 		{alter: "ALTER TABLE issue_observation_downloads ADD COLUMN queue_file_id INTEGER CHECK (queue_file_id >= 0)"},
+		// On older members the file id participates in the signature. A known
+		// baseline had therefore been seen by the start of the current signature,
+		// even if we cannot recover the exact time it was first seen. Do not
+		// backfill through evidence of departure and reappearance.
+		{alter: "ALTER TABLE issue_sonarr_members ADD COLUMN baseline_observed_at DATETIME",
+			backfill: []string{`UPDATE issue_sonarr_members SET baseline_observed_at=quiet_since
+				WHERE added_at IS NULL AND queue_file_id>=0 AND signature!=''
+				AND (problem_since IS NULL OR problem_since<=quiet_since)
+				AND NOT EXISTS (SELECT 1 FROM issue_observation_attempts a WHERE a.issue_id=issue_sonarr_members.issue_id
+					AND a.state='settling' AND a.created_at<issue_sonarr_members.last_seen)`}},
 		// The numeric Chaptarr record id a fulfilled book-format request created
 		// or monitored. Metadata refreshes can re-key a record's foreignBookId
 		// away from the id the request was logged under; the record id is the
@@ -1283,6 +1455,7 @@ func Open(dbPath string) (*sql.DB, error) {
 		// additionally scoped in SQL to users who can see the instance.
 		{alter: "ALTER TABLE notification_prefs ADD COLUMN new_music INTEGER NOT NULL DEFAULT 1"},
 		{alter: "ALTER TABLE notification_prefs ADD COLUMN push_enabled INTEGER NOT NULL DEFAULT 1"},
+		{alter: "ALTER TABLE notification_prefs ADD COLUMN requester_only INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE notification_prefs ADD COLUMN request_auto_approved INTEGER NOT NULL DEFAULT 0"},
 		// Broaden the former Plex-invite preference without opting anyone back
 		// in. Retain the old column for upgrades; the new one owns future saves.
@@ -1298,12 +1471,25 @@ func Open(dbPath string) (*sql.DB, error) {
 		// verification/device flow cannot replace a newer connection or deletion.
 		{alter: "ALTER TABLE service_instances ADD COLUMN hardcover_revision INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE discord_availability ADD COLUMN observed_key TEXT NOT NULL DEFAULT ''"},
+		// Fresh request_log already has these; older databases still need them.
+		{alter: "ALTER TABLE request_log ADD COLUMN movie_profile_pinned INTEGER NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE request_log ADD COLUMN tv_profile_pinned INTEGER NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE request_log ADD COLUMN destination_pinned INTEGER NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE service_instances ADD COLUMN destination_generation INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		if err := applySchemaMigration(db, m); err != nil {
 			db.Close()
 			return nil, err
 		}
+	}
+	if _, err := db.Exec(requestProfilePolicySQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create request profile policy tables: %w", err)
+	}
+	if _, err := db.Exec(requestDestinationSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create request destination tables: %w", err)
 	}
 	// Repairs awaiting an end-user verdict now belong to the admin queue.
 	// Reassign legacy open waits without closing them or replaying a push.

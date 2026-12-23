@@ -1,6 +1,8 @@
+import '../../media_availability/data/request_episode_scope.dart';
 import 'package:dio/dio.dart';
 
 import '../../request/data/request_service.dart';
+import '../../request/data/request_destination.dart';
 
 int _positiveRequesterCount(Object? value) =>
     value is int && value > 0 ? value : 1;
@@ -107,6 +109,8 @@ class UserRequestSettings {
   final bool? allowQualityChoice;
   final int? qualityProfileRadarr;
   final int? qualityProfileSonarr;
+  final bool radarrProfileRestrictions;
+  final bool sonarrProfileRestrictions;
 
   const UserRequestSettings({
     this.requireApproval,
@@ -115,6 +119,8 @@ class UserRequestSettings {
     this.allowQualityChoice,
     this.qualityProfileRadarr,
     this.qualityProfileSonarr,
+    this.radarrProfileRestrictions = false,
+    this.sonarrProfileRestrictions = false,
   });
 
   factory UserRequestSettings.fromJson(Map<String, dynamic> json) =>
@@ -125,6 +131,8 @@ class UserRequestSettings {
         allowQualityChoice: json['allow_quality_choice'] as bool?,
         qualityProfileRadarr: json['quality_profile_radarr'] as int?,
         qualityProfileSonarr: json['quality_profile_sonarr'] as int?,
+        radarrProfileRestrictions: json['radarr_profile_restrictions'] == true,
+        sonarrProfileRestrictions: json['sonarr_profile_restrictions'] == true,
       );
 
   /// Serializes including nulls so the backend stores NULL (= inherit).
@@ -138,8 +146,45 @@ class UserRequestSettings {
       };
 }
 
+class RequestProfileSettings {
+  final List<QualityProfile> profiles;
+  final Set<int> allowedProfileIds;
+
+  RequestProfileSettings.fromJson(Map<String, dynamic> json)
+      : profiles = AdminRequestSettings._profiles(json['profiles']),
+        allowedProfileIds =
+            (json['allowed_profile_ids'] as List).cast<int>().toSet();
+}
+
+enum DestinationScope {
+  defaultOnly('default_only'),
+  all('all'),
+  restricted('restricted');
+
+  const DestinationScope(this.value);
+  final String value;
+}
+
+class DestinationSettings {
+  final DestinationOptions options;
+  final DestinationScope? scope;
+  final DestinationChoice? configuredDefault;
+  final List<DestinationChoice> saved;
+
+  DestinationSettings.fromJson(Map<String, dynamic> json)
+      : options = DestinationOptions.fromJson(json),
+        scope = DestinationScope.values
+            .where((scope) => scope.value == json['destination_scope'])
+            .firstOrNull,
+        configuredDefault =
+            DestinationChoice.optional(json['configured_default']),
+        saved = DestinationChoice.list(json['saved_destinations']);
+}
+
 /// One row of the admin approval queue.
 class PendingRequestItem {
+  final DestinationChoice? originalDestination;
+  final DestinationChoice? effectiveDestination;
   final String catalogProvider;
   final String catalogId;
   final List<Map<String, dynamic>> delivery;
@@ -163,7 +208,11 @@ class PendingRequestItem {
   final String instanceName;
   final int requesterCount;
   final String seasonScope;
+  final String requestMode;
+  final List<int> sourceSeasons;
+  final RequestEpisodeScope? requestScope;
   final int qualityProfileId;
+  final bool profileRestricted;
   final DateTime? requestedAt;
 
   /// Set only on rows from the waiting list: why the server is holding this
@@ -181,6 +230,8 @@ class PendingRequestItem {
   final String addFailureReason;
 
   const PendingRequestItem({
+    this.originalDestination,
+    this.effectiveDestination,
     this.catalogProvider = '',
     this.catalogId = '',
     this.delivery = const [],
@@ -199,10 +250,14 @@ class PendingRequestItem {
     required this.requesterCount,
     required this.seasonScope,
     required this.qualityProfileId,
+    this.profileRestricted = false,
     required this.requestedAt,
     this.waitReason = '',
     this.lastAttemptAt,
     this.addFailureReason = '',
+    this.requestMode = '',
+    this.requestScope,
+    this.sourceSeasons = const [],
   });
 
   /// What the server is waiting on, in admin vocabulary. Null for an actionable
@@ -262,6 +317,7 @@ class PendingRequestItem {
   bool get isMusic => mediaType == 'music';
   bool get isCatalogRetired =>
       isBook && delivery.any((d) => d['code'] == 'catalog_retired');
+  String? get profileBlockCode => _profileBlockCode(delivery);
 
   /// Route to the content this request is for, or null when the row can't
   /// address one (a legacy book row stored without its foreign id, a movie row
@@ -307,6 +363,15 @@ class PendingRequestItem {
   factory PendingRequestItem.fromJson(Map<String, dynamic> json) =>
       PendingRequestItem(
         id: json['id'] as int? ?? 0,
+        requestMode: json['request_mode'] as String? ?? '',
+        requestScope: json['request_scope'] is Map
+            ? RequestEpisodeScope.fromJson(
+                Map<String, dynamic>.from(json['request_scope'] as Map))
+            : null,
+        sourceSeasons: [
+          for (final n in (json['source_seasons'] as List?) ?? const [])
+            (n as num).toInt()
+        ],
         userId: json['user_id'] as int? ?? 0,
         catalogProvider:
             (json['catalog_ref'] as Map?)?['provider'] as String? ?? '',
@@ -327,6 +392,12 @@ class PendingRequestItem {
         requesterCount: _positiveRequesterCount(json['requester_count']),
         seasonScope: json['season_scope'] as String? ?? '',
         qualityProfileId: json['quality_profile_id'] as int? ?? 0,
+        originalDestination:
+            DestinationChoice.optional(json['original_destination']),
+        effectiveDestination:
+            DestinationChoice.optional(json['effective_destination']),
+        profileRestricted: json['movie_profile_restricted'] == true ||
+            json['tv_profile_restricted'] == true,
         requestedAt:
             DateTime.tryParse(json['requested_at'] as String? ?? '')?.toLocal(),
         waitReason: json['wait_reason'] as String? ?? '',
@@ -337,15 +408,30 @@ class PendingRequestItem {
       );
 }
 
+String? _profileBlockCode(List? delivery) {
+  for (final entry in delivery ?? const []) {
+    if (entry is! Map || entry['state'] != 'attention') continue;
+    switch (entry['code']) {
+      case 'movie_profile_unavailable':
+      case 'tv_profile_unavailable':
+      case 'missing_tv_profile_restricted':
+        return entry['code'] as String;
+    }
+  }
+  return null;
+}
+
 class BookApprovalResult {
   final RequestStatus? status;
   final Map<BookRequestFormat, RequestStatus> formats;
   final bool isKnown;
+  final String? profileBlockCode;
 
   const BookApprovalResult({
     required this.status,
     required this.formats,
     required this.isKnown,
+    this.profileBlockCode,
   });
 
   factory BookApprovalResult.fromJson(Object? value) {
@@ -385,6 +471,7 @@ class BookApprovalResult {
       status: status,
       formats: formats,
       isKnown: isKnown,
+      profileBlockCode: _profileBlockCode(value['delivery'] as List?),
     );
   }
 }
@@ -490,8 +577,11 @@ class RequestSettingsService {
   }
 
   Future<BookApprovalResult> approve(int id,
-      {String? seasonScope, int? qualityProfileId}) async {
+      {String? seasonScope,
+      int? qualityProfileId,
+      DestinationSelection? destination}) async {
     final body = <String, dynamic>{};
+    if (destination?.key != null) body.addAll(destination!.toJson());
     if (seasonScope != null) body['season_scope'] = seasonScope;
     if (qualityProfileId != null && qualityProfileId != 0) {
       body['quality_profile_id'] = qualityProfileId;
@@ -501,9 +591,77 @@ class RequestSettingsService {
     return BookApprovalResult.fromJson(response.data);
   }
 
+  Future<DestinationOptions> reviewDestinations(
+      int id, String instanceId) async {
+    final response = await _dio.get<Map<String, dynamic>>(
+      '/api/admin/requests/$id/destinations',
+    );
+    final json = response.data!;
+    final review = DestinationOptions.fromJson(json);
+    if (json['request_destinations'] != true ||
+        review.instanceId != instanceId ||
+        (review.applicable && review.revision == null)) {
+      throw const FormatException('Destination review does not match request');
+    }
+    return review;
+  }
+
+  String _destinationSettingsPath(
+      String service, String instanceId, int? userId) {
+    final owner = userId == null ? '' : '/users/$userId';
+    return '/api/admin$owner/request-settings/$service/${Uri.encodeComponent(instanceId)}/destinations';
+  }
+
+  Future<DestinationSettings> getDestinationSettings(
+      String service, String instanceId,
+      {int? userId}) async {
+    final response = await _dio.get<Map<String, dynamic>>(
+      _destinationSettingsPath(service, instanceId, userId),
+    );
+    final json = response.data!;
+    final settings = DestinationSettings.fromJson(json);
+    if (json['request_destinations'] != true ||
+        settings.options.instanceId != instanceId ||
+        settings.options.revision == null ||
+        (userId != null && settings.scope == null)) {
+      throw const FormatException('Invalid destination settings');
+    }
+    return settings;
+  }
+
+  Future<void> updateDestinationDefault(
+      String service, String instanceId, String revision, String? key) async {
+    await _dio.put(_destinationSettingsPath(service, instanceId, null), data: {
+      'policy_revision': revision,
+      'default_destination_key': key,
+    });
+  }
+
+  Future<void> updateDestinationPolicy(
+      String service,
+      String instanceId,
+      int userId,
+      String revision,
+      DestinationScope scope,
+      bool allowChoice,
+      Set<String>? allowedKeys) async {
+    await _dio
+        .put(_destinationSettingsPath(service, instanceId, userId), data: {
+      'policy_revision': revision,
+      'destination_scope': scope.value,
+      'allow_choice': allowChoice,
+      if (allowedKeys != null)
+        'allowed_destination_keys': allowedKeys.toList()..sort(),
+    });
+  }
+
   Future<void> deny(int id, {String? reason}) async {
     await _dio.post('/api/admin/requests/$id/deny',
         data: {if (reason != null && reason.isNotEmpty) 'reason': reason});
+  }
+
+  Future<void> retryRequestProfile(int id) async {
+    await _dio.post('/api/requests/$id/delivery', data: {'action': 'retry'});
   }
 
   /// "Try again" on a request whose author-import wait ended: the server
@@ -518,5 +676,22 @@ class RequestSettingsService {
       return data['message'] as String? ?? '';
     }
     return '';
+  }
+
+  String _profilesPath(int userId, String serviceType, String instanceId) =>
+      '/api/admin/users/$userId/request-settings/$serviceType/'
+      '${Uri.encodeComponent(instanceId)}/profiles';
+
+  Future<RequestProfileSettings> getProfileSettings(
+      int userId, String serviceType, String instanceId) async {
+    final response = await _dio.get<Map<String, dynamic>>(
+        _profilesPath(userId, serviceType, instanceId));
+    return RequestProfileSettings.fromJson(response.data!);
+  }
+
+  Future<void> updateProfileSettings(int userId, String serviceType,
+      String instanceId, Set<int> allowed) async {
+    await _dio.put<void>(_profilesPath(userId, serviceType, instanceId),
+        data: {'allowed_profile_ids': allowed.toList()..sort()});
   }
 }

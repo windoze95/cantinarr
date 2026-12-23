@@ -20,6 +20,37 @@ numbers guarantee compatibility.
 the next deliberate stable release replaces it. Existing catalog installs keep using `latest`
 and therefore follow stable releases too. Use `edge` to follow development.
 
+### PR preview cleanup
+
+The **Cleanup PR Docker Image** workflow runs hourly from the default branch with
+read-only package access by default. Enable scheduled deletion only after a successful
+default-branch dry run authenticates with the real `GITHUB_TOKEN` and verifies the GHCR
+inventory. A local replay of public metadata is insufficient. Only the exact lowercase
+value `true` for the repository Actions variable `CANTINARR_PREVIEW_CLEANUP_DELETE`
+selects the scheduled job with package write access.
+
+Both scheduled modes consider only PRs confirmed closed within the past 30 days (UTC).
+They skip older, future, or invalid closure times and recheck the cutoff before deletion.
+If no candidate on the page qualifies, cleanup skips the manifest scan.
+
+Manual dispatch is independent of the variable, restricted to the default branch, and
+defaults to a read-only dry run. Both manual dry runs and explicit manual deletion include
+older closures.
+Each workflow run rotates to a page of up to 100 candidates in PR-number order and deletes
+at most three eligible versions. A version needs exactly one `pr-N` tag and a confirmed
+closed PR. Cleanup retains SHA aliases and any digest referenced by another tag or its
+nested image indexes, including previews for open or unknown PRs.
+
+On the first eligible closure and before each deletion, cleanup checks every GitHub
+Packages tag against its GHCR digest. It reads up to eight manifests in parallel and
+reuses verified immutable children by digest. A stale connection permits one GET retry.
+DELETE is never retried.
+
+Cleanup stops on metadata errors, disagreement, or scan limits. A stopped run may have
+already removed earlier eligible versions. If a preview remains, check the workflow log
+and use a dry run to inspect that run's page. GitHub Packages does not provide a conditional
+version delete, so a tag or PR change after the final checks can still race deletion.
+
 There can be **only one** active release branch. Its existence gives it ownership of public
 mobile betas and listing updates. Main keeps running CI and publishing `edge`; mobile/listing
 workflows exit without publishing while frozen. Release-branch pushes run CI and build server
@@ -35,7 +66,44 @@ ownership, and unreadable ownership state still fail the publishing check.
 After deleting the release branch, main publishing resumes on its next relevant push or manual
 dispatch. Public TestFlight and Play opt-in links stay the same.
 
+## Docker build dependencies
+
+The Docker image workflow configures Google's public Docker Hub cache,
+[`mirror.gcr.io`](https://docs.cloud.google.com/artifact-registry/docs/pull-cached-dockerhub-images),
+for both the Docker daemon and BuildKit. The daemon uses it when starting BuildKit and QEMU;
+BuildKit uses it for Dockerfile base images. Image references stay canonical, and cache misses
+fall back to Docker Hub. GHCR pulls and publishing use GHCR directly.
+
+If a run fails pulling an image, check which step failed. A failure in **Set up Docker Buildx**
+or **Set up QEMU** uses the daemon's `registry-mirrors` configuration; a failure during a build
+uses `buildkitd-config-inline`. Both are configured in `.github/workflows/docker.yml`.
+
 ## Release procedure
+
+Release workflows install Fastlane 2.241.2 with Ruby 3.3. CI and Play build checks
+install Minitest 6.0.6 for their lane tests. TestFlight distribution installs
+PyJWT 2.15.1 and cryptography 50.0.2 from binary wheels for App Store Connect
+token signing. These are direct package pins; transitive dependencies are still
+resolved at run time, not fully locked. Update the pins with the release-tooling
+tests and verify the publishing workflows before shipping.
+
+### Server-only patch while a phone build awaits review
+
+Keep the submitted phone version/build, original stable tag, and archived candidate receipts
+unchanged. Start the server patch from that stable tag and backport only its fixes; do not
+pull unrelated main development into the patch or bump the native marketing version.
+
+Once the previous server release is promoted and backmerged, its temporary freeze can be
+replaced by the new server patch freeze. Update the new `release/X.Y.Z` ref and delete the
+previous temporary release ref in one atomic Git push so mobile publishing never resumes
+between freezes and two candidate owners never coexist. Verify the expected old ref before
+the push and the single active freeze afterward. The submitted phone build remains identified
+by its immutable source tag and archived receipt, rather than the temporary branch name.
+
+Run exact-source CI, build and test the new server candidate, and record only `server_run`.
+Identify the unchanged phone versions/builds and the compatibility checks actually performed
+in the verification notes. Do not dispatch phone builds, listings, or store submission workflows
+for a web/server-only correction. Promote a new patch tag after validation; never move the old tag.
 
 ### 1. Prepare and freeze
 
@@ -48,6 +116,12 @@ After fetching and verifying the selected main SHA and its green CI run, a maint
 go through PRs targeting the release branch; merge those fixes back to main through a PR as well.
 Every source change invalidates the previous candidate combination and requires new builds and
 verification. Keep unrelated features on main.
+
+For an iOS production update, write the customer-facing What’s New text in the frozen
+candidate’s `app/ios/fastlane/metadata/en-US/release_notes.txt`. Start with
+`Cantinarr X.Y.Z` on its own line and describe the actual changes below it. TestFlight
+`what_to_test.txt` is separate. The production workflow rejects stale notes before upload and
+checks the exact editable version and its uploaded en-US text before submitting for review.
 
 Merge the version/release-notes PR into the release branch. `app/pubspec.yaml` supplies the iOS
 and Android marketing version; build numbers are allocated by each store workflow. The release
@@ -125,6 +199,23 @@ production without uploading another AAB. Repeating an already completed promoti
 a newer production version prevents an older promotion. Verify Play review/publishing state and
 that users can actually install the release.
 
+For a coordinated release, **Publish stable Android APK** (`android-apk.yml`) checks
+the 12 most recent stable GitHub releases daily, so a server-only patch does not hide an
+Android build still in review. It uses the Android build recorded in each release's candidate manifest and waits until the exact version code is live on Play production. Then
+it downloads the Play distribution-signed universal APK, verifies the certificate, package and
+version, and attaches the APK and its SHA-256 checksum. PR and beta builds cannot publish an
+APK. The optional `PLAY_APP_SIGNING_CERT_SHA256` repository variable pins the Play app signing
+certificate, not the upload certificate. Set it if Play offers universal APKs signed with
+different keys.
+
+To attach immediately once both releases are live, or retry an older coordinated release,
+dispatch the workflow from main with its existing `vX.Y.Z` tag. Reruns accept identical assets
+and refuse to overwrite different ones. The workflow does not create releases or change the
+latest server tag, so mobile-only promotions without a matching stable GitHub release do not
+get an APK here. For the first UnifiedPush APK, test the actual release asset on Android
+without Google Play Services: fresh install, working ntfy delivery and notification taps,
+and in-place upgrade from an earlier Play-signed build.
+
 For a server release, tag the tested candidate SHA:
 
 ```bash
@@ -155,7 +246,8 @@ requiring a mobile update users cannot obtain.
 ### 4. Close the release
 
 Verify the GHCR digests, GitHub Release assets, store availability, and the recorded versions on
-real installations. Update the Umbrel catalog's version and `tag@<multi-arch digest>` in a small
+real installations. On the public App Store, verify both the version and its What’s New text.
+Update the Umbrel catalog's version and `tag@<multi-arch digest>` in a small
 PR; the other catalogs either follow stable `latest` or have tag-update bots (details in
 `AGENTS.md`). If the release branch gained fixes, merge it back to main through a PR using
 **Create a merge commit**. This retains the released commit and its tag in main's history,
@@ -336,7 +428,11 @@ If the track is paused, choose **Resume track** and send its activation from Pub
 for review too. Confirm the track is **Active** and the release is available before advertising
 the beta; a paused track does not deliver installs or updates.
 
-The public opt-in link is <https://play.google.com/apps/testing/codes.julian.cantinarr>. Open
+The production download is <https://play.google.com/store/apps/details?id=codes.julian.cantinarr>.
+Use that destination for normal installation links and prompts. Beta enrollment is optional
+and belongs in tester instructions, not the production acquisition flow.
+
+The tester opt-in link is <https://play.google.com/apps/testing/codes.julian.cantinarr>. Open
 testers join there without an email-list or Google Group invitation. Eligible public-beta-owner
 builds go to both open and closed testing automatically. Keep the existing **alpha** track
 active during the transition: existing closed testers continue receiving the same builds
@@ -347,6 +443,15 @@ after the transition. Production releases remain a separate decision.
 
 Listing copy, graphics, and screenshots are code, managed with fastlane's layouts:
 
+Mobile build notes come from the exact source checkout selected for that upload. Update
+Android `changelogs/default.txt` and iOS `app/ios/fastlane/what_to_test.txt` when the build's
+user-visible behavior changes. The publishing workflow validates nonempty notes and store
+character limits before building the binary. Version headings come from the actual build,
+so keep handwritten version headings out of these source files. Play candidates carry
+readable notes through promotion to production; TestFlight adds the actual build number. Owner-only
+previews append their reviewed PR and commit identity after the meaningful notes. Production
+and public beta notes do not replace the changelog with internal channel metadata.
+
 - Play: `app/android/fastlane/metadata/android/en-US/` — `title.txt` (30 chars max),
   `short_description.txt` (80), `full_description.txt` (4000), `changelogs/default.txt`
   ("what's new", rides along with every AAB upload), `images/icon.png` (512×512),
@@ -355,8 +460,9 @@ Listing copy, graphics, and screenshots are code, managed with fastlane's layout
   `description.txt` (4000), `keywords.txt` (100), `promotional_text.txt` (170),
   `release_notes.txt`, `support_url.txt`, `marketing_url.txt`, `privacy_url.txt`,
   `copyright.txt`; categories in `app/ios/fastlane/metadata/{primary,secondary}_category.txt`;
-  screenshots in `app/ios/fastlane/screenshots/en-US/` (device class inferred from pixel size:
-  1320×2868 = iPhone 6.9", 2064×2752 = iPad 13").
+  screenshots in `app/ios/fastlane/screenshots/en-US/`. Fastlane infers device class from
+  pixel size: 1320×2868 for iPhone 6.9", 2064×2752 or 2752×2064 for iPad 13", and
+  1398×2034 or 2853×2007 for the two iPhone Duo placements.
 
 `.github/workflows/storelisting.yml` pushes the listings to both consoles whenever a merge to
 unfrozen `main` touches those paths, or via manual dispatch with a platform picker. Changes on
@@ -369,7 +475,7 @@ gracefully until `PLAY_SERVICE_ACCOUNT_JSON` exists; App Store sync uses the exi
 
 ### Screenshots
 
-Store screenshots are generated, not hand-taken:
+The iPhone 6.9", iPad 13", Play phone, and Play 10" tablet captures use the screenshot harness.
 
 The original screenshot profiles intentionally have no Music tab or Music module in their navigation.
 Preserve that configuration when refreshing their UI or adding the separate Music screenshot: the different navigation
@@ -383,25 +489,38 @@ profile hides Music explicitly, since admins can browse its catalog without Lida
    `flutter build web --release --no-pub -t test/preview/screenshot_main.dart -o build/web_screens`.
 3. Serve `build/web_screens` (e.g. `python3 -m http.server 8787 -d build/web_screens`) and run
    `cd app/tool/screenshots && npm install && node shoot.js http://localhost:8787 out`.
-   `shoot.js` drives system Chrome via Playwright at exact store pixel sizes (viewport ×
+   `shoot.js` drives system Chrome via Playwright at the capture pixel sizes (viewport ×
    deviceScaleFactor): iPhone 6.9" 1320×2868, iPad 13" 2064×2752, Play phone 1080×2400,
    Play 10" tablet 1600×2560. Routes and per-shot interactions live in `routes.js`.
    To capture only Music, append an empty device filter and `music`:
    `node shoot.js http://localhost:8787 out '' music`.
-4. Copy the outputs into the two fastlane screenshot directories above and commit; the merge
-   syncs them to the consoles.
+4. When refreshing a shot, replace its corresponding file in the Fastlane directory above.
+   Capture numbering can differ from listing order, so use the committed slot for that shot.
+   For iOS, update the reviewed dimensions and SHA-256 in
+   `app/ios/fastlane/screenshot_gallery.txt` and the gallery fixture in
+   `scripts/tests/test_appstore_release.rb`. The listing workflow syncs the committed directories.
 
-The stores cap what they will show: **10 screenshots per App Store device size, 8 per Play
-device type**. A shot's `skip` list in `routes.js` is how the two sets diverge — the numbering is
-assigned per device after skips, so each store gets a contiguous run. Demo dates (calendars,
-import times) are anchored to the run date rather than written down, because the Releases and
-Recently Added screens filter by recency: a hard-coded date eventually shoots an empty screen
-that looks like a real answer.
+The stores cap what they will show: **10 screenshots per App Store display set, 8 per Play
+device type**. A shot's `skip` list in `routes.js` controls which capture profiles include it.
+The script numbers captures per device after skips. Demo dates (calendars, import times) are
+anchored to the run date because Releases and Recently Added filter by recency.
 
-Music occupies App Store slot 9, replacing TV home. On Play, the TV library screenshot
-moves from slot 8 to slot 5, replacing Movie detail; Music takes slot 8. Apply this order to
-both phone and tablet sets. Refresh stale UI from the current app while keeping the original
-views and their navigation without Music.
+The App Store iPhone 6.9" and iPad 13" listings both use Music in slot 3. The iPad set uses
+landscape for slots 1–5 and portrait for slots 6–10. The Play phone and 10" tablet listings
+both use TV Library in slot 5 and Music in slot 8.
+
+The iPhone Duo listing uses the two branded simulator captures in
+[`branding/storefront/ios-duo/en-US/`](../branding/storefront/ios-duo/en-US/README.md).
+Fastlane uploads them to one `APP_IPHONE_DUO` set, with `iphoneduo_01_outer_portrait.png`
+first and `iphoneduo_02_inner_landscape.png` second. The Play listing has only the phone and
+10" tablet galleries. The App Store production metadata lane uploads the gallery from the
+selected frozen candidate, using `APP_STORE_SCREENSHOTS_PATH`; the review submission step
+uses the same frozen path and skips screenshot uploads. Every iOS metadata sync checks the
+complete reviewed `en-US` gallery before writing and stops if the editable version, or the
+live version a new editable version would inherit, has an unexpected screenshot set.
+After sync and again before submission, Fastlane verifies the selected editable version's
+screenshot order, processing state, and original-file checksums.
+
 The Downloads screenshot uses the Content view, with artwork and progress grouped by title.
 
 Music uses the real album selection from the README, captured from ListenBrainz on 2026-09-26.
@@ -420,8 +539,11 @@ The Play 512 icon and the 1024×500 feature graphic derive from the committed 10
 changes (tests, dev tooling, and markdown excluded). It opens with a `gate` job that waits for the
 `CI` run on that exact commit and fails if it isn't green, so no IPA is even built from a commit
 the suite hasn't passed — an upload is irreversible and burns a build number permanently.
-Build number = latest TestFlight build + 1 (`next_build_number` lane in
-`app/ios/fastlane/Fastfile`); signing is manual via the `IOS_DIST_CERT_*` and
+The `next_build_number` lane in `app/ios/fastlane/Fastfile` reads every page of iOS builds
+across all marketing versions and chooses the highest build number + 1. Expired, processing,
+and failed uploads remain counted; a marketing version bump never resets the counter.
+Historical dotted build numbers contribute their leading integer, so the next integer exceeds
+them too. Signing is manual via the `IOS_DIST_CERT_*` and
 `IOS_PROVISIONING_PROFILE_BASE64` secrets (team `2M54LKDR89`, bundle `codes.julian.cantinarr`).
 Capability/entitlement changes invalidate the provisioning profile — regenerate it and update the
 secret.
@@ -503,12 +625,14 @@ must also accept any pending Apple developer agreement in the console.
    permission is granted still needs review. Confirm linked-to-user answers and the live console
    selections before submission. Do not reuse the previous categorical "Data Not Collected"
    answer without that review. See [the privacy policy](privacy-policy.md).
-3. Age rating questionnaire: all descriptors None, gambling No, unrestricted web access No
-   (the in-app web view is scoped to auth/help flows). Strictly accurate result is 4+; setting
-   "Mature/Suggestive Themes: Infrequent/Mild" → **12+** is the conservative choice for an app
-   that displays TMDB artwork for arbitrary titles, and is what comparable media managers use.
+3. Age rating questionnaire: review Apple's current questions against the app's actual features
+   and catalog artwork/descriptions. Account for household issue messaging and server-enforced
+   kids content controls. The app has no unrestricted web access, public social feed, advertising,
+   or gambling. Do not reuse an all-None questionnaire or assume a fixed rating across operating
+   systems and regions. Review the calculated ratings before saving.
 4. Content rights: the app shows third-party content (TMDB metadata/artwork) → confirm you have
-   the rights (TMDB public API terms; attribution included in the listing copy).
+   the necessary permissions. **Settings > About** includes TMDB's approved logo and required
+   notice; keep both with the app under [TMDB's attribution requirements](https://developer.themoviedb.org/docs/faq).
 5. App availability + price (free), and App Review notes: reviewers need a reachable Cantinarr
    server — paste the demo server URL and a fresh connect link into the review notes before every
    submission.

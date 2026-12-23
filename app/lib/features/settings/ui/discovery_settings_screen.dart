@@ -1,3 +1,6 @@
+import '../../discover/ui/browse_labels.dart';
+import 'settings_labels.dart';
+import 'package:cantinarr/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/layout/adaptive.dart';
@@ -6,6 +9,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/settings_highlight.dart';
 import '../../../core/widgets/status_pill.dart';
 import '../../../core/widgets/unsaved_changes_guard.dart';
+import '../../../core/widgets/settings_save_action.dart';
 import '../../auth/logic/auth_provider.dart';
 import '../../discover/logic/discovery_access.dart';
 import '../data/credentials_service.dart';
@@ -46,6 +50,11 @@ class _DiscoverySettingsScreenState
   bool _isLoading = true;
   String? _error;
   bool _saving = false;
+  // A stored credential must not be sent again if the settings write or
+  // capability reload fails. Keep Save available to finish those steps.
+  bool _refreshAfterCredentials = false;
+  bool _hasChanges() =>
+      _refreshAfterCredentials || _draft.hasChanges(_draftValues);
 
   final _tmdbController = TextEditingController();
   final _traktIdController = TextEditingController();
@@ -73,7 +82,7 @@ class _DiscoverySettingsScreenState
 
   String _friendlyError(Object e) {
     final m = RegExp(r'"error":"([^"]+)"').firstMatch(e.toString());
-    return m != null ? m.group(1)! : 'Something went wrong';
+    return m != null ? m.group(1)! : context.l10n.notificationSomethingWrong;
   }
 
   Future<void> _load() async {
@@ -118,6 +127,8 @@ class _DiscoverySettingsScreenState
       }
       if (creds.isNotEmpty) {
         await _credentialsService.update(creds);
+        if (!mounted) return;
+        _refreshAfterCredentials = true;
         _tmdbController.clear();
         _traktIdController.clear();
         // Capability flags (services.tmdb/trakt) live in /api/config.
@@ -127,26 +138,28 @@ class _DiscoverySettingsScreenState
       if (!mounted) return;
       _edited = saved;
       _draft.markSaved(_draftValues);
-      final refreshed = creds.isEmpty ? null : await _reloadAfterCreds();
+      final refreshed =
+          _refreshAfterCredentials ? await _reloadAfterCreds() : null;
       if (!mounted) return;
       setState(() {
         _edited = refreshed ?? saved;
+        _refreshAfterCredentials = false;
         _draft.markSaved(_draftValues);
-        _saving = false;
       });
       try {
         await ref.read(authProvider.notifier).refreshConfig();
       } catch (_) {}
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Saved')),
+        SnackBar(content: Text(context.l10n.settingsSaved)),
       );
     } catch (e) {
       if (!mounted) return;
-      setState(() => _saving = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(_friendlyError(e))),
       );
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -167,17 +180,20 @@ class _DiscoverySettingsScreenState
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Remove $label?'),
-        content: Text(message ?? 'This will disable the $label integration.'),
+        title:
+            Text(context.l10n.settingsMessageRemoveValue1((label).toString())),
+        content: Text(message ??
+            context.l10n.settingsMessageThisWillDisableTheValue1Integration(
+                (label).toString())),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: Text(context.l10n.settingsCancel),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child:
-                const Text('Remove', style: TextStyle(color: AppTheme.error)),
+            child: Text(context.l10n.settingsRemove,
+                style: TextStyle(color: AppTheme.error)),
           ),
         ],
       ),
@@ -195,26 +211,30 @@ class _DiscoverySettingsScreenState
         if (refreshed != null) _edited = refreshed;
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$label credential removed')),
+        SnackBar(
+            content: Text(context.l10n
+                .settingsMessageValue1CredentialRemoved((label).toString()))),
       );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to remove: $e')),
+        SnackBar(
+            content: Text(context.l10n
+                .settingsMessageFailedToRemoveValue1((e).toString()))),
       );
     }
   }
 
   @override
   Widget build(BuildContext context) => UnsavedChangesGuard(
-        hasChanges: () => _draft.hasChanges(_draftValues),
+        hasChanges: _hasChanges,
         isSaving: _saving,
         child: _buildPage(context),
       );
 
   Widget _buildPage(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Discover')),
+      appBar: AppBar(title: Text(context.l10n.settingsDiscover)),
       body: CenteredContent(
         child: _isLoading
             ? const Center(
@@ -226,17 +246,31 @@ class _DiscoverySettingsScreenState
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Text(_error ?? 'Something went wrong',
+                          Text(
+                              _error ?? context.l10n.notificationSomethingWrong,
                               style: const TextStyle(color: AppTheme.error),
                               textAlign: TextAlign.center),
                           const SizedBox(height: 12),
                           ElevatedButton(
-                              onPressed: _load, child: const Text('Retry')),
+                              onPressed: _load,
+                              child: Text(context.l10n.settingsRetry)),
                         ],
                       ),
                     ),
                   )
-                : _buildBody(_edited!),
+                : SettingsSaveAction(
+                    hasChanges: _hasChanges,
+                    edits:
+                        Listenable.merge([_tmdbController, _traktIdController]),
+                    button: (focus) => SettingsSaveButton(
+                      key: const Key('discovery-save'),
+                      focusNode: focus,
+                      label: context.l10n.settingsSave,
+                      saving: _saving,
+                      onPressed: _save,
+                    ),
+                    content: (save) => _buildBody(_edited!, save),
+                  ),
       ),
     );
   }
@@ -266,10 +300,11 @@ class _DiscoverySettingsScreenState
           children: [
             Flexible(
               child: Text(
-                source.label,
+                settingsModelLabel(context, source.label),
                 style: TextStyle(
-                  color:
-                      selectable ? AppTheme.textPrimary : AppTheme.textSecondary,
+                  color: selectable
+                      ? AppTheme.textPrimary
+                      : AppTheme.textSecondary,
                   fontWeight: FontWeight.w500,
                 ),
               ),
@@ -277,7 +312,7 @@ class _DiscoverySettingsScreenState
             if (source.recommended) ...[
               const SizedBox(width: 8),
               StatusPill(
-                text: 'Recommended',
+                text: context.l10n.settingsRecommended,
                 color: selectable ? AppTheme.accent : AppTheme.textSecondary,
               ),
             ],
@@ -285,37 +320,31 @@ class _DiscoverySettingsScreenState
         ),
         subtitle: Text(
           selectable
-              ? source.description
-              : 'Add a Trakt client ID below to use this.',
+              ? settingsModelLabel(context, source.description)
+              : context.l10n.settingsAddATraktClientIdBelowToUse,
           style: const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
         ),
       ),
     );
   }
 
-  Widget _buildBody(DiscoverySettings edited) {
+  Widget _buildBody(DiscoverySettings edited, Widget save) {
     return ListView(
       // Build every child while a settings-search highlight needs to find
       // its anchor (see SettingsHighlight).
       cacheExtent: SettingsHighlight.cacheExtentFor(widget.highlightId),
       padding: const EdgeInsets.symmetric(vertical: 8),
       children: [
-        const Padding(
+        Padding(
           padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
           child: Text(
-            'These settings shape the headline row on the Movies and TV tabs, '
-            'and movie and TV recommendation rows. Search is never filtered. '
-            'Books use Open Library, and music uses ListenBrainz and MusicBrainz, '
-            'with no extra account or API key. These source and English-only '
-            'settings do not apply to books or music. Admins can browse before '
-            'connecting a service; requests and book/music search need a connection.',
+            context.l10n.settingsTheseSettingsShapeTheHeadlineRowOnThe,
             style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
           ),
         ),
-        const _SectionLabel('Row source'),
-        for (final source in edited.sources)
-          _sourceTile(edited, source),
-        const _SectionLabel('Language'),
+        _SectionLabel(context.l10n.settingsRowSource),
+        for (final source in edited.sources) _sourceTile(edited, source),
+        _SectionLabel(context.l10n.settingsLanguage),
         SettingsHighlight(
           anchorId: SettingsAnchors.discoveryEnglishOnly,
           highlightId: widget.highlightId,
@@ -323,19 +352,18 @@ class _DiscoverySettingsScreenState
             value: edited.englishOnly,
             onChanged: (v) =>
                 setState(() => _edited = edited.copyWith(englishOnly: v)),
-            title: const Text(
-              'Only show English-language titles',
+            title: Text(
+              context.l10n.settingsOnlyShowEnglishLanguageTitles,
               style: TextStyle(
                   color: AppTheme.textPrimary, fontWeight: FontWeight.w500),
             ),
-            subtitle: const Text(
-              'Hides titles whose original language is not English from the '
-              'movie and TV discovery and recommendation rows. Search still finds everything.',
+            subtitle: Text(
+              context.l10n.settingsHidesTitlesWhoseOriginalLanguageIsNotEnglish,
               style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
             ),
           ),
         ),
-        const _SectionLabel('Covers'),
+        _SectionLabel(context.l10n.settingsCovers),
         SettingsHighlight(
           anchorId: SettingsAnchors.discoveryCover4KBadges,
           highlightId: widget.highlightId,
@@ -345,30 +373,27 @@ class _DiscoverySettingsScreenState
             // A server that predates the setting would silently drop it.
             onChanged: edited.cover4KBadges == null
                 ? null
-                : (v) => setState(
-                    () => _edited = edited.copyWith(cover4KBadges: v)),
-            title: const Text(
-              'Show 4K badges',
+                : (v) =>
+                    setState(() => _edited = edited.copyWith(cover4KBadges: v)),
+            title: Text(
+              context.l10n.settingsShow4KBadges,
               style: TextStyle(
                   color: AppTheme.textPrimary, fontWeight: FontWeight.w500),
             ),
             subtitle: Text(
               edited.cover4KBadges == null
-                  ? 'Update your Cantinarr server to show 4K badges.'
-                  : 'Marks movie and show covers when the library\'s copy '
-                      'is 4K, for everyone on this server.',
+                  ? context.l10n.settingsUpdateYourCantinarrServerToShow4KBadges
+                  : context.l10n.settingsMarksMovieAndShowCoversWhenTheLibrary,
               style:
                   const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
             ),
           ),
         ),
-        const _SectionLabel('Discover tabs'),
-        const Padding(
+        _SectionLabel(context.l10n.settingsDiscoverTabs),
+        Padding(
           padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          child: Text(
-              'These choices hide unconfigured catalogs during initial setup. '
-              'After the first instance is added, Discover pages appear only '
-              'for accounts assigned to the matching service, including admins.'),
+          child: Text(context.l10n
+              .settingsTheseChoicesHideUnconfiguredCatalogsDuringInitialSetup),
         ),
         if (edited.hiddenWhenUnconfigured == null)
           const Padding(
@@ -379,8 +404,10 @@ class _DiscoverySettingsScreenState
             anchorId: SettingsAnchors.discoveryTabAnchors[tab.mediaType]!,
             highlightId: widget.highlightId,
             child: SwitchListTile(
-              title: Text(
-                  "Hide ${tab.label} when ${tab.serviceName} isn't connected"),
+              title: Text(context.l10n
+                  .settingsMessageHideValue1WhenValue2IsnTConnected(
+                      browseLabel(context, tab.label),
+                      (tab.serviceName).toString())),
               value: edited.hiddenWhenUnconfigured?[tab.mediaType] ?? false,
               onChanged: edited.hiddenWhenUnconfigured == null || _saving
                   ? null
@@ -391,7 +418,7 @@ class _DiscoverySettingsScreenState
                           })),
             ),
           ),
-        const _SectionLabel('Credentials'),
+        _SectionLabel(context.l10n.settingsCredentials),
         // Trakt leads: it is the credential that unlocks a source, while
         // TMDB is an optional override of the built-in key.
         Padding(
@@ -401,19 +428,18 @@ class _DiscoverySettingsScreenState
             highlightId: widget.highlightId,
             child: CredentialSection(
               title: 'Trakt',
-              description: 'Trending, popular lists, and the calendar run '
-                  'on Cantinarr\'s built-in Trakt app out of the box. Add '
-                  'your own client ID to use your Trakt application instead.',
+              description:
+                  context.l10n.settingsTrendingPopularListsAndTheCalendarRunOn,
               isConfigured:
                   _credentials?.isConfigured('trakt_client_id') ?? false,
               builtinActive: _credentials?.traktUsingBuiltin ?? false,
               controller: _traktIdController,
-              hint: 'Trakt client ID',
+              hint: context.l10n.settingsTraktClientId,
               onDelete: () => _deleteCredential(
                 'trakt_client_id',
                 'Trakt',
-                message: 'Your client ID will be removed and '
-                    'Cantinarr\'s built-in app takes over.',
+                message:
+                    context.l10n.settingsYourClientIdWillBeRemovedAndCantinarr,
               ),
             ),
           ),
@@ -425,19 +451,18 @@ class _DiscoverySettingsScreenState
             highlightId: widget.highlightId,
             child: CredentialSection(
               title: 'TMDB',
-              description: 'Discovery and search run on Cantinarr\'s '
-                  'built-in key out of the box. Add your own '
-                  'access token to use your TMDB account instead.',
+              description:
+                  context.l10n.settingsDiscoveryAndSearchRunOnCantinarrSBuilt,
               isConfigured:
                   _credentials?.isConfigured('tmdb_access_token') ?? false,
               builtinActive: _credentials?.tmdbUsingBuiltin ?? false,
               controller: _tmdbController,
-              hint: 'TMDB access token',
+              hint: context.l10n.settingsTmdbAccessToken,
               onDelete: () => _deleteCredential(
                 'tmdb_access_token',
                 'TMDB',
-                message: 'Your token will be removed and '
-                    'Cantinarr\'s built-in key takes over.',
+                message:
+                    context.l10n.settingsYourTokenWillBeRemovedAndCantinarrS,
               ),
             ),
           ),
@@ -446,25 +471,7 @@ class _DiscoverySettingsScreenState
           padding: const EdgeInsets.fromLTRB(16, 24, 16, 16),
           child: SizedBox(
             width: double.infinity,
-            child: ElevatedButton(
-              key: const Key('discovery-save'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.accent,
-                foregroundColor: AppTheme.onAccent,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              onPressed: _saving ? null : _save,
-              child: _saving
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        color: AppTheme.onAccent,
-                        strokeWidth: 2,
-                      ),
-                    )
-                  : const Text('Save'),
-            ),
+            child: save,
           ),
         ),
       ],

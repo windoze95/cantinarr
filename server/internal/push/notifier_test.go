@@ -41,6 +41,20 @@ type notificationCapture struct {
 	ch chan map[string]any
 }
 
+// Policy fixtures model one active relay device per account. Keep the fixture
+// ID visibly distinct from a user ID so a user-wide send fails these tests.
+func seedAudienceDevices(t *testing.T, database *sql.DB) {
+	t.Helper()
+	mustExec(t, database, `INSERT OR IGNORE INTO devices(id,user_id,device_name)
+		SELECT 'fixture-'||id,id,'test' FROM users;
+		INSERT OR IGNORE INTO push_bindings(id,device_id,slot,transport,gateway_row)
+		SELECT id,id,'active','ios',id FROM devices WHERE id LIKE 'fixture-%';
+		CREATE TEMP TRIGGER IF NOT EXISTS fixture_devices AFTER INSERT ON users BEGIN
+			INSERT OR IGNORE INTO devices(id,user_id,device_name) VALUES('fixture-'||NEW.id,NEW.id,'test');
+			INSERT OR IGNORE INTO push_bindings(id,device_id,slot,transport,gateway_row) VALUES('fixture-'||NEW.id,'fixture-'||NEW.id,'active','ios','fixture-'||NEW.id);
+		END;`)
+}
+
 // newNotifierTestGateway stands up a mock gateway and returns an already-
 // enrolled push.Manager wired to it (explicit key, so resolveAPIKey never
 // touches the cipher or settings) plus a capture of POST /v1/notifications
@@ -49,6 +63,7 @@ type notificationCapture struct {
 func newNotifierTestGateway(t *testing.T, database *sql.DB) (*Manager, *notificationCapture) {
 	t.Helper()
 	cap := &notificationCapture{ch: make(chan map[string]any, 4)}
+	seedAudienceDevices(t, database)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/notifications" {
 			raw, _ := io.ReadAll(r.Body)
@@ -84,10 +99,14 @@ func (c *notificationCapture) waitForNotification(t *testing.T) map[string]any {
 func userIDsOf(t *testing.T, body map[string]any) []string {
 	t.Helper()
 	to, _ := body["to"].(map[string]any)
-	raw, _ := to["user_ids"].([]any)
+	if _, ok := to["user_ids"]; ok {
+		t.Fatal("user-wide gateway fanout")
+	}
+	raw, _ := to["device_ids"].([]any)
 	ids := make([]string, len(raw))
 	for i, v := range raw {
-		ids[i], _ = v.(string)
+		id, _ := v.(string)
+		ids[i] = strings.TrimPrefix(id, "fixture-")
 	}
 	return ids
 }
@@ -191,6 +210,13 @@ func TestDecisionMessageScopesBookDenialAndBothApproval(t *testing.T) {
 	})
 	if approved != "Flock eBook and Audiobook are on the way" {
 		t.Fatalf("approved body = %q", approved)
+	}
+	_, exact := decisionMessage(map[string]interface{}{
+		"decision": "approved", "media_type": "book", "title": "The Hobbit · Andy Serkis",
+		"book_format": "audiobook", "exact_narration": true,
+	})
+	if exact != "The Hobbit · Andy Serkis was approved for delivery to the library" {
+		t.Fatalf("recording approval must only announce the decision: %q", exact)
 	}
 	_, movie := decisionMessage(map[string]interface{}{
 		"decision": "approved", "media_type": "movie", "title": "The Matrix",
@@ -600,7 +626,7 @@ func TestNotifierDisabledClientIsNoop(t *testing.T) {
 	n.NotifyAdmins("request_pending", map[string]interface{}{"title": "X"})
 	n.NotifyNewMovie("The Matrix", 603, seedPushLibrary(t, database, "radarr"))
 	n.NotifyNewEpisode("Severance", 95396, seedPushLibrary(t, database, "sonarr"))
-	n.NotifyNewBook("Ahsoka", "29749107", "books-a", "ebook")
+	n.NotifyNewBook("Ahsoka", "29749107", "books-a", "ebook", 1)
 	n.NotifyUpgradedMovie("The Matrix", 603, "")
 	n.NotifyUpgradedEpisode("Severance", 95396, "")
 	n.NotifyUpgradedBook("Ahsoka", "29749107", "books-a", "ebook")
@@ -942,7 +968,7 @@ func TestNotifyNewBookScopesRecipientsAndCarriesBookIdentity(t *testing.T) {
 	grantPinnedPushFixtures(t, database)
 	n := NewNotifier(database, mgr, nil)
 
-	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "ebook")
+	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "ebook", 1)
 
 	body := cap.waitForNotification(t)
 	ids := userIDsOf(t, body)
@@ -991,7 +1017,7 @@ func TestNotifyNewBookAudiobookCopyAndNoUngrantedRecipients(t *testing.T) {
 	grantPinnedPushFixtures(t, database)
 	n := NewNotifier(database, mgr, nil)
 
-	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "audiobook")
+	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "audiobook", 2)
 
 	body := cap.waitForNotification(t)
 	ids := userIDsOf(t, body)
@@ -1017,7 +1043,7 @@ func TestNotifyNewBookNoEligibleRecipientsIsNoop(t *testing.T) {
 	grantPinnedPushFixtures(t, database)
 	n := NewNotifier(database, mgr, nil)
 
-	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "ebook")
+	n.NotifyNewBook("Ahsoka (Star Wars)", "29749107", "books-a", "ebook", 1)
 
 	select {
 	case <-cap.ch:
@@ -1117,12 +1143,19 @@ func TestNotifierPrunesDeadTokenOnPrunedResult(t *testing.T) {
 
 	// A mock gateway that reports the token as pruned on send.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/devices" {
+			_, _ = io.WriteString(w, `{"id":"gateway-row"}`)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"sent":0,"failed":1,"results":[{"device_id":"dev-dead","token":"tok-dead","platform":"ios","ok":false,"pruned":true,"error":"unregistered"}]}`)
+		_, _ = io.WriteString(w, `{"sent":0,"failed":1,"results":[{"device_id":"gateway-row","token":"tok-dead","platform":"ios","ok":false,"pruned":true,"error":"unregistered"}]}`)
 	}))
 	t.Cleanup(srv.Close)
 
-	mgr := NewManager(database, nil, srv.URL, "pgk_test", "", "Cantinarr", nil)
+	mgr := NewManager(database, testCipher(t), srv.URL, "pgk_test", "", "Cantinarr", nil)
+	if err := mgr.MigrateLegacyBindings(); err != nil {
+		t.Fatal(err)
+	}
 	if mgr.Ensure(context.Background()) == nil {
 		t.Fatal("Ensure returned nil")
 	}
@@ -1136,7 +1169,7 @@ func TestNotifierPrunesDeadTokenOnPrunedResult(t *testing.T) {
 	deadline := time.After(2 * time.Second)
 	for {
 		var count int
-		if err := database.QueryRow("SELECT COUNT(*) FROM push_tokens WHERE token = 'tok-dead'").Scan(&count); err != nil {
+		if err := database.QueryRow("SELECT COUNT(*) FROM push_bindings WHERE device_id='dev-dead'").Scan(&count); err != nil {
 			t.Fatalf("count tokens: %v", err)
 		}
 		if count == 0 {

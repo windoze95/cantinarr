@@ -1,7 +1,6 @@
 // data_arr.go — fixture state for the fake Radarr v3 and Sonarr v3 APIs
 // (library docs, queues, history, releases, manual-import candidates) plus
-// the cross-domain hooks arrOnRequestStarted / arrOnRequestCompleted
-// (contract.md §7). Library documents are built FROM the shared catalog
+// the request download simulation (contract.md §7). Library documents are built FROM the shared catalog
 // (demoMovies / demoShows via findMovie / findShow); this file only stores
 // arr-side state (files, monitoring, queue, history) keyed by TMDB id.
 //
@@ -13,6 +12,9 @@ package main
 
 import (
 	"fmt"
+	"maps"
+	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +41,7 @@ var (
 	// Sonarr library, seed order = demoShows order (series id = index+1).
 	arrSSeries       []*arrSonarrSeries
 	arrSSeriesByTmdb = map[int]*arrSonarrSeries{}
+	arrSNextSeriesID = 2000 // Seeded siblings use IDs starting at 1001.
 	arrSQueue        []*arrQueueItem
 	arrSHistory      []*arrHistoryRec
 )
@@ -49,6 +52,7 @@ var (
 type arrRadarrMovie struct {
 	ID           int
 	TmdbID       int
+	InstanceID   string
 	Monitored    bool
 	HasFile      bool
 	IsAvailable  bool
@@ -62,7 +66,7 @@ type arrRadarrMovie struct {
 	Physical     string // RFC3339 or ""
 	// The editable document fields the app's Edit Movie screen round-trips
 	// through PUT /movie/{id} (radarr_api_service.dart updateMovieFields).
-	QualityProfileID    int    // one of arrQualityProfilesJSON's ids
+	QualityProfileID    int    // one of the library's request profile ids
 	MinimumAvailability string // tba | announced | inCinemas | released
 	Path                string // arr-side folder ("" = derived from the title)
 	Tags                []int  // ids from GET /tag; never nil in rendered JSON
@@ -71,6 +75,7 @@ type arrRadarrMovie struct {
 // arrEpisodeFile is the arr-side state of one downloaded episode. The file
 // id is derived (100000 + episode id) so it is unique and stable.
 type arrEpisodeFile struct {
+	ID           int // new imports receive a fresh file identity
 	Size         int64
 	QualityName  string
 	CutoffNotMet bool
@@ -81,6 +86,7 @@ type arrEpisodeFile struct {
 type arrSonarrSeries struct {
 	ID               int
 	TmdbID           int
+	InstanceID       string
 	Monitored        bool
 	SeasonFolder     bool
 	Path             string
@@ -163,6 +169,7 @@ var arrQualityMeta = map[string]struct {
 }{
 	"Bluray-1080p": {7, "bluray", 1080},
 	"WEBDL-1080p":  {3, "webdl", 1080},
+	"WEBDL-2160p":  {18, "webdl", 2160},
 	"Bluray-720p":  {6, "bluray", 720},
 	"WEBDL-720p":   {5, "webdl", 720},
 	"HDTV-720p":    {4, "television", 720},
@@ -195,19 +202,14 @@ func arrLangs() []map[string]any {
 }
 
 // arrDefaultQualityProfileID is the profile every seeded library record is
-// on. It must name a row of arrQualityProfilesJSON, or the editors show an
-// unknown profile; the request-settings fixtures (reqRadarrProfiles /
-// reqSonarrProfiles in data_requests.go) carry the same two rows so a
-// request made with profile 1 lands on a profile the arr actually has.
+// on. It must name a profile in the fake arr's shared request fixtures.
 const arrDefaultQualityProfileID = 1
 
-// arrQualityProfilesJSON serves GET /qualityprofile for both fakes
-// (id AND name are hard-required by the app).
-func arrQualityProfilesJSON() []map[string]any {
-	return []map[string]any{
-		{"id": 1, "name": "HD-1080p"},
-		{"id": 2, "name": "Ultra-HD 2160p"},
+func arrRequestQuality(profileID int) string {
+	if profileID == 2 {
+		return "WEBDL-2160p"
 	}
+	return "WEBDL-1080p"
 }
 
 // arrRadarrTagsJSON serves Radarr's GET /tag: a bare array of {id, label}
@@ -351,6 +353,38 @@ func arrSeedFixtures() {
 
 	arrSeedRadarr(now)
 	arrSeedSonarr(now)
+	arrSeedSiblingLibraries()
+}
+
+func arrSeedSiblingLibraries() {
+	for _, m := range arrRMovies {
+		m.InstanceID = instRadarr
+		if m.TmdbID%3 == 0 {
+			copy := *m
+			copy.ID, copy.InstanceID = arrRNextMovieID, instRadarr4K
+			copy.Tags = append([]int{}, m.Tags...)
+			copy.Path = "/movies-4k/" + path.Base(m.Path)
+			arrRNextMovieID++
+			arrRMovies = append(arrRMovies, &copy)
+		}
+	}
+	for _, st := range arrSSeries {
+		st.InstanceID = instSonarr
+		if st.TmdbID%3 == 0 {
+			copy := *st
+			copy.ID, copy.InstanceID = 1000+st.ID, instSonarrAnime
+			copy.Path = "/anime/" + path.Base(st.Path)
+			copy.Tags = append([]int{}, st.Tags...)
+			copy.SeasonMonitored = maps.Clone(st.SeasonMonitored)
+			copy.EpMonitored = maps.Clone(st.EpMonitored)
+			copy.Files = make(map[int]*arrEpisodeFile, len(st.Files))
+			for id, file := range st.Files {
+				f := *file
+				copy.Files[id] = &f
+			}
+			arrSSeries = append(arrSSeries, &copy)
+		}
+	}
 }
 
 // arrSeedRadarr builds the Radarr library from the shared catalog: 8 films
@@ -415,7 +449,18 @@ func arrSeedRadarr(now time.Time) {
 		arrRMovieByTmdb[s.tmdb] = m
 	}
 
-	// Queue: one healthy download plus the stuck import-pending item.
+	// Queue: one healthy download, a blocked import, and the stalled release
+	// cited by the seeded Metropolis approval.
+	if m := arrRMovieByTmdb[19]; m != nil {
+		arrRQueue = append(arrRQueue, &arrQueueItem{
+			ID: issStalledQueueID, MovieID: m.ID, Title: "Metropolis.1927.1080p.BluRay.x264-DEMO",
+			Status: "warning", TrackedDownloadStatus: "error", TrackedDownloadState: "downloading",
+			Protocol: "torrent", Indexer: "Nebula Indexer", DownloadClient: "qBittorrent",
+			Size: 16_953_818_274, SizeLeft: 6_442_450_944, TimeLeft: "00:00:00",
+			ErrorMessage: "The download is stalled with no connections", DownloadID: "demo-metropolis-stalled",
+			QualityName: "Bluray-1080p", Added: now.Add(-44 * time.Hour),
+		})
+	}
 	if m := arrRMovieByTmdb[964]; m != nil {
 		mv, _ := findMovie(964)
 		title := arrReleaseTitle(mv.Title, mv.Year(), "Bluray-1080p")
@@ -527,7 +572,11 @@ func arrSeedSonarr(now time.Time) {
 					continue // unaired — no file
 				}
 				airedIdx++
-				if airedIdx%9 == 4 {
+				// In the availability fixture Emby owns S01E03 while
+				// neither server has S01E02. Keep those distinct from
+				// the ordinary Sonarr files in the same season.
+				if airedIdx%9 == 4 || (show.TmdbID == demoPlayableShow && season.SeasonNumber == 1 &&
+					(ep.EpisodeNumber == 2 || ep.EpisodeNumber == 3)) {
 					continue // deterministic missing episode (wanted/missing row)
 				}
 				filedIdx++
@@ -588,7 +637,7 @@ func arrSeedSonarr(now time.Time) {
 			TrackedDownloadState: "importPending",
 			Protocol:             "usenet", Indexer: "DemoNZB", DownloadClient: "SABnzbd",
 			Size: 850_000_000, SizeLeft: 0,
-			DownloadID:  "SABnzbd_nzo_demo02",
+			DownloadID:  arrSWaitingDownload,
 			OutputPath:  "/downloads/complete/" + title,
 			QualityName: "WEBDL-1080p", Added: now.Add(-2 * time.Hour),
 			StatusMessages: []arrStatusMessage{{
@@ -600,9 +649,10 @@ func arrSeedSonarr(now time.Time) {
 		arrSHistory = append(arrSHistory, arrNewHistory(&arrHistoryRec{
 			SeriesID: st.ID, EpisodeID: ep.ep.ID, SourceTitle: title,
 			EventType: "grabbed", QualityName: "WEBDL-1080p",
-			DownloadID: "SABnzbd_nzo_demo02", Date: now.Add(-3 * time.Hour),
+			DownloadID: arrSWaitingDownload, Date: now.Add(-3 * time.Hour),
 		}))
 	}
+	arrSSeedReviewedImport(now)
 
 	// History: recent grab + import pairs across the first two series.
 	pairIdx := 0
@@ -748,14 +798,6 @@ func arrMovieFileName(mv *DemoMovie, quality string) string {
 // arrEpisodeFileID derives the stable episode-file id for an episode.
 func arrEpisodeFileID(episodeID int) int { return 100000 + episodeID }
 
-// arrEpisodeFromFileID reverses arrEpisodeFileID; 0 when out of range.
-func arrEpisodeFromFileID(fileID int) int {
-	if fileID <= 100000 {
-		return 0
-	}
-	return fileID - 100000
-}
-
 // ─── Shared renderers ───────────────────────────────────
 
 // arrQueueBaseJSON renders the service-agnostic part of a queue row; the
@@ -835,39 +877,100 @@ func arrHistorySorted(recs []*arrHistoryRec) []*arrHistoryRec {
 
 // ─── Cross-domain hooks (contract.md §7) ────────────────
 
-// arrOnRequestStarted seeds (or refreshes) the fake arr queue item for a
-// started movie/TV request. Repeated calls shrink sizeleft so the queue
-// looks alive during the download simulation.
-func arrOnRequestStarted(tmdbID int, mediaType string) {
+// arrRequestTitle reads the exact native record without borrowing a sibling's.
+func arrRequestTitle(tmdbID int, mediaType, instanceID string) (id, profile int) {
 	arrEnsureSeeded()
-	switch mediaType {
-	case mediaTypeMovie:
-		if arrStartMovieDownload(tmdbID) {
-			wsBroadcast(evtArrQueueChanged, map[string]any{
-				"instance_id": instRadarr, "service_type": serviceRadarr,
-			})
+	arrMu.Lock()
+	defer arrMu.Unlock()
+	if mediaType == mediaTypeTV {
+		if st := arrRequestSeriesLocked(tmdbID, instanceID); st != nil {
+			return st.ID, st.QualityProfileID
 		}
-	case mediaTypeTV:
-		if arrStartSeriesDownload(tmdbID) {
-			wsBroadcast(evtArrQueueChanged, map[string]any{
-				"instance_id": instSonarr, "service_type": serviceSonarr,
-			})
-		}
+	} else if m := arrRequestMovieLocked(tmdbID, instanceID); m != nil {
+		return m.ID, m.QualityProfileID
 	}
+	return 0, 0
 }
 
-func arrStartMovieDownload(tmdbID int) bool {
+func arrRequestLive(tmdbID int, mediaType, instanceID string) reqTitleState {
+	arrEnsureSeeded()
+	arrMu.Lock()
+	defer arrMu.Unlock()
+	out := reqTitleState{Status: statusUnavailable, SeasonFiles: map[int]int{}, MonitoredSeasons: map[int]bool{}}
+	if mediaType == mediaTypeMovie {
+		if m := arrRequestMovieLocked(tmdbID, instanceID); m != nil {
+			switch {
+			case m.HasFile:
+				out.Status, out.Progress = statusAvailable, 1
+			case m.Monitored:
+				out.Status = statusRequested
+			}
+		}
+		return out
+	}
+	st := arrRequestSeriesLocked(tmdbID, instanceID)
+	show, ok := findShow(tmdbID)
+	if st == nil || !ok {
+		return out
+	}
+	total, files := 0, 0
+	for _, season := range show.Seasons {
+		out.MonitoredSeasons[season.SeasonNumber] = st.Monitored && st.SeasonMonitored[season.SeasonNumber]
+		for _, episode := range season.Episodes {
+			if st.Files[episode.ID] != nil {
+				out.SeasonFiles[season.SeasonNumber]++
+			}
+		}
+		total += season.EpisodeCount
+		files += out.SeasonFiles[season.SeasonNumber]
+	}
+	switch {
+	case total > 0 && total == files:
+		out.Status, out.Progress = statusAvailable, 1
+	case files > 0 && total > 0:
+		out.Status, out.Progress = statusPartial, float64(files)/float64(total)
+	case st.Monitored:
+		out.Status = statusRequested
+	}
+	return out
+}
+
+func arrRequestMovieLocked(tmdbID int, instanceID string) *arrRadarrMovie {
+	for _, m := range arrRMovies {
+		if m.TmdbID == tmdbID && m.InstanceID == instanceID {
+			return m
+		}
+	}
+	return nil
+}
+
+func arrRequestSeriesLocked(tmdbID int, instanceID string) *arrSonarrSeries {
+	for _, st := range arrSSeries {
+		if st.TmdbID == tmdbID && st.InstanceID == instanceID {
+			return st
+		}
+	}
+	return nil
+}
+
+func arrStartMovieDownload(tmdbID int, instanceID, folder string, profile int) bool {
 	mv, ok := findMovie(tmdbID)
 	if !ok {
 		return false
 	}
 	arrMu.Lock()
 	defer arrMu.Unlock()
-	m := arrRMovieByTmdb[tmdbID]
+	m := arrRequestMovieLocked(tmdbID, instanceID)
 	if m == nil {
 		m = arrNewRadarrMovie(mv)
+		m.InstanceID, m.QualityProfileID = instanceID, profile
+		if folder != "" {
+			m.Path = folder + "/" + path.Base(m.Path)
+		}
 		arrRMovies = append(arrRMovies, m)
-		arrRMovieByTmdb[tmdbID] = m
+		if instanceID == instRadarr {
+			arrRMovieByTmdb[tmdbID] = m
+		}
 	}
 	for _, q := range arrRQueue {
 		if q.MovieID == m.ID {
@@ -879,8 +982,9 @@ func arrStartMovieDownload(tmdbID int) bool {
 			return true
 		}
 	}
-	title := arrReleaseTitle(mv.Title, mv.Year(), "WEBDL-1080p")
-	size := arrMovieSize(mv.Runtime, "WEBDL-1080p")
+	quality := arrRequestQuality(m.QualityProfileID)
+	title := arrReleaseTitle(mv.Title, mv.Year(), quality)
+	size := arrMovieSize(mv.Runtime, quality)
 	arrRQueue = append(arrRQueue, &arrQueueItem{
 		ID: arrRNextQueueID, MovieID: m.ID, Title: title,
 		Status: "downloading", TrackedDownloadStatus: "ok",
@@ -889,122 +993,132 @@ func arrStartMovieDownload(tmdbID int) bool {
 		Size: size, SizeLeft: size * 17 / 20, TimeLeft: "00:12:30",
 		DownloadID:  fmt.Sprintf("SABnzbd_nzo_req%d", arrRNextQueueID),
 		OutputPath:  "/downloads/incomplete/" + title,
-		QualityName: "WEBDL-1080p", Added: time.Now().UTC(),
+		QualityName: quality, Added: time.Now().UTC(),
 		StatusMessages: []arrStatusMessage{},
 	})
 	arrRNextQueueID++
 	return true
 }
 
-func arrStartSeriesDownload(tmdbID int) bool {
+func arrRequestProgress(row reqLogRow, progress float64) {
+	arrMu.Lock()
+	defer arrMu.Unlock()
+	if row.MediaType == mediaTypeTV {
+		if st := arrRequestSeriesLocked(row.TmdbID, row.InstanceID); st != nil {
+			for _, q := range arrSQueue {
+				if q.SeriesID == st.ID && q.TrackedDownloadState == "downloading" {
+					q.SizeLeft = int64(float64(q.Size) * (1 - progress))
+				}
+			}
+		}
+	} else if m := arrRequestMovieLocked(row.TmdbID, row.InstanceID); m != nil {
+		for _, q := range arrRQueue {
+			if q.MovieID == m.ID && q.TrackedDownloadState == "downloading" {
+				q.SizeLeft = int64(float64(q.Size) * (1 - progress))
+			}
+		}
+	}
+}
+
+func arrStartSeriesDownload(tmdbID int, instanceID, folder string, profile int, seasons []int) bool {
+	return arrStartSeriesWork(tmdbID, instanceID, folder, profile, seasons, nil, false)
+}
+
+func arrStartSeriesWork(tmdbID int, instanceID, folder string, profile int, seasons []int, episodes map[int]bool, exact bool) bool {
 	show, ok := findShow(tmdbID)
 	if !ok {
 		return false
 	}
 	arrMu.Lock()
 	defer arrMu.Unlock()
-	st := arrSSeriesByTmdb[tmdbID]
+	st := arrRequestSeriesLocked(tmdbID, instanceID)
 	if st == nil {
 		st = &arrSonarrSeries{
-			ID: len(arrSSeries) + 1, TmdbID: tmdbID,
+			ID: arrSNextSeriesID, TmdbID: tmdbID, InstanceID: instanceID,
 			Monitored: true, SeasonFolder: true,
-			Path:             "/tv/" + show.Name,
-			QualityProfileID: arrDefaultQualityProfileID, SeriesType: "standard",
+			Path:             folder + "/" + show.Name,
+			QualityProfileID: profile, SeriesType: "standard",
 			Tags:            []int{},
 			SeasonMonitored: map[int]bool{}, EpMonitored: map[int]bool{},
 			Files: map[int]*arrEpisodeFile{},
 			Added: time.Now().UTC(),
 		}
-		for _, season := range show.Seasons {
-			st.SeasonMonitored[season.SeasonNumber] = true
-		}
+		arrSNextSeriesID++
 		arrSSeries = append(arrSSeries, st)
-		arrSSeriesByTmdb[tmdbID] = st
-	}
-	for _, q := range arrSQueue {
-		if q.SeriesID == st.ID && q.TrackedDownloadState == "downloading" {
-			q.SizeLeft = int64(float64(q.SizeLeft) * 0.72)
-			if q.SizeLeft < q.Size/20 {
-				q.SizeLeft = q.Size / 20
-			}
-			return true
+		if instanceID == instSonarr {
+			arrSSeriesByTmdb[tmdbID] = st
 		}
 	}
-	// Target the first missing aired episode, else episode 1 of season 1.
-	seasonNum, epID, epNum, epName := 1, 0, 1, ""
-	if missing := arrMissingAiredEpisodes(st, show, time.Now().UTC()); len(missing) > 0 {
-		seasonNum = missing[0].season
-		epID = missing[0].ep.ID
-		epNum = missing[0].ep.EpisodeNumber
-		epName = missing[0].ep.Name
-	} else if len(show.Seasons) > 0 && len(show.Seasons[0].Episodes) > 0 {
-		seasonNum = show.Seasons[0].SeasonNumber
-		epID = show.Seasons[0].Episodes[0].ID
-		epNum = show.Seasons[0].Episodes[0].EpisodeNumber
-		epName = show.Seasons[0].Episodes[0].Name
+	st.Monitored = true
+	quality := arrRequestQuality(st.QualityProfileID)
+	for _, season := range show.Seasons {
+		n := season.SeasonNumber
+		if len(seasons) != 0 && !slices.Contains(seasons, n) {
+			continue
+		}
+		if !exact {
+			st.SeasonMonitored[n] = true
+		}
+		target := arrSNativeSeasonNumber(st, n)
+		if !exact && slices.ContainsFunc(arrSQueue, func(q *arrQueueItem) bool {
+			return q.SeriesID == st.ID && q.SeasonNumber == target && q.TrackedDownloadState == "downloading"
+		}) {
+			continue
+		}
+		for _, ep := range season.Episodes {
+			air, ok := arrDate(ep.AirDate)
+			if (episodes != nil && !episodes[ep.ID]) || (episodes == nil && (!ok || air.After(time.Now()))) || st.Files[ep.ID] != nil {
+				continue
+			}
+			if exact {
+				st.EpMonitored[ep.ID] = true
+				if slices.ContainsFunc(arrSQueue, func(q *arrQueueItem) bool {
+					return q.SeriesID == st.ID && q.EpisodeID == ep.ID && q.TrackedDownloadState == "downloading"
+				}) {
+					continue
+				}
+			}
+			title := fmt.Sprintf("%s.S%02dE%02d.%s.%s-DEMO", arrDotted(show.Name), target, ep.EpisodeNumber, arrDotted(ep.Name), quality)
+			arrSQueue = append(arrSQueue, &arrQueueItem{
+				ID: arrSNextQueueID, SeriesID: st.ID, EpisodeID: ep.ID, SeasonNumber: target,
+				Title: title, Status: "downloading", TrackedDownloadStatus: "ok", TrackedDownloadState: "downloading",
+				Protocol: "usenet", Indexer: "DemoNZB", DownloadClient: "SABnzbd",
+				Size: 900_000_000, SizeLeft: 760_000_000, TimeLeft: "00:10:05",
+				DownloadID: fmt.Sprintf("SABnzbd_nzo_tvreq%d", arrSNextQueueID),
+				OutputPath: "/downloads/incomplete/" + title, QualityName: quality, Added: time.Now().UTC(),
+				StatusMessages: []arrStatusMessage{},
+			})
+			arrSNextQueueID++
+			if !exact {
+				break
+			}
+		}
 	}
-	title := fmt.Sprintf("%s.S%02dE%02d.%s.WEBDL-1080p-DEMO",
-		arrDotted(show.Name), seasonNum, epNum, arrDotted(epName))
-	arrSQueue = append(arrSQueue, &arrQueueItem{
-		ID: arrSNextQueueID, SeriesID: st.ID, EpisodeID: epID, SeasonNumber: seasonNum,
-		Title:  title,
-		Status: "downloading", TrackedDownloadStatus: "ok",
-		TrackedDownloadState: "downloading",
-		Protocol:             "usenet", Indexer: "DemoNZB", DownloadClient: "SABnzbd",
-		Size: 900_000_000, SizeLeft: 760_000_000, TimeLeft: "00:10:05",
-		DownloadID:  fmt.Sprintf("SABnzbd_nzo_req%d", arrSNextQueueID),
-		OutputPath:  "/downloads/incomplete/" + title,
-		QualityName: "WEBDL-1080p", Added: time.Now().UTC(),
-		StatusMessages: []arrStatusMessage{},
-	})
-	arrSNextQueueID++
 	return true
 }
 
-// arrOnRequestCompleted flips library availability when a request finishes:
-// Radarr hasFile / Sonarr episode files and season statistics update so
-// search chips and library rows change immediately.
-func arrOnRequestCompleted(tmdbID int, mediaType string, seasons []int) {
-	arrEnsureSeeded()
-	switch mediaType {
-	case mediaTypeMovie:
-		if arrCompleteMovie(tmdbID) {
-			wsBroadcast(evtArrQueueChanged, map[string]any{
-				"instance_id": instRadarr, "service_type": serviceRadarr,
-			})
-		}
-	case mediaTypeTV:
-		if arrCompleteSeries(tmdbID, seasons) {
-			wsBroadcast(evtArrQueueChanged, map[string]any{
-				"instance_id": instSonarr, "service_type": serviceSonarr,
-			})
-		}
-	}
-}
-
-func arrCompleteMovie(tmdbID int) bool {
+func arrCompleteMovie(tmdbID int, instanceID string) {
 	mv, ok := findMovie(tmdbID)
 	if !ok {
-		return false
+		return
 	}
 	arrMu.Lock()
 	defer arrMu.Unlock()
-	m := arrRMovieByTmdb[tmdbID]
+	m := arrRequestMovieLocked(tmdbID, instanceID)
 	if m == nil {
-		m = arrNewRadarrMovie(mv)
-		arrRMovies = append(arrRMovies, m)
-		arrRMovieByTmdb[tmdbID] = m
+		return
 	}
 	now := time.Now().UTC()
+	quality := arrRequestQuality(m.QualityProfileID)
 	m.HasFile = true
 	m.IsAvailable = true
 	m.Monitored = true
-	m.QualityName = "WEBDL-1080p"
+	m.QualityName = quality
 	m.CutoffNotMet = false
-	m.FileSize = arrMovieSize(mv.Runtime, "WEBDL-1080p")
+	m.FileSize = arrMovieSize(mv.Runtime, quality)
 	m.FileDate = now
 	// Drop this movie's queue items and record the grab + import.
-	title := arrReleaseTitle(mv.Title, mv.Year(), "WEBDL-1080p")
+	title := arrReleaseTitle(mv.Title, mv.Year(), quality)
 	dlID := fmt.Sprintf("SABnzbd_nzo_done%d", m.ID)
 	kept := arrRQueue[:0]
 	for _, q := range arrRQueue {
@@ -1019,28 +1133,28 @@ func arrCompleteMovie(tmdbID int) bool {
 	arrRHistory = append(arrRHistory,
 		arrNewHistory(&arrHistoryRec{
 			MovieID: m.ID, SourceTitle: title, EventType: "grabbed",
-			QualityName: "WEBDL-1080p", DownloadID: dlID, Date: now.Add(-2 * time.Minute),
+			QualityName: quality, DownloadID: dlID, Date: now.Add(-2 * time.Minute),
 		}),
 		arrNewHistory(&arrHistoryRec{
 			MovieID: m.ID, SourceTitle: title, EventType: "downloadFolderImported",
-			QualityName: "WEBDL-1080p", DownloadID: dlID, Date: now,
+			QualityName: quality, DownloadID: dlID, Date: now,
 		}),
 	)
-	return true
 }
 
-func arrCompleteSeries(tmdbID int, seasons []int) bool {
+func arrCompleteSeries(tmdbID int, instanceID string, seasons []int, episodes map[int]bool) map[int]int {
 	show, ok := findShow(tmdbID)
 	if !ok {
-		return false
+		return nil
 	}
 	arrMu.Lock()
 	defer arrMu.Unlock()
-	st := arrSSeriesByTmdb[tmdbID]
+	st := arrRequestSeriesLocked(tmdbID, instanceID)
 	if st == nil {
-		return false
+		return nil
 	}
 	now := time.Now().UTC()
+	quality := arrRequestQuality(st.QualityProfileID)
 	wanted := map[int]bool{}
 	for _, s := range seasons {
 		wanted[s] = true
@@ -1052,24 +1166,25 @@ func arrCompleteSeries(tmdbID int, seasons []int) bool {
 		imported := false
 		for _, ep := range season.Episodes {
 			air, ok := arrDate(ep.AirDate)
-			if !ok || air.After(now) {
+			if (episodes != nil && !episodes[ep.ID]) || (episodes == nil && (!ok || air.After(now))) {
 				continue // unaired episodes stay missing (partial season)
 			}
 			if st.Files[ep.ID] != nil {
 				continue
 			}
 			st.Files[ep.ID] = &arrEpisodeFile{
-				Size:        arrEpisodeSize(ep.Runtime, "WEBDL-1080p"),
-				QualityName: "WEBDL-1080p",
+				Size:        arrEpisodeSize(ep.Runtime, quality),
+				QualityName: quality,
 				DateAdded:   now,
 			}
 			imported = true
 		}
 		if imported {
-			title := fmt.Sprintf("%s.S%02d.WEBDL-1080p-DEMO", arrDotted(show.Name), season.SeasonNumber)
+			native := arrSNativeSeasonNumber(st, season.SeasonNumber)
+			title := fmt.Sprintf("%s.S%02d.%s-DEMO", arrDotted(show.Name), native, quality)
 			arrSHistory = append(arrSHistory, arrNewHistory(&arrHistoryRec{
 				SeriesID: st.ID, SourceTitle: title,
-				EventType: "downloadFolderImported", QualityName: "WEBDL-1080p",
+				EventType: "downloadFolderImported", QualityName: quality,
 				DownloadID: fmt.Sprintf("SABnzbd_nzo_tvdone%d-%d", st.ID, season.SeasonNumber),
 				Date:       now,
 			}))
@@ -1078,11 +1193,20 @@ func arrCompleteSeries(tmdbID int, seasons []int) bool {
 	// Drop this series' queue items.
 	kept := arrSQueue[:0]
 	for _, q := range arrSQueue {
-		if q.SeriesID == st.ID {
+		if q.SeriesID == st.ID && ((episodes != nil && episodes[q.EpisodeID]) ||
+			(episodes == nil && slices.ContainsFunc(seasons, func(n int) bool { return arrSNativeSeasonNumber(st, n) == q.SeasonNumber }))) {
 			continue
 		}
 		kept = append(kept, q)
 	}
 	arrSQueue = kept
-	return true
+	files := map[int]int{}
+	for _, season := range show.Seasons {
+		for _, ep := range season.Episodes {
+			if st.Files[ep.ID] != nil {
+				files[season.SeasonNumber]++
+			}
+		}
+	}
+	return files
 }

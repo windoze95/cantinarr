@@ -20,6 +20,10 @@ ARG CANTINARR_E2E_WEB_SEMANTICS=false
 ARG APP_BUILD_NUMBER=
 WORKDIR /app
 COPY app/pubspec.yaml app/pubspec.lock ./
+# pub get generates the locale classes, so its inputs must be present in the
+# dependency layer as well as in the later full source copy.
+COPY app/l10n.yaml ./
+COPY app/lib/l10n/*.arb ./lib/l10n/
 RUN flutter pub get --enforce-lockfile
 COPY app/ .
 RUN flutter build web --release --no-pub \
@@ -30,12 +34,12 @@ RUN flutter build web --release --no-pub \
 # Pin and verify the standalone musl binary for reproducible multi-arch images.
 FROM --platform=$BUILDPLATFORM alpine:3.22 AS codex-downloader
 ARG TARGETARCH
-ARG CODEX_VERSION=0.144.3
+ARG CODEX_VERSION=0.162.0
 RUN apk add --no-cache ca-certificates curl tar
 RUN set -eux; \
     case "$TARGETARCH" in \
-      amd64) target="x86_64-unknown-linux-musl"; sha="6fa4467489ac5a0ae5bf0057d39f6d14a7f50f5fa70b8a10933888d92d1b75ab" ;; \
-      arm64) target="aarch64-unknown-linux-musl"; sha="a70aed45f237e336f266e39c036f6f9a91ec181dacddf5d21f7f6d0d34b5c654" ;; \
+      amd64) target="x86_64-unknown-linux-musl"; sha="629ef675191921f687ed1e016ba6d3dfc8c171c62fa506e3082a9db32817dc3e" ;; \
+      arm64) target="aarch64-unknown-linux-musl"; sha="9cb0f864a44aaa1f3dbdec881c04c8e1d48eb9dc8ec2af4a3fadc7ad9b78a469" ;; \
       *) echo "unsupported Codex architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     archive="codex-app-server-${target}.tar.gz"; \
@@ -58,18 +62,22 @@ RUN set -eux; \
     install -m 0644 /tmp/CODEX-NOTICE /codex-license/NOTICE
 
 # Stage 2: Build Go binary
-FROM golang:1.25-alpine AS go-builder
+FROM golang:1.26.10-alpine AS go-builder
 WORKDIR /build
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ .
 # Copy Flutter web build into the Go embed directory
 COPY --from=flutter-builder /app/build/web/ ./internal/web/dist/
+RUN go run ./cmd/compress-web
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -ldflags "-X github.com/windoze95/cantinarr-server/internal/version.Version=${VERSION}" -o cantinarr ./cmd/server
 
+# Build and run the copied Python environment on the same Alpine/Python ABI.
+FROM alpine:3.24 AS runtime-base
+
 # Companion runs in a private stdio worker, with a pinned Python dependency set.
-FROM alpine:3.19 AS appletv-builder
+FROM runtime-base AS appletv-builder
 RUN apk add --no-cache python3 py3-pip libstdc++ build-base python3-dev libffi-dev
 RUN python3 -m venv /opt/cantinarr-appletv
 COPY server/tools/apple_tv/requirements.lock /tmp/apple-tv-requirements.lock
@@ -80,7 +88,7 @@ COPY server/tools/apple_tv/collect_notices.py /tmp/collect_notices.py
 RUN /opt/cantinarr-appletv/bin/python /tmp/collect_notices.py /apple-tv-notices
 
 # Final image
-FROM alpine:3.19
+FROM runtime-base
 # su-exec is what the entrypoint drops privileges with when PUID/PGID are set.
 RUN apk add --no-cache ca-certificates su-exec python3 libstdc++
 COPY --from=go-builder /build/cantinarr /usr/local/bin/

@@ -10,7 +10,7 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/auth"
 )
 
-func TestCreateBookRejectsBlankTrimmedFields(t *testing.T) {
+func TestCreateBookRejectsInvalidFormatWideRequests(t *testing.T) {
 	handler := NewHandler(nil)
 	tests := []struct {
 		name string
@@ -26,6 +26,16 @@ func TestCreateBookRejectsBlankTrimmedFields(t *testing.T) {
 			name: "title",
 			body: `{"media_type":"book","foreign_id":"flock","title":"  \n ","book_format":"audiobook"}`,
 			want: "title required for book requests",
+		},
+		{
+			name: "edition-specific intent",
+			body: `{"media_type":"book","foreign_id":"flock","title":"Flock","book_format":"audiobook","book_edition":{"edition_id":8,"mode":"exact"}}`,
+			want: "book-narrations",
+		},
+		{
+			name: "misdirected narration choice",
+			body: `{"media_type":"book","foreign_id":"flock","title":"Flock","key":"selected-recording"}`,
+			want: "book-narrations",
 		},
 	}
 	for _, tt := range tests {

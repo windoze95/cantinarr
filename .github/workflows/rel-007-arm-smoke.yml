@@ -1,0 +1,36 @@
+name: REL-007 native ARM64 smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      index_digest:
+        description: Reviewed public image index digest
+        required: true
+        type: string
+      child_digest:
+        description: Reviewed Linux ARM64 child digest
+        required: true
+        type: string
+      revision:
+        description: Reviewed image source revision
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the reviewed image
+        env:
+          INDEX_DIGEST: ${{ inputs.index_digest }}
+          CHILD_DIGEST: ${{ inputs.child_digest }}
+          IMAGE_REVISION: ${{ inputs.revision }}
+        run: python3 scripts/rel007_arm_smoke.py

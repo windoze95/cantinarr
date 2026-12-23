@@ -10,8 +10,10 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -42,8 +44,9 @@ var (
 		Username            string
 		AvatarURL           string
 		EmbedPoster         bool
+		GroupingMinutes     int
 	}{Enabled: true, HasWebhook: true, IncludeAutoApproved: false,
-		Events: map[string]bool{"request_pending": true}, RoleEvents: map[string]bool{}}
+		Events: map[string]bool{"request_pending": true}, RoleEvents: map[string]bool{}, GroupingMinutes: 1}
 
 	// admsDeliveries is the recent-delivery log the screen shows under the
 	// switches, newest first.
@@ -84,12 +87,12 @@ func init() {
 	}
 	now := time.Now()
 	admsDeliveries = []map[string]any{
-		{"request_id": 4, "status": "sent", "detail": "Announced in #requests.",
+		{"request_id": 4, "status": "simulated", "detail": "Simulated announcement in #requests.",
 			"updated_at": now.Add(-3 * time.Hour).Unix()},
-		{"request_id": 3, "status": "sent", "detail": "Announced in #requests.",
+		{"request_id": 3, "status": "simulated", "detail": "Simulated announcement in #requests.",
 			"updated_at": now.Add(-27 * time.Hour).Unix()},
 		{"request_id": 2, "status": "failed",
-			"detail":     "Discord answered 429 Too Many Requests; the next attempt is queued.",
+			"detail":     "Simulated rate limit (429).",
 			"updated_at": now.Add(-40 * time.Hour).Unix()},
 	}
 }
@@ -103,10 +106,19 @@ func registerAdminSettings(r chi.Router) {
 	admin.Get("/admin/discord-notifications", admsDiscordHandler)
 	admin.Put("/admin/discord-notifications", admsDiscordHandler)
 	admin.Delete("/admin/discord-notifications", admsDiscordHandler)
-	admin.Post("/admin/discord-notifications/test", admsDiscordTestHandler)
+	admin.Post("/admin/discord-notifications/test", admsDiscordHandler)
+	for path, telegram := range map[string]bool{"/admin/telegram-notifications": true, "/admin/webhook-notifications": false} {
+		handler := admsDestinationHandler(telegram)
+		admin.Get(path, handler)
+		admin.Put(path, handler)
+		admin.Delete(path, handler)
+		admin.Post(path+"/test", handler)
+	}
 
 	admin.Get("/admin/push-notifications", admsPushPolicyHandler)
 	admin.Put("/admin/push-notifications", admsPushPolicyHandler)
+	admin.Get("/admin/push-notifications/unifiedpush", notifDirectSettings)
+	admin.Put("/admin/push-notifications/unifiedpush", notifDirectSettings)
 }
 
 // ─── Outbound proxy ─────────────────────────────────────
@@ -128,7 +140,7 @@ func admsValidProxyURL(raw string) bool {
 	}
 	switch u.Scheme {
 	case "http", "https", "socks5", "socks5h":
-		return u.Path == "" || u.Path == "/"
+		return (u.Path == "" || u.Path == "/") && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
 	}
 	return false
 }
@@ -211,17 +223,22 @@ func admsDiscordView() map[string]any {
 		"username":              admsDiscord.Username,
 		"avatar_url":            admsDiscord.AvatarURL,
 		"embed_poster":          admsDiscord.EmbedPoster,
+		"grouping_minutes":      admsDiscord.GroupingMinutes,
 		"recent":                recent,
 	}
 }
 
 func admsDiscordHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	admsMu.Lock()
 	defer admsMu.Unlock()
 	switch r.Method {
 	case http.MethodDelete:
 		admsDiscord.Enabled = false
 		admsDiscord.HasWebhook = false
+		if r.URL.Query().Get("reset") != "true" {
+			break
+		}
 		admsDiscord.IncludeAutoApproved = false
 		admsDiscord.Events = map[string]bool{"request_pending": true}
 		admsDiscord.EnableMentions = false
@@ -231,10 +248,14 @@ func admsDiscordHandler(w http.ResponseWriter, r *http.Request) {
 		admsDiscord.Username = ""
 		admsDiscord.AvatarURL = ""
 		admsDiscord.EmbedPoster = false
-	case http.MethodPut:
+		admsDiscord.GroupingMinutes = 1
+		admsDeliveries = nil
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case http.MethodPut, http.MethodPost:
 		var body struct {
 			Enabled             bool             `json:"enabled"`
-			IncludeAutoApproved bool             `json:"include_auto_approved"`
+			IncludeAutoApproved *bool            `json:"include_auto_approved"`
 			WebhookURL          *string          `json:"webhook_url"`
 			Events              *map[string]bool `json:"events"`
 			EnableMentions      *bool            `json:"enable_mentions"`
@@ -244,13 +265,15 @@ func admsDiscordHandler(w http.ResponseWriter, r *http.Request) {
 			Username            *string          `json:"username"`
 			AvatarURL           *string          `json:"avatar_url"`
 			EmbedPoster         *bool            `json:"embed_poster"`
+			GroupingMinutes     *int             `json:"grouping_minutes"`
 		}
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body) != nil {
+		if !admsDecode(w, r, &body) {
 			writeErr(w, http.StatusBadRequest, "invalid Discord settings")
 			return
 		}
-		hasWebhook := admsDiscord.HasWebhook
-		if body.WebhookURL != nil {
+		next := admsDiscord
+		hasWebhook := next.HasWebhook
+		if body.WebhookURL != nil && strings.TrimSpace(*body.WebhookURL) != "" {
 			if !admsValidDiscordWebhook(*body.WebhookURL) {
 				writeErr(w, http.StatusBadRequest,
 					"the webhook address must be a https://discord.com/api/webhooks/… URL")
@@ -258,88 +281,78 @@ func admsDiscordHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			hasWebhook = true
 		}
-		if body.Enabled && !hasWebhook {
+		if (body.Enabled || r.Method == http.MethodPost) && !hasWebhook {
 			writeErr(w, http.StatusBadRequest, "add a webhook address first")
 			return
 		}
 		if body.Events != nil && !admsValidEvents(*body.Events) ||
 			body.RoleEvents != nil && !admsValidEvents(*body.RoleEvents) ||
+			body.GroupingMinutes != nil && !admsValidGrouping(*body.GroupingMinutes) ||
 			body.RoleID != nil && *body.RoleID != "" && !admsValidDiscordID(*body.RoleID) ||
 			body.ThreadID != nil && *body.ThreadID != "" && !admsValidDiscordID(*body.ThreadID) ||
 			body.AvatarURL != nil && *body.AvatarURL != "" && !admsValidAvatarURL(*body.AvatarURL) {
 			writeErr(w, http.StatusBadRequest, "invalid Discord settings")
 			return
 		}
-		admsDiscord.HasWebhook = hasWebhook
-		admsDiscord.Enabled = body.Enabled
-		admsDiscord.IncludeAutoApproved = body.IncludeAutoApproved
+		next.HasWebhook = hasWebhook
+		next.Enabled = body.Enabled
 		if body.Events != nil {
-			admsDiscord.Events = *body.Events
+			next.Events = *body.Events
+		} else if body.IncludeAutoApproved != nil {
+			next.Events = maps.Clone(next.Events)
+			next.Events["request_auto_approved"] = *body.IncludeAutoApproved
+		}
+		next.IncludeAutoApproved = next.Events["request_auto_approved"]
+		if body.GroupingMinutes != nil {
+			next.GroupingMinutes = *body.GroupingMinutes
 		}
 		if body.EnableMentions != nil {
-			admsDiscord.EnableMentions = *body.EnableMentions
+			next.EnableMentions = *body.EnableMentions
 		}
 		if body.RoleID != nil {
-			admsDiscord.RoleID = *body.RoleID
+			next.RoleID = *body.RoleID
 		}
 		if body.RoleEvents != nil {
-			admsDiscord.RoleEvents = *body.RoleEvents
+			next.RoleEvents = *body.RoleEvents
 		}
 		if body.ThreadID != nil {
-			admsDiscord.ThreadID = *body.ThreadID
+			next.ThreadID = *body.ThreadID
 		}
 		if body.Username != nil {
-			admsDiscord.Username = *body.Username
+			next.Username = strings.TrimSpace(*body.Username)
+			name := strings.ToLower(next.Username)
+			if len([]rune(name)) > 80 || strings.Contains(name, "discord") || strings.Contains(name, "clyde") {
+				writeErr(w, http.StatusBadRequest, "invalid Discord display name")
+				return
+			}
 		}
 		if body.AvatarURL != nil {
-			admsDiscord.AvatarURL = *body.AvatarURL
+			next.AvatarURL = *body.AvatarURL
 		}
 		if body.EmbedPoster != nil {
-			admsDiscord.EmbedPoster = *body.EmbedPoster
+			next.EmbedPoster = *body.EmbedPoster
 		}
+		if r.Method == http.MethodPost {
+			admsSimulatedDelivery(w)
+			return
+		}
+		admsDiscord = next
 	}
 	writeJSON(w, http.StatusOK, admsDiscordView())
 }
 
 func admsValidDiscordWebhook(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme != "https" {
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" {
 		return false
 	}
-	if u.Host != "discord.com" && u.Host != "discordapp.com" && u.Host != "canary.discord.com" {
+	if u.Host != "discord.com" && u.Host != "discordapp.com" {
 		return false
 	}
-	return strings.HasPrefix(u.Path, "/api/webhooks/")
+	return admsDiscordWebhookPath.MatchString(u.Path)
 }
 
-// admsDiscordTestHandler answers one simulated delivery. It says plainly
-// that nothing left the building — a demo that reported a real "Delivered"
-// would be claiming a message somebody could go look for.
-func admsDiscordTestHandler(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		WebhookURL *string `json:"webhook_url"`
-	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body) != nil {
-		writeErr(w, http.StatusBadRequest, "invalid Discord settings")
-		return
-	}
-	admsMu.Lock()
-	defer admsMu.Unlock()
-	if body.WebhookURL != nil && !admsValidDiscordWebhook(*body.WebhookURL) {
-		writeErr(w, http.StatusBadRequest,
-			"the webhook address must be a https://discord.com/api/webhooks/… URL")
-		return
-	}
-	if body.WebhookURL == nil && !admsDiscord.HasWebhook {
-		writeErr(w, http.StatusBadRequest, "add a webhook address first")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":     "sent",
-		"detail":     "Simulated: the demo server never contacts Discord.",
-		"updated_at": time.Now().Unix(),
-	})
-}
+var admsDiscordWebhookPath = regexp.MustCompile(`^/api/(?:v[0-9]+/)?webhooks/[0-9]+/[A-Za-z0-9_-]+$`)
 
 // ─── Push notification policy ───────────────────────────
 

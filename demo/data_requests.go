@@ -17,8 +17,8 @@ import (
 
 // ─── Store types ────────────────────────────────────────
 
-// reqLogRow is one request_log row. TmdbID is 0 for books; ForeignID and
-// InstanceID are "" for movies/tv. BookFormat "" normalizes to "both" on
+// reqLogRow is one request_log row. TmdbID is 0 for books.
+// BookFormat "" normalizes to "both" on
 // every rendered surface. Waiters maps subscriber user ids to their own
 // format slice (pending book rows only).
 type reqLogRow struct {
@@ -28,6 +28,8 @@ type reqLogRow struct {
 	TvdbID           int
 	ForeignID        string
 	BookFormat       string
+	Narration        *demoNarrationSelection
+	DeliveryCode     string
 	InstanceID       string
 	MediaType        string
 	Title            string
@@ -35,11 +37,20 @@ type reqLogRow struct {
 	DenyReason       string
 	SeasonScope      string // "" | "all" | "first" | "latest" | "pilot" | "[1,3]"
 	QualityProfileID int
+	Folder           reqSavedFolder
+	NativeRequest    bool
+	RequestMode      string
+	Pilot            bool
+	EpisodeScope     *demoRequestScope
+	EvidenceSources  []string
+	Follow           string
+	FollowMessage    string
+	FollowSeen       []int
 	SearchTerm       string
 	RequestedAt      time.Time
 	Waiters          map[int]string // user id -> that waiter's format slice
 	// ParkReason marks a pending row the SERVER owns and retries itself
-	// (only reqParkReasonAuthorImport): hidden from the approval queue and
+	// hidden from the approval queue and
 	// badge, served on GET /api/admin/requests/waiting, and rendered to
 	// requesters as "requested" plus a book_format_wait(s) explanation.
 	ParkReason string
@@ -48,6 +59,16 @@ type reqLogRow struct {
 	// waits: their queue card offers "Try again" (POST …/{id}/wait) alongside
 	// deny.
 	AddFailureReason string
+
+	OwnerBookFormat   string // personal slice when a shared job transfers to a waiter
+	RetriedBookFormat string // formats returned to approval after a failed add
+}
+
+func (row *reqLogRow) ownerFormat() string {
+	if row.OwnerBookFormat != "" {
+		return row.OwnerBookFormat
+	}
+	return row.BookFormat
 }
 
 // reqTitleState is the live availability of one movie/TV title — the demo's
@@ -96,17 +117,10 @@ var (
 	reqLog    []*reqLogRow
 	reqNextID int64 = 15
 
-	// reqTitleStates is keyed "movie:<tmdb>" / "tv:<tmdb>".
+	// reqTitleStates holds the live projection for each library and title.
 	reqTitleStates = map[string]*reqTitleState{}
 
-	// reqTitleInstances records WHICH library a title was routed to, same
-	// key. Availability is tracked per title in the demo, so this is what
-	// lets the sibling-library chips say the honest thing: the library that
-	// took it reports the live status, the others report that they hold
-	// nothing.
-	reqTitleInstances = map[string]string{}
-	// reqActiveSims dedupes concurrent download simulations per title key.
-	reqActiveSims = map[string]bool{}
+	reqActiveSims = map[string][]int{}
 
 	reqGlobal = reqGlobalSettingsT{
 		RequireApproval:      false,
@@ -116,7 +130,9 @@ var (
 		DefaultQualityRadarr: 0,
 		DefaultQualitySonarr: 0,
 	}
-	reqUserOverrides = map[int]*reqUserOverride{}
+	reqUserOverrides = map[int]*reqUserOverride{
+		2: {AllowQualityChoice: boolPtr(true)},
+	}
 )
 
 // Quality-profile fixtures served on /api/requests/options and the admin
@@ -129,11 +145,11 @@ var (
 // ─── Small locked helpers ───────────────────────────────
 
 // reqTitleKey builds the reqTitleStates key for a movie/TV title.
-func reqTitleKey(mediaType string, tmdbID int) string {
-	if mediaType == mediaTypeTV {
-		return "tv:" + strconv.Itoa(tmdbID)
+func reqTitleKey(mediaType string, tmdbID int, instanceID string) string {
+	if instanceID == "" {
+		instanceID = reqDefaultLibrary(mediaType)
 	}
-	return "movie:" + strconv.Itoa(tmdbID)
+	return instanceID + ":" + mediaType + ":" + strconv.Itoa(tmdbID)
 }
 
 // reqLockedPendingCount counts the pending rows awaiting a HUMAN decision —
@@ -142,7 +158,7 @@ func reqTitleKey(mediaType string, tmdbID int) string {
 func reqLockedPendingCount() int {
 	n := 0
 	for _, row := range reqLog {
-		if row.Status == statusPending && row.ParkReason != reqParkReasonAuthorImport {
+		if row.Status == statusPending && row.ParkReason == "" {
 			n++
 		}
 	}
@@ -176,6 +192,7 @@ func reqNormalizeBookFormat(v string) string {
 
 const (
 	reqParkReasonAuthorImport = "author_import"
+	reqParkReasonDelivery     = "delivery"
 
 	reqAddFailureMetadataUnresolved = "metadata_unresolved"
 	reqAddFailureImportAbandoned    = "import_abandoned"
@@ -286,7 +303,8 @@ func init() {
 		// loop (badge + queue row) immediately after login.
 		&reqLogRow{
 			ID: 5, UserID: 2, TmdbID: 234, MediaType: mediaTypeMovie,
-			Title: "The Cabinet of Dr. Caligari", Status: statusPending,
+			InstanceID: instRadarr,
+			Title:      "The Cabinet of Dr. Caligari", Status: statusPending,
 			RequestedAt: time.Date(2026, 7, 29, 21, 17, 0, 0, time.UTC),
 			Waiters:     map[int]string{},
 		},
@@ -370,24 +388,25 @@ func init() {
 			ID: 14, UserID: 2, ForeignID: "b0000000-d3a0-4000-8000-000000000099",
 			InstanceID: instLidarr, MediaType: mediaTypeMusic,
 			Title: "The Lantern Sessions", Status: statusPending,
-			SearchTerm:       "lantern sessions harbor street",
-			AddFailureReason: reqAddFailureMetadataUnresolved,
-			RequestedAt:      time.Now().UTC().Add(-5 * time.Hour).Truncate(time.Second),
-			Waiters:          map[int]string{},
+			SearchTerm:   "lantern sessions harbor street",
+			ParkReason:   reqParkReasonDelivery,
+			DeliveryCode: reqAddFailureMetadataUnresolved,
+			RequestedAt:  time.Now().UTC().Add(-5 * time.Hour).Truncate(time.Second),
+			Waiters:      map[int]string{},
 		},
 	)
 
 	// Live availability behind the completed requests (feeds
 	// requestStatusForTmdb, the status endpoint, and the history overlay).
-	reqTitleStates[reqTitleKey(mediaTypeMovie, 961)] = &reqTitleState{
+	reqTitleStates[reqTitleKey(mediaTypeMovie, 961, "")] = &reqTitleState{
 		Status: statusAvailable, Progress: 1,
 		SeasonFiles: map[int]int{}, MonitoredSeasons: map[int]bool{},
 	}
-	reqTitleStates[reqTitleKey(mediaTypeMovie, 19)] = &reqTitleState{
+	reqTitleStates[reqTitleKey(mediaTypeMovie, 19, "")] = &reqTitleState{
 		Status: statusAvailable, Progress: 1,
 		SeasonFiles: map[int]int{}, MonitoredSeasons: map[int]bool{},
 	}
-	reqTitleStates[reqTitleKey(mediaTypeTV, 90001)] = &reqTitleState{
+	reqTitleStates[reqTitleKey(mediaTypeTV, 90001, "")] = &reqTitleState{
 		Status: statusAvailable, Progress: 1,
 		SeasonFiles: map[int]int{}, MonitoredSeasons: map[int]bool{},
 	}

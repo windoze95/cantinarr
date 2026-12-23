@@ -1034,7 +1034,7 @@ func init() {
 		ID: 2, IssueID: 2, RunID: 2, Kind: "remediate_queue",
 		Params: map[string]any{
 			"media_type": mediaTypeMovie,
-			"queue_id":   4211,
+			"queue_id":   issStalledQueueID,
 			"action":     "blocklist_search",
 		},
 		Rationale: "The download for Metropolis (1927) has been stalled at 62% for 41 hours with zero active connections, so it will not recover on its own. Removing it, blocklisting the release, and triggering a new search is the standard recovery — three healthier releases are available from the same indexers.",
@@ -1049,7 +1049,7 @@ func init() {
 	issIssues[3] = &issIssue{
 		ID: 3, Source: "auto", Status: "observing",
 		TmdbID: 90001, MediaType: mediaTypeTV, Title: "Sherlock Holmes Adventures",
-		SeasonNumber: 2, EpisodeNumber: 4,
+		SeasonNumber: 2, EpisodeNumber: 1,
 		Detail:      "The download finished but hasn't been imported yet — the service hasn't run its import pass.",
 		Occurrences: 1, Read: true,
 		CreatedAt: observingCreated, UpdatedAt: now.Add(-8 * time.Minute),
@@ -1260,8 +1260,17 @@ func init() {
 		CreatedAt: musicProposed,
 	}
 
-	issNextIssueID = 7
+	reviewCreated := now.Add(-2 * time.Hour)
+	reviewDetail := "Sonarr has two blocked episodes (S01E04 and S01E13) from one Classic Science Theater download. This persistent queue problem was raised without AI. Open Season 1 and use Import Doctor to review and verify each file."
+	issIssues[arrSReviewedIssue] = &issIssue{
+		ID: arrSReviewedIssue, Source: "auto", Status: "needs_admin",
+		MediaType: mediaTypeTV, TmdbID: arrSReviewedShow, Title: "Classic Science Theater",
+		SeasonNumber: 1, Detail: reviewDetail, Occurrences: 2, InstanceID: instSonarr,
+		ProblemKind: "TheXEM mapping needs confirmation", CreatedAt: reviewCreated, UpdatedAt: reviewCreated,
+	}
+	issNextIssueID = 8
 	issNextMsgID = 21
+	issLockedAppendMsg(arrSReviewedIssue, "system", "", reviewDetail, reviewCreated)
 	issNextActionID = 5
 	issNextRunID = 5
 	issNextRuleID = 3

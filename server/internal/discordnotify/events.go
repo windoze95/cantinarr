@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/windoze95/cantinarr-server/internal/contentnotify"
 )
 
 const (
@@ -43,34 +45,10 @@ func validDiscordID(id string) bool {
 	return err == nil
 }
 
-// Unit identifies available content, not the current file: replacing a file
-// with an upgrade must never create a second availability notification.
-type Unit struct {
-	Key    string `json:"key"`
-	Label  string `json:"label"`
-	Format string `json:"format,omitempty"`
-}
-
-type Subject struct {
-	RequestID  int64  `json:"request_id,omitempty"`
-	IssueID    int64  `json:"issue_id,omitempty"`
-	Title      string `json:"title"`
-	MediaType  string `json:"media_type"`
-	TmdbID     int    `json:"tmdb_id,omitempty"`
-	ForeignID  string `json:"foreign_id,omitempty"`
-	InstanceID string `json:"instance_id,omitempty"`
-	Library    string `json:"library,omitempty"`
-	PosterURL  string `json:"poster_url,omitempty"`
-}
-
-// Availability is read from the owning request service, under its canonical
-// identity and scope rules. Persisted Discord receipts are never library truth.
-// Baseline makes the first observation silent: a repair re-files existing work.
-type Availability struct {
-	Subject  Subject
-	Units    []Unit
-	Baseline bool
-}
+// Channel-neutral request identities are shared with native content alerts.
+type Unit = contentnotify.Unit
+type Subject = contentnotify.Subject
+type Availability = contentnotify.Availability
 
 // ErrUnverifiable marks a request whose saved selection can never be proven.
 // The scan skips it without a warning or a receipt; queued parts are dropped.
@@ -106,6 +84,9 @@ type Options struct {
 	Username       string          `json:"username"`
 	AvatarURL      string          `json:"avatar_url"`
 	EmbedPoster    bool            `json:"embed_poster"`
+	// GroupingMinutes is how long the first availability arrival waits for
+	// others about the same title.
+	GroupingMinutes int `json:"grouping_minutes"`
 }
 
 // Update uses pointers so older clients preserve settings they cannot display.
@@ -121,6 +102,7 @@ type Update struct {
 	Username            *string          `json:"username"`
 	AvatarURL           *string          `json:"avatar_url"`
 	EmbedPoster         *bool            `json:"embed_poster"`
+	GroupingMinutes     *int             `json:"grouping_minutes"`
 }
 
 func validEvents(events map[string]bool) bool {
@@ -139,19 +121,40 @@ func (c *configuration) defaults() {
 	if c.RoleEvents == nil {
 		c.RoleEvents = map[string]bool{}
 	}
+	if c.GroupingMinutes == 0 {
+		c.GroupingMinutes = 1
+	}
 	c.IncludeAutoApproved = c.Events[RequestAutoApproved]
 }
 
+// applyEvents updates the choices every destination shares.
+func (c *configuration) applyEvents(events *map[string]bool, includeAutoApproved *bool, grouping *int) error {
+	if events != nil {
+		c.Events = *events
+	} else if includeAutoApproved != nil {
+		c.Events[RequestAutoApproved] = *includeAutoApproved
+	}
+	if grouping != nil {
+		c.GroupingMinutes = *grouping
+	}
+	if !validEvents(c.Events) {
+		return fmt.Errorf("unknown notification event")
+	}
+	if !groupingMinutes[c.GroupingMinutes] {
+		return fmt.Errorf("choose a grouping time of 1, 2, 5, 10, 15, 30, or 60 minutes")
+	}
+	c.IncludeAutoApproved = c.Events[RequestAutoApproved]
+	return nil
+}
+
 func (c *configuration) apply(u Update) error {
-	if u.Events != nil {
-		c.Events = *u.Events
-	} else if u.IncludeAutoApproved != nil {
-		c.Events[RequestAutoApproved] = *u.IncludeAutoApproved
+	if err := c.applyEvents(u.Events, u.IncludeAutoApproved, u.GroupingMinutes); err != nil {
+		return err
 	}
 	if u.RoleEvents != nil {
 		c.RoleEvents = *u.RoleEvents
 	}
-	if !validEvents(c.Events) || !validEvents(c.RoleEvents) {
+	if !validEvents(c.RoleEvents) {
 		return fmt.Errorf("unknown notification event")
 	}
 	if u.EnableMentions != nil {
@@ -181,7 +184,6 @@ func (c *configuration) apply(u Update) error {
 	if c.AvatarURL != "" && !publicImageURL(c.AvatarURL) {
 		return fmt.Errorf("use a public HTTPS avatar URL")
 	}
-	c.IncludeAutoApproved = c.Events[RequestAutoApproved]
 	return nil
 }
 

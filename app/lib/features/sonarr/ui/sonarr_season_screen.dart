@@ -1,3 +1,4 @@
+import 'package:cantinarr/l10n/l10n.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -9,10 +10,15 @@ import '../../../core/widgets/app_sheet.dart';
 import '../../../core/widgets/action_sheet.dart';
 import '../../../core/widgets/error_banner.dart';
 import '../../../navigation/ambient_page_route.dart';
+import '../../auth/logic/auth_provider.dart';
 import '../data/sonarr_api_service.dart';
 import '../data/sonarr_models.dart';
 import '../logic/episode_selection.dart';
+import '../logic/reviewed_import.dart';
+import '../logic/season_queue.dart';
 import 'episode_detail_sheet.dart';
+import 'import_doctor_sheet.dart';
+import 'reviewed_import_dialog.dart';
 import 'sonarr_releases_screen.dart';
 import 'sonarr_series_detail_screen.dart' show seasonLabel;
 import 'widgets/episode_status.dart';
@@ -39,15 +45,14 @@ class SonarrSeasonScreen extends ConsumerStatefulWidget {
   });
 
   @override
-  ConsumerState<SonarrSeasonScreen> createState() =>
-      _SonarrSeasonScreenState();
+  ConsumerState<SonarrSeasonScreen> createState() => _SonarrSeasonScreenState();
 }
 
 class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
   late final SonarrApiService _service;
   late SonarrSeries _series;
   List<SonarrEpisode> _episodes = [];
-  Map<int, SonarrQueueItem> _queueByEpisode = {};
+  SeasonQueue _queue = const SeasonQueue();
   bool _isLoading = true;
   String? _error;
   bool _selecting = false;
@@ -55,8 +60,9 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
 
   bool get _allSeasons => widget.seasonNumber == null;
 
-  String get _title =>
-      _allSeasons ? 'All Seasons' : seasonLabel(widget.seasonNumber!);
+  String get _title => _allSeasons
+      ? context.l10n.adminAllSeasons
+      : seasonLabel(widget.seasonNumber!, strings: context.l10n);
 
   @override
   void initState() {
@@ -81,7 +87,7 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
           seasonNumber: widget.seasonNumber,
           includeEpisodeFile: true,
         ),
-        _service.getQueueDetailed(),
+        _service.getSeriesQueue(_series.id),
       ).wait;
       if (!mounted) return;
       episodes.sort((a, b) => b.seasonNumber != a.seasonNumber
@@ -90,10 +96,8 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
       setState(() {
         _series = series;
         _episodes = episodes;
-        _queueByEpisode = {
-          for (final q in queue)
-            if (q.episodeId != null) q.episodeId!: q,
-        };
+        _queue = SeasonQueue.forView(
+            queue, episodes, series.id, widget.seasonNumber);
         // Drop selected ids that no longer exist after a refresh.
         final ids = {for (final e in episodes) e.id};
         _selectedIds.retainAll(ids);
@@ -104,7 +108,7 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
       if (!mounted) return;
       setState(() {
         _isLoading = false;
-        _error = 'Failed to load episodes: $e';
+        _error = context.l10n.adminFailedToLoadEpisodes((e).toString());
       });
     }
   }
@@ -118,16 +122,20 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
   /// Season scope: SeasonSearch for one season, SeriesSearch (monitored
   /// episodes) for All Seasons.
   Future<void> _automaticSearch() async {
+    final translations = context.l10n;
     try {
       if (_allSeasons) {
         await _service.searchSeries(_series.id);
-        _toast('Searching for monitored episodes of ${_series.title}…');
+        _toast(translations
+            .adminSearchingForMonitoredEpisodesOf((_series.title).toString()));
       } else {
         await _service.searchSeason(_series.id, widget.seasonNumber!);
-        _toast('Searching for ${seasonLabel(widget.seasonNumber!)}…');
+        _toast(translations.adminSearchingFor2(
+            (seasonLabel(widget.seasonNumber!, strings: translations))
+                .toString()));
       }
     } catch (e) {
-      _toast('Search failed: $e');
+      _toast(translations.adminSearchFailed((e).toString()));
     }
   }
 
@@ -139,19 +147,19 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
       final seasons = [..._series.seasons]
         ..sort((a, b) => a.seasonNumber.compareTo(b.seasonNumber));
       if (seasons.isEmpty) {
-        _toast('No seasons available');
+        _toast(context.l10n.adminNoSeasonsAvailable);
         return;
       }
       seasonNumber = await showDialog<int>(
         context: context,
         builder: (ctx) => SimpleDialog(
           backgroundColor: AppTheme.surface,
-          title: const Text('Select Season'),
+          title: Text(context.l10n.adminSelectSeason),
           children: seasons
               .map((s) => SimpleDialogOption(
                     onPressed: () => Navigator.pop(ctx, s.seasonNumber),
                     child: Text(
-                      seasonLabel(s.seasonNumber),
+                      seasonLabel(s.seasonNumber, strings: context.l10n),
                       style: TextStyle(
                         color: _series.monitored && s.monitored
                             ? AppTheme.textPrimary
@@ -178,11 +186,13 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
   }
 
   Future<void> _automaticEpisodeSearch(SonarrEpisode episode) async {
+    final translations = context.l10n;
     try {
       await _service.searchEpisodes([episode.id]);
-      _toast('Searching for ${episode.seasonEpisodeLabel}…');
+      _toast(translations
+          .adminSearchingFor2((episode.seasonEpisodeLabel).toString()));
     } catch (e) {
-      _toast('Search failed: $e');
+      _toast(translations.adminSearchFailed((e).toString()));
     }
   }
 
@@ -217,10 +227,12 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
         ];
       });
       _toast(target
-          ? 'Monitoring ${episode.seasonEpisodeLabel}'
-          : 'Unmonitored ${episode.seasonEpisodeLabel}');
+          ? context.l10n
+              .adminMonitoring2((episode.seasonEpisodeLabel).toString())
+          : context.l10n
+              .adminUnmonitored2((episode.seasonEpisodeLabel).toString()));
     } catch (e) {
-      _toast('Could not change monitoring: $e');
+      _toast(context.l10n.adminCouldNotChangeMonitoring((e).toString()));
     }
   }
 
@@ -233,17 +245,22 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
       context,
       title: title,
       actions: [
-        const SheetAction('automatic', Icons.search, 'Automatic Search'),
-        const SheetAction(
-            'interactive', Icons.manage_search, 'Interactive Search'),
-        const SheetAction('select', Icons.checklist, 'Select Episodes'),
+        SheetAction(
+            'automatic', Icons.search, context.l10n.adminAutomaticSearch),
+        SheetAction('interactive', Icons.manage_search,
+            context.l10n.adminInteractiveSearch),
+        SheetAction(
+            'select', Icons.checklist, context.l10n.adminSelectEpisodes),
         SheetAction(
             'monitor',
             episode.monitored ? Icons.bookmark_border : Icons.bookmark,
-            episode.monitored ? 'Unmonitor Episode' : 'Monitor Episode',
+            episode.monitored
+                ? context.l10n.adminUnmonitorEpisode
+                : context.l10n.adminMonitorEpisode,
             enabled: _series.monitored),
         if (episode.hasFile)
-          const SheetAction('delete', Icons.delete_outline, 'Delete File',
+          SheetAction(
+              'delete', Icons.delete_outline, context.l10n.adminDeleteFile,
               color: AppTheme.error),
       ],
     );
@@ -265,28 +282,30 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
   /// Confirms then deletes the downloaded files of [episodes] (those that
   /// have one). Used by the episode menu and the selection-mode Delete button.
   Future<void> _confirmDeleteFiles(List<SonarrEpisode> episodes) async {
+    final translations = context.l10n;
     final withFiles = [
       for (final e in episodes)
         if (e.hasFile && e.episodeFileId > 0) e,
     ];
     if (withFiles.isEmpty) return;
     final what = withFiles.length == 1
-        ? 'the downloaded file for ${withFiles.single.seasonEpisodeLabel}'
-        : '${withFiles.length} downloaded files';
+        ? translations.adminTheDownloadedFileFor(
+            (withFiles.single.seasonEpisodeLabel).toString())
+        : translations.adminDownloadedFiles((withFiles.length).toString());
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: AppTheme.surface,
-        title: const Text('Delete Files'),
-        content: Text('Delete $what from disk?'),
+        title: Text(translations.adminDeleteFiles),
+        content: Text(translations.adminDeleteFromDisk((what).toString())),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Cancel')),
+              child: Text(translations.adminCancel)),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: TextButton.styleFrom(foregroundColor: AppTheme.error),
-            child: const Text('Delete'),
+            child: Text(translations.adminDelete),
           ),
         ],
       ),
@@ -296,12 +315,12 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
       await _service
           .deleteEpisodeFiles([for (final e in withFiles) e.episodeFileId]);
       _toast(withFiles.length == 1
-          ? 'Deleted 1 file'
-          : 'Deleted ${withFiles.length} files');
+          ? translations.adminDeleted1File
+          : translations.adminDeletedFiles((withFiles.length).toString()));
       if (_selecting) _stopSelecting();
       _load();
     } catch (e) {
-      _toast('Delete failed: $e');
+      _toast(translations.adminDeleteFailed((e).toString()));
     }
   }
 
@@ -335,24 +354,27 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
     _startSelecting(preselect: undownloadedEpisodeIds(_episodes));
   }
 
-  List<SonarrEpisode> get _selectedEpisodes =>
-      [for (final e in _episodes) if (_selectedIds.contains(e.id)) e];
+  List<SonarrEpisode> get _selectedEpisodes => [
+        for (final e in _episodes)
+          if (_selectedIds.contains(e.id)) e
+      ];
 
   /// Selected episodes that actually have a file on disk (deletable).
   int get _selectedFileCount =>
       _selectedEpisodes.where((e) => e.hasFile && e.episodeFileId > 0).length;
 
   Future<void> _searchSelected() async {
+    final translations = context.l10n;
     final ids = _selectedIds.toList()..sort();
     if (ids.isEmpty) return;
     try {
       await _service.searchEpisodes(ids);
       _toast(ids.length == 1
-          ? 'Searching for 1 episode…'
-          : 'Searching for ${ids.length} episodes…');
+          ? translations.adminSearchingFor1Episode
+          : translations.adminSearchingForEpisodes((ids.length).toString()));
       _stopSelecting();
     } catch (e) {
-      _toast('Search failed: $e');
+      _toast(translations.adminSearchFailed((e).toString()));
     }
   }
 
@@ -363,13 +385,80 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
         instanceId: widget.instanceId,
         series: _series,
         episode: episode,
-        queueItem: _queueByEpisode[episode.id],
+        queueItems: _queue.byEpisode[episode.id] ?? const [],
         onAutomaticSearch: () => _automaticEpisodeSearch(episode),
         onInteractiveSearch: () => _interactiveEpisodeSearch(episode),
       ),
     );
     // The episode sheet returns true after an Import Doctor fix.
     if (changed == true && mounted) _load();
+  }
+
+  Future<void> _review(List<BlockedDownload> downloads) async {
+    if (ref.read(authProvider).valueOrNull?.user?.isAdmin != true) return;
+    final queue = _queue;
+    final List<BlockedDownload>? selected;
+    if (downloads.length == 1) {
+      selected = downloads;
+    } else {
+      final labels = {
+        for (final episode in _episodes)
+          for (final row
+              in queue.byEpisode[episode.id] ?? const <SonarrQueueItem>[])
+            row: episode.seasonEpisodeLabel,
+      };
+      selected = await showAppSheet<List<BlockedDownload>>(
+        context,
+        builder: (ctx) => AppSheet(
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(ctx.l10n.sonarrReviewImport,
+                style: Theme.of(ctx).textTheme.titleLarge),
+            TextButton.icon(
+                icon: const Icon(Icons.checklist),
+                onPressed: () => Navigator.pop(ctx, downloads),
+                label: Text(ctx.l10n.sonarrReviewFiles)),
+            for (final download in downloads)
+              ListTile(
+                title:
+                    Text('${download.target.title} · #${download.target.id}'),
+                subtitle: Text([
+                  ...{
+                    for (final q in download.members)
+                      if (labels[q] != null) labels[q]!
+                  },
+                  importBlockerText(ctx, download.blocker),
+                ].join(' · ')),
+                onTap: () => Navigator.of(ctx).pop([download]),
+              ),
+          ]),
+        ),
+      );
+    }
+    if (selected == null ||
+        !mounted ||
+        _queue != queue ||
+        ref.read(authProvider).valueOrNull?.user?.isAdmin != true) {
+      return;
+    }
+    if (selected.length > 1) {
+      final changed = await showReviewedImport(context,
+          instanceId: widget.instanceId,
+          service: _service,
+          targets: [for (final d in selected) ImportTarget(d.members)]);
+      if (mounted && changed == true) await _load();
+      return;
+    }
+    final download = selected.single;
+    await showAppSheet<void>(context,
+        builder: (_) => ImportDoctorSheet(
+              instanceId: widget.instanceId,
+              item: download.target,
+              members: download.members,
+              onChanged: () {
+                if (mounted) _load();
+              },
+            ));
   }
 
   @override
@@ -429,22 +518,72 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
   }
 
   Widget _buildBody() {
+    final isAdmin = ref.watch(authProvider).valueOrNull?.user?.isAdmin == true;
+    final results = isAdmin
+        ? ref
+            .watch(importRecoveryProvider(widget.instanceId))
+            .attempts
+            .where((a) =>
+                a.target.item.seriesId == _series.id &&
+                (_allSeasons ||
+                    a.target.rows.any((r) =>
+                        r.seasonNumber == widget.seasonNumber ||
+                        _episodes.any((e) => e.id == r.episodeId))))
+            .toList()
+        : <ImportAttempt>[];
     if (_isLoading && _episodes.isEmpty) {
       return const Center(
           child: CircularProgressIndicator(color: AppTheme.accent));
     }
-    if (_error != null && _episodes.isEmpty) {
-      return FullScreenError(message: _error!, onRetry: _load);
+    if (_error != null) {
+      return Center(
+          child: SingleChildScrollView(
+              child: FullScreenError(message: _error!, onRetry: _load)));
     }
-    if (_episodes.isEmpty) {
-      return const Center(
-        child: Text('No episodes',
+    final downloads = _queue.blockedDownloads;
+    if (_episodes.isEmpty &&
+        results.isEmpty &&
+        (downloads.isEmpty || !isAdmin)) {
+      return Center(
+        child: Text(context.l10n.adminNoEpisodes,
             style: TextStyle(color: AppTheme.textSecondary, fontSize: 16)),
       );
     }
 
     // In All Seasons mode a header row precedes each season's episodes.
     final rows = <Object>[];
+    if (!_selecting && results.isNotEmpty) {
+      rows.add(ListTile(
+          leading: const Icon(Icons.fact_check_outlined),
+          title: Text(context.l10n.sonarrResults),
+          onTap: () async {
+            await showReviewedImport(context,
+                instanceId: widget.instanceId,
+                service: _service,
+                results: results);
+            if (mounted) await _load();
+          }));
+    }
+    if (!_selecting && isAdmin && downloads.isNotEmpty) {
+      final episodeIds = {
+        for (final download in downloads)
+          for (final q in download.members) q.episodeId
+      };
+      rows.add(ListTile(
+        leading:
+            const Icon(Icons.warning_amber_rounded, color: AppTheme.requested),
+        title: Text(context.l10n.sonarrReviewImport),
+        subtitle: Text([
+          context.l10n.sonarrBlockedDownloads(downloads.length),
+          if (episodeIds.every((id) => id != null && id > 0))
+            context.l10n.sonarrAffectedEpisodes(episodeIds.length),
+          if (downloads.length == 1)
+            importBlockerText(context, downloads.single.blocker),
+        ].join(' · ')),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => _review(downloads),
+      ));
+    }
     int? lastSeason;
     for (final e in _episodes) {
       if (_allSeasons && e.seasonNumber != lastSeason) {
@@ -466,12 +605,14 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
                 : const Divider(color: AppTheme.border, height: 1),
         itemBuilder: (context, index) {
           final row = rows[index];
+          if (row is Widget) return row;
           if (row is int) return _SeasonHeader(seasonNumber: row);
           final episode = row as SonarrEpisode;
           return _EpisodeTile(
             episode: episode,
             seriesMonitored: _series.monitored,
-            queueItem: _queueByEpisode[episode.id],
+            items: _queue.byEpisode[episode.id] ?? const [],
+            onReview: isAdmin && !_selecting ? _review : null,
             selecting: _selecting,
             selected: _selectedIds.contains(episode.id),
             onTap: _selecting
@@ -486,10 +627,11 @@ class _SonarrSeasonScreenState extends ConsumerState<SonarrSeasonScreen> {
   }
 }
 
-String formatEpisodeAirDate(SonarrEpisode e) {
+String formatEpisodeAirDate(SonarrEpisode e, {AppLocalizations? strings}) {
   final dt = e.airDateUtc?.toLocal() ??
       (e.airDate != null ? DateTime.tryParse(e.airDate!) : null);
-  if (dt == null) return 'TBA';
+  if (dt == null)
+    return (strings ?? lookupAppLocalizations(const Locale('en'))).adminTBA;
   return DateFormat('MMMM d, yyyy').format(dt);
 }
 
@@ -505,7 +647,7 @@ class _SeasonHeader extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(seasonLabel(seasonNumber),
+          Text(seasonLabel(seasonNumber, strings: context.l10n),
               style: const TextStyle(
                   color: AppTheme.textPrimary,
                   fontSize: 16,
@@ -521,7 +663,8 @@ class _SeasonHeader extends StatelessWidget {
 class _EpisodeTile extends StatelessWidget {
   final SonarrEpisode episode;
   final bool seriesMonitored;
-  final SonarrQueueItem? queueItem;
+  final List<SonarrQueueItem> items;
+  final ValueChanged<List<BlockedDownload>>? onReview;
   final bool selecting;
   final bool selected;
   final VoidCallback onTap;
@@ -531,7 +674,8 @@ class _EpisodeTile extends StatelessWidget {
   const _EpisodeTile({
     required this.episode,
     required this.seriesMonitored,
-    required this.queueItem,
+    required this.items,
+    required this.onReview,
     required this.selecting,
     required this.selected,
     required this.onTap,
@@ -548,7 +692,13 @@ class _EpisodeTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final status = episodeStatusLine(episode, queueItem);
+    final downloads = groupBlockedDownloads(items);
+    final statusRows = downloads.isEmpty
+        ? [items.firstOrNull]
+        : [for (final download in downloads) download.target];
+    final statuses = [
+      for (final row in statusRows) episodeStatusLine(context, episode, row)
+    ];
     return InkWell(
       onTap: onTap,
       onLongPress: onLongPress,
@@ -594,7 +744,9 @@ class _EpisodeTile extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      episode.title ?? 'Episode ${episode.episodeNumber}',
+                      episode.title ??
+                          context.l10n
+                              .adminEpisode((episode.episodeNumber).toString()),
                       style: const TextStyle(
                           color: AppTheme.textPrimary,
                           fontSize: 15,
@@ -603,19 +755,22 @@ class _EpisodeTile extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                     const SizedBox(height: 2),
-                    Text(formatEpisodeAirDate(episode),
+                    Text(formatEpisodeAirDate(episode, strings: context.l10n),
                         style: const TextStyle(
                             color: AppTheme.textSecondary, fontSize: 12)),
                     const SizedBox(height: 4),
-                    Text(
-                      status.text,
-                      style: TextStyle(
-                          color: status.color,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    for (final status in statuses)
+                      Text(
+                        status.text,
+                        style: TextStyle(
+                            color: status.color,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500),
+                      ),
+                    if (downloads.isNotEmpty && onReview != null)
+                      TextButton(
+                          onPressed: () => onReview!(downloads),
+                          child: Text(context.l10n.sonarrReviewImport)),
                   ],
                 ),
               ),
@@ -623,7 +778,7 @@ class _EpisodeTile extends StatelessWidget {
             if (!selecting)
               IconButton(
                 icon: const Icon(Icons.search, color: AppTheme.textSecondary),
-                tooltip: 'Automatic search',
+                tooltip: context.l10n.adminAutomaticSearch2,
                 onPressed: onSearch,
               ),
           ],
@@ -669,29 +824,38 @@ class _SelectionBar extends StatelessWidget {
         children: [
           IconButton(
             icon: const Icon(Icons.close, color: AppTheme.textSecondary),
-            tooltip: 'Cancel selection',
+            tooltip: context.l10n.adminCancelSelection,
             onPressed: onClose,
           ),
           Expanded(
             child: Text(
-              '$selectedCount selected',
+              context.l10n.adminSelected((selectedCount).toString()),
               style:
                   const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
               overflow: TextOverflow.ellipsis,
             ),
           ),
-          TextButton(
-              onPressed: onSelectAll,
-              style: buttonStyle,
-              child: const Text('All')),
-          TextButton(
-              onPressed: onSelectUndownloaded,
-              style: buttonStyle,
-              child: const Text('Undownloaded')),
-          TextButton(
-              onPressed: onSelectNone,
-              style: buttonStyle,
-              child: const Text('None')),
+          Expanded(
+            flex: 3,
+            child: Wrap(
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                TextButton(
+                    onPressed: onSelectAll,
+                    style: buttonStyle,
+                    child: Text(context.l10n.adminAll)),
+                TextButton(
+                    onPressed: onSelectUndownloaded,
+                    style: buttonStyle,
+                    child: Text(context.l10n.adminUndownloaded)),
+                TextButton(
+                    onPressed: onSelectNone,
+                    style: buttonStyle,
+                    child: Text(context.l10n.adminNone)),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -738,29 +902,33 @@ class _ActionBar extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: selecting ? _buildSearchSelected() : _buildSplitAutomatic(),
+            child: selecting
+                ? _buildSearchSelected(context)
+                : _buildSplitAutomatic(context),
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: selecting ? _buildDeleteSelected() : _buildInteractive(),
+            child: selecting
+                ? _buildDeleteSelected(context)
+                : _buildInteractive(context),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildInteractive() {
+  Widget _buildInteractive(BuildContext context) {
     return OutlinedButton.icon(
       onPressed: onInteractive,
-      icon: const Icon(Icons.person_outline,
-          size: 18, color: AppTheme.available),
-      label: const Text('Interactive',
+      icon:
+          const Icon(Icons.person_outline, size: 18, color: AppTheme.available),
+      label: Text(context.l10n.adminInteractive,
           style: TextStyle(color: AppTheme.textPrimary)),
       style: _buttonStyle(),
     );
   }
 
-  Widget _buildSearchSelected() {
+  Widget _buildSearchSelected(BuildContext context) {
     final enabled = selectedCount > 0;
     return OutlinedButton.icon(
       onPressed: enabled ? onSearchSelected : null,
@@ -769,8 +937,8 @@ class _ActionBar extends StatelessWidget {
           color: enabled ? AppTheme.available : AppTheme.textSecondary),
       label: Text(
         selectedCount == 1
-            ? 'Search 1 episode'
-            : 'Search $selectedCount episodes',
+            ? context.l10n.adminSearch1Episode
+            : context.l10n.adminSearchEpisodes(selectedCount.toString()),
         style: TextStyle(
             color: enabled ? AppTheme.textPrimary : AppTheme.textSecondary),
       ),
@@ -780,7 +948,7 @@ class _ActionBar extends StatelessWidget {
 
   /// Deletes the downloaded files among the selected episodes; enabled only
   /// when the selection contains at least one file.
-  Widget _buildDeleteSelected() {
+  Widget _buildDeleteSelected(BuildContext context) {
     final enabled = selectedFileCount > 0;
     return OutlinedButton.icon(
       onPressed: enabled ? onDeleteSelected : null,
@@ -788,10 +956,10 @@ class _ActionBar extends StatelessWidget {
           size: 18, color: enabled ? AppTheme.error : AppTheme.textSecondary),
       label: Text(
         selectedFileCount == 1
-            ? 'Delete 1 file'
-            : 'Delete $selectedFileCount files',
-        style: TextStyle(
-            color: enabled ? AppTheme.error : AppTheme.textSecondary),
+            ? context.l10n.adminDelete1File
+            : context.l10n.adminDeleteFiles2(selectedFileCount.toString()),
+        style:
+            TextStyle(color: enabled ? AppTheme.error : AppTheme.textSecondary),
       ),
       style: _buttonStyle(),
     );
@@ -800,7 +968,7 @@ class _ActionBar extends StatelessWidget {
   /// Split button: the main segment runs the season-wide automatic search, the
   /// arrow reveals "Individual episodes" (selection mode, undownloaded
   /// preselected).
-  Widget _buildSplitAutomatic() {
+  Widget _buildSplitAutomatic(BuildContext context) {
     return IntrinsicHeight(
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -810,11 +978,11 @@ class _ActionBar extends StatelessWidget {
               onPressed: onAutomatic,
               icon:
                   const Icon(Icons.search, size: 18, color: AppTheme.available),
-              label: const Text('Automatic',
+              label: Text(context.l10n.adminAutomatic,
                   style: TextStyle(color: AppTheme.textPrimary)),
               style: _buttonStyle(
-                  radius: const BorderRadius.horizontal(
-                      left: Radius.circular(10))),
+                  radius:
+                      const BorderRadius.horizontal(left: Radius.circular(10))),
             ),
           ),
           SizedBox(
@@ -829,9 +997,9 @@ class _ActionBar extends StatelessWidget {
                   leadingIcon: const Icon(Icons.checklist,
                       size: 18, color: AppTheme.textSecondary),
                   onPressed: onAutomaticEpisodes,
-                  child: const Text('Individual episodes',
-                      style: TextStyle(
-                          color: AppTheme.textPrimary, fontSize: 14)),
+                  child: Text(context.l10n.adminIndividualEpisodes,
+                      style:
+                          TextStyle(color: AppTheme.textPrimary, fontSize: 14)),
                 ),
               ],
               builder: (context, controller, _) => OutlinedButton(

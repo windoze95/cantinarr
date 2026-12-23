@@ -26,6 +26,13 @@ func TestLandingPageConnectsToConfiguredDemo(t *testing.T) {
 		`>Open in Cantinarr</a>`,
 		`<dt>Household user</dt>`,
 		`<dt>Administrator</dt>`,
+		`These are separate sessions.`,
+		`<h2 id="capabilities-title">Try a walkthrough.</h2>`,
+		`Sonarr → Queue`,
+		`Manual import`,
+		`S01E04`,
+		`S01E13`,
+		`There is no playback`,
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("rendered landing page is missing %q", want)
@@ -37,6 +44,29 @@ func TestLandingPageConnectsToConfiguredDemo(t *testing.T) {
 	}
 	if strings.Count(rendered, demoConnectTokenStr) != 1 {
 		t.Fatalf("connect token appears %d times, want exactly one linked credential", strings.Count(rendered, demoConnectTokenStr))
+	}
+}
+
+func TestLandingPageWalkthroughsAllowNarrowCards(t *testing.T) {
+	// The unbroken queue name must wrap inside both the stacked phone card
+	// and the two-column tablet card without clipping the copyable text.
+	if !strings.Contains(demoLandingTemplate, `<strong>Classic.Science.Theater.S01.Review.Pack-DEMO</strong>`) {
+		t.Fatal("missing the full blocked download name")
+	}
+	css, _, _ := strings.Cut(demoLandingTemplate, "</style>")
+	_, phone, _ := strings.Cut(css, "@media (max-width: 600px)")
+	for _, check := range []struct{ scope, selector, declaration string }{
+		{css, ".walkthroughs", "repeat(2, minmax(0, 1fr))"},
+		{phone, ".walkthroughs", "grid-template-columns: minmax(0, 1fr)"},
+		{css, ".walkthrough", "min-width: 0"},
+		{css, ".walkthrough", "overflow-wrap: anywhere"},
+		{css, ".account", "grid-template-columns: minmax(0, 1fr) auto"},
+	} {
+		_, after, _ := strings.Cut(check.scope, check.selector+" {")
+		rule, _, _ := strings.Cut(after, "}")
+		if !strings.Contains(rule, check.declaration) {
+			t.Errorf("%s needs %q for narrow layouts", check.selector, check.declaration)
+		}
 	}
 }
 

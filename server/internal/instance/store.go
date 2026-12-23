@@ -423,6 +423,11 @@ func (s *Store) Update(inst *Instance) error {
 	// membership: the same record ids mean different media there, so the next
 	// poll must re-seed rather than diff against the old server's queue.
 	if oldURL != inst.URL {
+		if inst.ServiceType == "radarr" || inst.ServiceType == "sonarr" {
+			if _, err := tx.Exec(`UPDATE service_instances SET destination_generation=destination_generation+1 WHERE id=?`, inst.ID); err != nil {
+				return fmt.Errorf("invalidate request destinations: %w", err)
+			}
+		}
 		if _, err := tx.Exec("DELETE FROM arr_queue_witness WHERE instance_id = ?", inst.ID); err != nil {
 			return fmt.Errorf("clear instance queue witness: %w", err)
 		}
@@ -963,6 +968,26 @@ func (s *Store) ListUserGrants(userID int64) (map[string][]string, error) {
 		out[serviceType] = append(out[serviceType], instanceID)
 	}
 	return out, rows.Err()
+}
+
+// AddUserGrant atomically grants one instance without replacing any sibling
+// grants or routing preferences. Retries are silent unless the row is new.
+func (s *Store) AddUserGrant(userID int64, instanceID string) error {
+	result, err := s.db.Exec(
+		`INSERT INTO user_instance_grants (user_id, instance_id) VALUES (?, ?)
+		 ON CONFLICT(user_id, instance_id) DO NOTHING`, userID, instanceID,
+	)
+	if err != nil {
+		return fmt.Errorf("add user instance grant: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read added user instance grant: %w", err)
+	}
+	if n > 0 {
+		s.notifyAddedGrants([]grant{{userID, instanceID}})
+	}
+	return nil
 }
 
 // SetUserGrants replaces a user's grant rows per service type. Only the

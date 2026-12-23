@@ -772,6 +772,38 @@ func TestApproveAddsToTheLibraryAsTheIssuingAdministrator(t *testing.T) {
 	}
 }
 
+func TestApproveKeepsMissingSavedDestinationPending(t *testing.T) {
+	h := newHarness(t)
+	var library string
+	if err := h.db.QueryRow(`SELECT id FROM service_instances WHERE service_type='radarr'`).Scan(&library); err != nil {
+		t.Fatal(err)
+	}
+	h.exec(`INSERT INTO user_instance_grants(user_id,instance_id) VALUES (?,?)`, h.local, library)
+	id := h.request(h.local, "movie", 27205, "Inception", "pending", "2026-01-12 08:00:00")
+	h.exec(`UPDATE request_log SET instance_id=? WHERE id=?`, library, id)
+	h.exec(`INSERT INTO request_destinations VALUES (?,?)`, id, fmt.Sprintf(
+		`{"instance_id":%q,"generation":0,"original":{"id":7,"path":"/missing"},"effective":{"id":7,"path":"/missing"},"source":"automatic","scope":"default_only"}`, library))
+	route := fmt.Sprintf("/api/v1/request/%d/approve", id)
+	resp, body := h.do(http.MethodPost, route, h.key)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "saved destination is unavailable") {
+		t.Fatalf("plain approval = %d %s", resp.StatusCode, body)
+	}
+	req, err := http.NewRequest(http.MethodPost, h.server.URL+route, strings.NewReader(`{"rootFolder":"/movies"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", h.key)
+	reply, err := h.server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply.Body.Close()
+	var pending bool
+	if err := h.db.QueryRow(`SELECT status='pending' AND approved_by IS NULL AND park_reason IS NULL FROM request_log WHERE id=?`, id).Scan(&pending); err != nil || !pending || h.radarr.added != 0 || reply.StatusCode != 400 {
+		t.Fatalf("rejected compat decision: pending=%t adds=%d status=%d (%v)", pending, h.radarr.added, reply.StatusCode, err)
+	}
+}
+
 func TestAvailabilitySyncDropsTheCachedLibraryDigests(t *testing.T) {
 	h := newHarness(t)
 	h.request(h.plexUser, "movie", 550, "Fight Club", "requested", "2026-01-10 08:00:00")
