@@ -140,9 +140,9 @@ map to `/media/movies`, `/media/tv`, `/media/books` (cantinarr-side).
 | ID | Username | Password | Role | Flags |
 |---|---|---|---|---|
 | 1 | `admin` | `demo` | admin | `PasswordEnabled` `PasskeyEnabled` `HasPassword` `AISharedEnabled` all true |
-| 2 | `user` | `demo` | user | `PasswordEnabled` `HasPassword` `AISharedEnabled` true; `RequireApproval = &true` (per-user approval override → the approvals loop is demonstrable); `DefaultInstances = {"chaptarr": instChaptarr, "lidarr": instLidarr}` (the Books and Music access grants); `InstanceGrants = {radarr:[instRadarr4K], sonarr:[instSonarrAnime], jellyfin:[instJellyfin]}` (additive — the Library chooser and the sibling status chips) |
+| 2 | `user` | `demo` | user | Approval required. Assigned both Radarr and Sonarr libraries, Chaptarr, Lidarr, Jellyfin and Audiobookshelf. Chaptarr and Lidarr are pinned defaults. Quality selection is enabled, with profile 2 and folder choice on the nondefault Radarr and Sonarr libraries. |
 | 3 | `riley` | — (no password; connect-only) | user | `HasPendingInvite:true` (a live single-use connect token is seeded for riley), `PlexEmail:"riley@example.net"` and no share yet (drives the "Plex invites waiting" badge), `InstanceGrants = {plex:[instPlex]}`, `PasswordEnabled`/`PasskeyEnabled`/`HasPassword` false |
-| 4 | `kid` | `demo` | user | The kids account: a `contentpolicy.go` policy row (US, movies up to PG, shows up to TV-PG, unrated hidden, Horror hidden) makes it a child. No grants (sees the global Radarr and Sonarr only, no Books or Music tab), `RequireApproval = &true` (the app pre-sets it when a kids account is turned on), `AISharedEnabled` true so the AI chokepoint is demonstrable. Two seeded request rows (The General available, Charade pending) |
+| 4 | `kid` | `demo` | user | A `contentpolicy.go` policy row limits US movie ratings to PG and TV ratings to TV-PG, hiding unrated titles and Horror. Assigned only default Radarr and Sonarr, with automatic folders and approval required. AI is enabled. Seeded requests: The General available, Charade pending. |
 
 User 1 (`admin`) additionally holds `InstanceGrants = {emby:[instEmby]}` with
 **no** Emby account, so the guide's "you already have an account" card has an
@@ -381,17 +381,14 @@ config.go asks with `isMediaServerType`.
 ```go
 handleRadarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInstance, isAdmin bool, rest string)
 handleSonarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInstance, isAdmin bool, rest string)
-arrOnRequestStarted(tmdbID int, mediaType string)                  // seed/refresh the fake queue item
-arrOnRequestCompleted(tmdbID int, mediaType string, seasons []int) // flip hasFile / episode stats at completion
 arrMovieReleaseDates(tmdbID int) (inCinemas, digital string)       // calendar dates, "" when no record
 arrMovieReleaseMilestones(tmdbID int) (inCinemas, digital, physical string)
 ```
 
 `rest` is the path after `/api/instances/{id}/` (e.g. `api/v3/movie`), query
-string still on `r`. The handler enforces the non-admin allowlist (GET-only,
-effective instance only): radarr `movie`, `movie/{id}`, `calendar`, `queue`,
-`history`, `wanted/missing`, `wanted/cutoff` (sonarr equivalent incl.
-`series`, `episode`, `queue/details`).
+string still on `r`. The proxy enforces the existing GET-only allowlists for
+assigned requester libraries. Folder and quality-profile proxy routes are
+admin-only; requester options expose the permitted choices.
 
 **D8 chaptarr**:
 
@@ -406,14 +403,31 @@ chaptarrOnBookAvailable(foreignID, format string)  // downloaded + file ids + li
 **D2 requests**:
 
 ```go
-requestStatusForTmdb(tmdbID int, mediaType string) (status string, progress float64) // REST spellings; progress 0..1
-startDownloadSimulation(tmdbID int, mediaType string, instanceID string, seasons []int)
+requestStatusForTmdb(tmdbID int, mediaType string) (status string, progress float64) // legacy default-library digest
 ```
 
-`startDownloadSimulation` runs the ticker: ~10 s `requested` → 20 × 1.5 s
-`download_progress` broadcasts (0..1) → terminal `request_status_changed`
-(`available`, or `partially_available` WS-spelling for incomplete TV), calling
-`arrOnRequestStarted`/`arrOnRequestCompleted` in lockstep.
+Title-specific `/api/requests/options` binds opaque folder keys and
+`destination_revision` to the requester, title and chosen instance. Existing
+records return `existing_title_revision` instead of a folder picker.
+`/api/requests/tv-library` keeps the native series and season numbers tied to
+its own `revision`; a mapped request uses the same profile policy, approval
+and dispatch as catalog TV. It accepts no new folder for an existing series.
+
+Admin folder editors live under `/api/admin/request-settings/{service}/{instanceID}/destinations`
+and `/api/admin/users/{userID}/request-settings/{service}/{instanceID}/destinations`.
+Writes use the editor's revision as `policy_revision`. Per-user `/profiles`
+edits use `allowed_profile_ids`. Policy and folder inventory are in memory.
+`/api/admin/requests/{id}/destinations` reviews the pinned target and returns a
+new revision for an override. Approval rechecks the requester's current grant,
+content policy, profile, and target/folder before changing the request or queue.
+An explicit or saved selection never falls back to a sibling.
+
+`reqKickTitle` updates the fake arr queue on the pinned instance, then runs the
+ticker: about 10 seconds Requested, 20 progress updates, and a terminal state.
+TV completion imports only aired episodes in accepted seasons. Status,
+downloads and progress are scoped by library and access; pending and denied
+decisions are visible on the requester's selected seasons. Admin history saves
+the original and effective folder independently of live availability.
 
 **D6: none exported.**
 

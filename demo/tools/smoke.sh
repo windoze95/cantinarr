@@ -195,6 +195,15 @@ chk "GET" "/api/trakt/recommendations?type=movies" user 200 'type=="array"'
 chk GET /api/requests user 200 'type=="array" and length>=6 and (all(.[]; has("status_known"))) and ([.[]|select(.media_type=="music")]|length)==4 and (all(.[]|select(.media_type!="book"); has("book_format")|not))'
 chk GET /api/requests kid 200 '([.[]|{tmdb_id,status}]|sort_by(.tmdb_id))==[{"tmdb_id":961,"status":"available"},{"tmdb_id":4808,"status":"pending"}]'
 chk "GET" "/api/requests/options?media_type=tv" user 200 'has("can_choose_season") and (.quality_profiles|type=="array")'
+TV_OPTIONS="/api/requests/options?media_type=tv&tmdb_id=90002&instance_id=sonarr-6f7a8b9c"
+TV_STATUS="/api/requests/90002/status?media_type=tv&instance_id=sonarr-6f7a8b9c"
+chk GET "$TV_OPTIONS" user 200 '.request_destinations and .destination_applicable and .can_choose_destination and .tv_profile_restricted and .can_choose_quality and ([.quality_profiles[].id]==[2]) and (.destination_revision|length)==64 and (all(.destinations[]; has("path")|not)) and any(.destinations[]; .label=="tv-anthologies")'
+chk GET "$TV_STATUS" user 200 '.status_known and (.seasons|length)==6 and all(.seasons[]; .status=="unavailable")'
+chk GET "/api/requests/options?media_type=tv&tmdb_id=90001&instance_id=sonarr-6f7a8b9c" kid 403 ''
+chk GET "/api/requests/options?media_type=movie&tmdb_id=961&instance_id=radarr-2b3c4d5e" user 200 '.can_choose_destination and ([.quality_profiles[].id]==[2]) and any(.destinations[]; .label=="movies-4k-restorations")'
+chk GET "/api/admin/users/2/request-settings/sonarr/sonarr-6f7a8b9c/profiles" user 403 ''
+chk GET "/api/admin/users/2/request-settings/sonarr/sonarr-6f7a8b9c/profiles" admin 200 '.allowed_profile_ids==[2]'
+chk GET "/api/admin/users/2/request-settings/sonarr/sonarr-6f7a8b9c/destinations" admin 200 '.destination_scope=="all" and any(.destinations[]; .path=="/tv-anthologies")'
 chk "GET" "/api/requests/options?media_type=music" user 200 '.can_choose_quality==false'
 chk "GET" "/api/requests/961/status?media_type=movie" user 200 '.status=="available"'
 chk "GET" "/api/requests/10331/status?media_type=movie" kid 200 '.status=="unavailable" and .status_known==true'
@@ -517,6 +526,21 @@ if [ $MUTATE = 1 ]; then
   chk GET /api/admin/users admin 200 '([.[]|select(.username=="user")][0].child==true)'
   chk DELETE /api/admin/users/2/content-policy admin 200 '.status=="cleared"'
   chk GET /api/admin/users/2/content-policy admin 404 ''
+  # Household TV request: exact nondefault library, profile, folder and season.
+  chk GET "$TV_OPTIONS" user 200 '.can_choose_destination'
+  tv_request=$(jq -c '{media_type:"tv",tmdb_id:90002,instance_id:.destination_instance_id,request_mode:"library_copy",quality_profile_id:2,seasons:[2],destination_revision,destination_key:(.destinations[]|select(.label=="tv-anthologies").key)}' "$SMOKE_BODY")
+  stale_request=$(jq -c '.destination_revision=("0"*64)' <<< "$tv_request")
+  chk POST /api/requests user 409 '.code=="destination_changed"' "$stale_request"
+  chk POST /api/requests user 200 '.status=="pending" and .instance_id=="sonarr-6f7a8b9c"' "$tv_request"
+  chk GET "$TV_STATUS" user 200 '([.seasons[]|select(.status=="pending")|.season_number]==[2]) and all(.seasons[]|select(.season_number!=2); .status=="unavailable")'
+  chk GET /api/admin/requests admin 200 'any(.[]; .tmdb_id==90002 and .instance_id=="sonarr-6f7a8b9c" and .season_scope=="[2]")'
+  tv_request_id=$(jq -r '[.[]|select(.tmdb_id==90002 and .instance_id=="sonarr-6f7a8b9c" and .season_scope=="[2]")][0].id' "$SMOKE_BODY")
+  chk GET "/api/admin/requests/$tv_request_id/destinations" user 403 ''
+  chk GET "/api/admin/requests/$tv_request_id/destinations" admin 200 '.original_destination.label=="tv-anthologies" and any(.destinations[]; .label=="tv-archive")'
+  tv_approval=$(jq -c '{destination_revision,destination_key:(.destinations[]|select(.label=="tv-archive").key)}' "$SMOKE_BODY")
+  chk POST "/api/admin/requests/$tv_request_id/approve" admin 200 '.status=="requested" and .instance_id=="sonarr-6f7a8b9c"' "$tv_approval"
+  chk GET "$TV_STATUS" user 200 '([.seasons[]|select(.status=="requested")|.season_number]==[2]) and all(.seasons[]|select(.season_number!=2); .status=="unavailable")'
+  chk GET "/api/admin/requests/history?media_type=tv&user_id=2" admin 200 'any(.requests[]; .tmdb_id==90002 and .decision=="approved" and .original_destination.label=="tv-anthologies" and .effective_destination.label=="tv-archive")'
   # radarr edit round-trip
   body=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/movie/1" | jq -c '.monitored=false | .tags=[1,2]')
   chk PUT /api/instances/radarr-1a2b3c4d/api/v3/movie/1 admin 202 '.monitored==false and (.tags==[1,2])' "$body"

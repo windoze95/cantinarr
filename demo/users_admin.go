@@ -156,6 +156,8 @@ func uaAdminCount() int {
 // returns the full updated UserSummary (permissions recomputed). 409 when
 // demoting the last admin.
 func uaUserRoleHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := uaUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user ID")
@@ -196,6 +198,8 @@ func uaUserRoleHandler(w http.ResponseWriter, r *http.Request) {
 // plus devices and pending invites. 400 on self-delete, 409 for the last
 // admin.
 func uaUserDeleteHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := uaUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user ID")
@@ -344,6 +348,8 @@ func uaDefaultInstancesGetHandler(w http.ResponseWriter, r *http.Request) {
 // service-type keys and mismatched instances are rejected before anything
 // applies. Returns the full updated map.
 func uaDefaultInstancesPutHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := uaUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user id")
@@ -441,6 +447,8 @@ func uaInstanceGrantsGetHandler(w http.ResponseWriter, r *http.Request) {
 // alone; null or [] for a key clears it. Everything is validated before
 // anything applies, so a rejected body changes nothing.
 func uaInstanceGrantsPutHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := uaUserID(r)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user id")

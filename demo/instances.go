@@ -607,6 +607,8 @@ func instMgmtValidateCredentials(serviceType string, creds instMgmtCredentials) 
 }
 
 func instMgmtHandleUpdate(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id := chi.URLParam(r, "instanceID")
 	existing := instMgmtResolve(id)
 	if existing == nil {
@@ -681,6 +683,10 @@ func instMgmtHandleUpdate(w http.ResponseWriter, r *http.Request) {
 		instMgmtClearDefaults(serviceType, id)
 	}
 	instMgmtWith(id, func(inst *DemoInstance) {
+		if (serviceType == serviceRadarr || serviceType == serviceSonarr) &&
+			(inst.URL != trimmedURL || inst.Username != creds.username || body.APIKey != "" || body.ClearAPIKey) {
+			inst.RequestGeneration++
+		}
 		inst.Name = body.Name
 		inst.URL = trimmedURL
 		// The merged username: the submitted one, else the stored one — and
@@ -773,6 +779,8 @@ func instMgmtHandleTest(w http.ResponseWriter, r *http.Request) {
 }
 
 func instMgmtHandleDelete(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id := chi.URLParam(r, "instanceID")
 	inst := instMgmtResolve(id)
 	if inst == nil {
@@ -1061,6 +1069,8 @@ func instMgmtGrantRowsJSON(serviceType string) []map[string]any {
 // Siblings are untouched, which is the whole difference from the pin endpoint
 // next door — granting a library never moves anyone off another one.
 func instMgmtHandlePutGrantUsers(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id := chi.URLParam(r, "instanceID")
 	inst := instMgmtResolve(id)
 	if inst == nil {

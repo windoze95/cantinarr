@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ func registerRequestsAdmin(r chi.Router) {
 	r.With(requireAdmin).Get("/admin/requests/history", reqAdminHistoryHandler)
 	r.With(requireAdmin).Post("/admin/requests/{id}/tags/retry", reqTagRetryHandler)
 	r.With(requireAdmin).Post("/admin/requests/{id}/approve", reqAdminApproveHandler)
+	r.With(requireAdmin).Get("/admin/requests/{id}/destinations", reqAdminReviewFoldersHandler)
 	r.With(requireAdmin).Post("/admin/requests/{id}/deny", reqAdminDenyHandler)
 	// "Try again" on a demoted author-import book request: resume the watch
 	// instead of deciding it.
@@ -29,6 +31,16 @@ func registerRequestsAdmin(r chi.Router) {
 	r.With(requireAdmin).Put("/admin/request-settings", reqAdminSettingsPutHandler)
 	r.With(requireAdmin).Get("/admin/users/{userID}/request-settings", reqAdminUserSettingsGetHandler)
 	r.With(requireAdmin).Put("/admin/users/{userID}/request-settings", reqAdminUserSettingsPutHandler)
+	admin := r.With(requireAdmin)
+	for _, route := range []string{
+		"/admin/request-settings/{service}/{instanceID}/destinations",
+		"/admin/users/{userID}/request-settings/{service}/{instanceID}/destinations",
+	} {
+		admin.Get(route, reqFolderSettingsHandler)
+		admin.Put(route, reqFolderSettingsHandler)
+	}
+	admin.Get("/admin/users/{userID}/request-settings/{service}/{instanceID}/profiles", reqProfileSettingsHandler)
+	admin.Put("/admin/users/{userID}/request-settings/{service}/{instanceID}/profiles", reqProfileSettingsHandler)
 }
 
 // ─── GET /api/admin/requests (+ /waiting) ───────────────
@@ -117,6 +129,15 @@ func reqAdminPendingRowJSON(e reqAdminPendingEntry) map[string]any {
 			m["instance_name"] = inst.Name
 		}
 	}
+	reqAdminFolderFields(m, row)
+	if row.MediaType == mediaTypeMovie || row.MediaType == mediaTypeTV {
+		reqRoutingMu.Lock()
+		restricted := len(reqAllowedProfiles[reqLibraryUser{row.UserID, reqRowInstance(&row)}]) > 0
+		reqRoutingMu.Unlock()
+		if restricted {
+			m[row.MediaType+"_profile_restricted"] = true
+		}
+	}
 	if row.ParkReason != "" {
 		m["wait_reason"] = row.ParkReason
 		if last := reqParkLastAttempt(row.RequestedAt); last != nil {
@@ -160,7 +181,9 @@ func reqAdminWaitingHandler(w http.ResponseWriter, _ *http.Request) {
 
 // reqDecisionOverride is the optional approve body (empty body tolerated).
 type reqDecisionOverride struct {
+	reqFolderSelection
 	SeasonScope      string `json:"season_scope"`
+	Seasons          []int  `json:"seasons"`
 	QualityProfileID int    `json:"quality_profile_id"`
 	BookFormat       string `json:"book_format"`
 }
@@ -190,9 +213,12 @@ func reqAdminApproveHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var override reqDecisionOverride
-	if !reqDecodeOptionalBody(w, r, &override) {
+	if !reqDecodeRouting(http.MaxBytesReader(w, r.Body, 64<<10), &override, "approval", true) {
+		reqInvalidFolder.write(w)
 		return
 	}
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	var target *reqLogRow
 	var snapshot reqLogRow
 	reqMu.Lock()
@@ -211,7 +237,15 @@ func reqAdminApproveHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if snapshot.Status != statusPending {
+		if snapshot.MediaType == mediaTypeMovie || snapshot.MediaType == mediaTypeTV {
+			reqFolderChanged.write(w)
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "request is not pending")
+		return
+	}
+	if (snapshot.MediaType == mediaTypeBook || snapshot.MediaType == mediaTypeMusic) && override.reqFolderSelection != (reqFolderSelection{}) {
+		reqInvalidFolder.write(w)
 		return
 	}
 	if snapshot.MediaType == mediaTypeMusic {
@@ -231,6 +265,77 @@ func reqAdminApproveHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func reqAdminApproveTitle(w http.ResponseWriter, target *reqLogRow, snapshot *reqLogRow, override *reqDecisionOverride) {
+	cfg, nativeID, nativeProfile, match, ok := reqAdminTitleTarget(w, *snapshot)
+	if !ok {
+		return
+	}
+	view := cfg.review(*snapshot, nativeID, match)
+	saved := snapshot.Folder
+	if saved != (reqSavedFolder{}) && (saved.NativeID != nativeID || saved.Generation != cfg.inst.RequestGeneration || saved.MatchRevision != match) {
+		reqFolderChanged.write(w)
+		return
+	}
+	if override.DestinationKey != "" || override.DestinationRevision != "" {
+		if override.DestinationKey == "" || override.DestinationRevision == "" {
+			reqInvalidFolder.write(w)
+			return
+		}
+		if !view.Applicable {
+			reqFolderExisting.write(w)
+			return
+		}
+		if override.DestinationRevision != view.Revision {
+			reqFolderChanged.write(w)
+			return
+		}
+		folder := cfg.candidate(override.DestinationKey, cfg.eligible())
+		if folder == "" || !view.Choose {
+			reqFolderMissing.write(w)
+			return
+		}
+		if saved.Original == "" {
+			original, err := cfg.selectFolder(reqFolderSelection{}, snapshot.TmdbID, nativeID, match)
+			if err != nil {
+				err.write(w)
+				return
+			}
+			saved = original
+		}
+		saved.Effective = folder
+	} else if view.Blocker != "" {
+		reqFolderMissing.write(w)
+		return
+	} else if saved == (reqSavedFolder{}) {
+		var err *reqRoutingError
+		saved, err = cfg.selectFolder(reqFolderSelection{}, snapshot.TmdbID, nativeID, match)
+		if err != nil {
+			err.write(w)
+			return
+		}
+	}
+	profiles := reqAllowedProfiles[reqLibraryUser{snapshot.UserID, cfg.inst.ID}]
+	profile := snapshot.QualityProfileID
+	if profile == 0 && saved.NativeID != 0 {
+		profile = nativeProfile
+	} else if profile == 0 {
+		profile = arrDefaultQualityProfileID
+	}
+	allowed := func(id int) bool {
+		return reqProfileExists(cfg.inst.ServiceType, id) && (len(profiles) == 0 || slices.Contains(profiles, id))
+	}
+	if !allowed(profile) || (nativeID != 0 && len(profiles) > 0 && nativeProfile != profile) {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": reqProfileDenied.text, "code": snapshot.MediaType + "_profile_unavailable",
+		})
+		return
+	}
+	if override.QualityProfileID != 0 {
+		if !allowed(override.QualityProfileID) || (nativeID != 0 && override.QualityProfileID != nativeProfile) {
+			reqProfileDenied.write(w)
+			return
+		}
+		profile = override.QualityProfileID
+	}
 	// Resolve the seasons to execute: an override coarse scope replaces any
 	// stored explicit list; otherwise the stored scope/list applies.
 	scope := ""
@@ -256,28 +361,121 @@ func reqAdminApproveTitle(w http.ResponseWriter, target *reqLogRow, snapshot *re
 			seasons = reqSeasonsForScope(snapshot.TmdbID, scope)
 		}
 	}
-	// Approval acts on the library the request was made for, not on
-	// whatever the global default happens to be today.
-	status := reqKickTitle(snapshot.TmdbID, snapshot.MediaType, snapshot.InstanceID, seasons)
+	if len(override.Seasons) > 0 {
+		if snapshot.MediaType != mediaTypeTV {
+			writeErr(w, http.StatusBadRequest, "seasons apply only to TV")
+			return
+		}
+		seasons = slices.Clone(override.Seasons)
+		slices.Sort(seasons)
+		seasons = slices.Compact(seasons)
+		for _, season := range seasons {
+			if !slices.Contains(reqSeasonsForScope(snapshot.TmdbID, "all"), season) {
+				writeErr(w, http.StatusBadRequest, "invalid TV season")
+				return
+			}
+		}
+	}
+	if snapshot.NativeRequest && (len(override.Seasons) > 0 || override.SeasonScope != "") && !slices.Equal(seasons, reqRowSeasons(snapshot)) {
+		writeErr(w, http.StatusConflict, "the selected library seasons cannot be changed during approval")
+		return
+	}
+	if !userAssignedInstance(userByID(snapshot.UserID), cfg.inst.ID) {
+		writeErr(w, http.StatusForbidden, "library is no longer assigned to this requester")
+		return
+	}
 	reqMu.Lock()
-	target.Status = status
-	if override.QualityProfileID != 0 {
-		target.QualityProfileID = override.QualityProfileID
+	if target.Status != statusPending {
+		reqMu.Unlock()
+		reqFolderChanged.write(w)
+		return
 	}
-	if override.SeasonScope != "" && snapshot.MediaType == mediaTypeTV {
-		target.SeasonScope = override.SeasonScope
+	target.Status = statusRequested
+	target.InstanceID = cfg.inst.ID
+	target.Folder = saved
+	target.QualityProfileID = profile
+	if snapshot.MediaType == mediaTypeTV {
+		data, _ := json.Marshal(seasons)
+		target.SeasonScope = string(data)
 	}
+	*snapshot = *target
 	reqMu.Unlock()
+	status := reqKickTitle(*snapshot, seasons)
 	wsToUser(snapshot.UserID, evtRequestDecision, map[string]any{
-		"decision":   "approved",
-		"tmdb_id":    snapshot.TmdbID,
-		"media_type": snapshot.MediaType,
-		"title":      snapshot.Title,
-		"status":     status,
+		"decision":    "approved",
+		"tmdb_id":     snapshot.TmdbID,
+		"media_type":  snapshot.MediaType,
+		"title":       snapshot.Title,
+		"status":      status,
+		"instance_id": snapshot.InstanceID,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true, "status": status, "title": snapshot.Title,
 	})
+}
+
+func reqAdminTitleTarget(w http.ResponseWriter, row reqLogRow) (reqFolderConfig, int, int, string, bool) {
+	u := userByID(row.UserID)
+	instanceID := reqRowInstance(&row)
+	inst := instanceByID(instanceID)
+	if inst == nil || inst.ServiceType != reqService(row.MediaType) {
+		reqFolderChanged.write(w)
+		return reqFolderConfig{}, 0, 0, "", false
+	}
+	if row.Folder == (reqSavedFolder{}) && inst.RequestGeneration != 0 {
+		reqFolderChanged.write(w)
+		return reqFolderConfig{}, 0, 0, "", false
+	}
+	if !userAssignedInstance(u, instanceID) {
+		writeErr(w, http.StatusForbidden, "library is no longer assigned to this requester")
+		return reqFolderConfig{}, 0, 0, "", false
+	}
+	if !cpAllowsTmdb(u, row.MediaType, row.TmdbID) {
+		writeErr(w, http.StatusNotFound, "title not available")
+		return reqFolderConfig{}, 0, 0, "", false
+	}
+	nativeID, profile := arrRequestTitle(row.TmdbID, row.MediaType, instanceID)
+	match := ""
+	if row.MediaType == mediaTypeTV {
+		match = reqTVMatchRevision(row.TmdbID)
+	}
+	return reqLoadFolders(inst, u.ID), nativeID, profile, match, true
+}
+
+func reqAdminReviewFoldersHandler(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id < 1 {
+		reqInvalidFolder.write(w)
+		return
+	}
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
+	var row reqLogRow
+	reqMu.Lock()
+	for _, pending := range reqLog {
+		if pending.ID == id {
+			row = *pending
+			break
+		}
+	}
+	reqMu.Unlock()
+	if row.ID == 0 {
+		writeErr(w, http.StatusNotFound, "request not found")
+		return
+	}
+	if row.Status != statusPending || (row.MediaType != mediaTypeMovie && row.MediaType != mediaTypeTV) {
+		reqFolderChanged.write(w)
+		return
+	}
+	cfg, nativeID, _, match, ok := reqAdminTitleTarget(w, row)
+	if ok {
+		if row.Folder != (reqSavedFolder{}) &&
+			(row.Folder.NativeID != nativeID || row.Folder.Generation != cfg.inst.RequestGeneration || row.Folder.MatchRevision != match) {
+			reqFolderChanged.write(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, cfg.review(row, nativeID, match))
+	}
 }
 
 func reqAdminApproveBook(w http.ResponseWriter, target *reqLogRow, snapshot *reqLogRow) {
@@ -450,6 +648,8 @@ func reqAdminWaitHandler(w http.ResponseWriter, r *http.Request) {
 // (sibling-guarded, best-effort; the demo's fake import state has no visible
 // queue to cancel, so the denial itself is the whole observable effect).
 func reqAdminDenyHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request id")
@@ -541,9 +741,11 @@ func reqAdminSettingsView() map[string]any {
 	settings := reqGlobal
 	reqMu.Unlock()
 	return map[string]any{
-		"settings":        settings,
-		"radarr_profiles": reqRadarrProfiles,
-		"sonarr_profiles": reqSonarrProfiles,
+		"settings":                    settings,
+		"radarr_profiles":             reqRadarrProfiles,
+		"sonarr_profiles":             reqSonarrProfiles,
+		"radarr_request_destinations": true,
+		"sonarr_request_destinations": true,
 	}
 }
 
@@ -552,6 +754,8 @@ func reqAdminSettingsGetHandler(w http.ResponseWriter, _ *http.Request) {
 }
 
 func reqAdminSettingsPutHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	var body reqGlobalSettingsT
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request body")
@@ -614,10 +818,18 @@ func reqAdminUserSettingsGetHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reqMu.Unlock()
-	writeJSON(w, http.StatusOK, dto)
+	writeJSON(w, http.StatusOK, struct {
+		reqUserSettingsDTO
+		RadarrProfiles bool `json:"radarr_profile_restrictions"`
+		SonarrProfiles bool `json:"sonarr_profile_restrictions"`
+		RadarrFolders  bool `json:"radarr_request_destinations"`
+		SonarrFolders  bool `json:"sonarr_request_destinations"`
+	}{dto, true, true, true, true})
 }
 
 func reqAdminUserSettingsPutHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	userID, err := strconv.Atoi(chi.URLParam(r, "userID"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid user id")

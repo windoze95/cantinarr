@@ -3,13 +3,14 @@
 // history, request options, the per-title TMDB status endpoint, and the
 // download-progress simulation (gap-plan §4.2/§4.3).
 //
-// Exports per contract.md §7 (D2): requestStatusForTmdb,
-// startDownloadSimulation.
+// See contract.md §7 (D2) for the request and simulation hooks.
 package main
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,6 +93,7 @@ func reqEffectivePolicy(u *DemoUser) reqPolicy {
 // ─── POST /api/requests ─────────────────────────────────
 
 type reqCreateBody struct {
+	reqFolderSelection
 	TmdbID           int    `json:"tmdb_id"`
 	MediaType        string `json:"media_type"`
 	Title            string `json:"title"`
@@ -103,20 +105,29 @@ type reqCreateBody struct {
 	SeasonScope      string `json:"season_scope"`
 	QualityProfileID int    `json:"quality_profile_id"`
 	Seasons          []int  `json:"seasons"`
+	RequestMode      string `json:"request_mode"`
+	nativeSeriesID   int
+	matchRevision    string
 }
 
 func reqCreateHandler(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
 	var body reqCreateBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid request body")
+	if !reqDecodeRouting(http.MaxBytesReader(w, r.Body, 64<<10), &body, "intake", false) {
+		reqInvalidFolder.write(w)
 		return
 	}
 	// Request allowances are charged before the request is accepted
 	// (requestquotas.go). Admins are exempt; a spent allowance answers 429
 	// with the envelope the app recognises, and nothing is written.
-	if !reqChargeAllowance(w, u, &body) {
-		return
+	if body.MediaType != mediaTypeMovie && body.MediaType != mediaTypeTV {
+		if body.reqFolderSelection != (reqFolderSelection{}) {
+			reqInvalidFolder.write(w)
+			return
+		}
+		if !reqChargeAllowance(w, u, &body) {
+			return
+		}
 	}
 	switch body.MediaType {
 	case "":
@@ -141,6 +152,17 @@ func reqCreateHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func reqCreateMovieTV(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
+	reqCreateMovieTVLocked(w, u, body)
+}
+
+func reqCreateMovieTVLocked(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
+	u = userByID(u.ID)
+	if u == nil {
+		writeErr(w, http.StatusForbidden, "requester is no longer available")
+		return
+	}
 	mt := body.MediaType
 	// Kids accounts: a title outside the account's content limits cannot be
 	// requested, and the refusal comes before any library or settings
@@ -157,9 +179,17 @@ func reqCreateMovieTV(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
 		return
 	}
 
-	// Canonical title + tvdb bridge from the catalog.
-	canonicalTitle := strings.TrimSpace(body.Title)
-	tvdbID := body.TvdbID
+	if body.RequestMode != "" && body.RequestMode != "library_copy" && body.RequestMode != "missing" {
+		writeErr(w, http.StatusBadRequest, "invalid request mode")
+		return
+	}
+	instance := instanceByID(instanceID)
+	if instance == nil {
+		reqFolderChanged.write(w)
+		return
+	}
+	nativeID, nativeProfile := arrRequestTitle(body.TmdbID, mt, instanceID)
+	canonicalTitle, tvdbID, matchRevision := "", 0, ""
 	if mt == mediaTypeMovie {
 		if m, ok := findMovie(body.TmdbID); ok {
 			canonicalTitle = m.Title
@@ -167,91 +197,141 @@ func reqCreateMovieTV(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
 	} else {
 		if s, ok := findShow(body.TmdbID); ok {
 			canonicalTitle = s.Name
-			if tvdbID == 0 {
-				tvdbID = s.TvdbID
-			}
+			tvdbID = s.TvdbID
+			matchRevision = reqTVMatchRevision(s.TmdbID)
 		}
+	}
+	if canonicalTitle == "" {
+		writeErr(w, http.StatusNotFound, "title not available")
+		return
+	}
+	if body.nativeSeriesID != 0 && (body.nativeSeriesID != nativeID || body.matchRevision != matchRevision) {
+		reqFolderChanged.write(w)
+		return
 	}
 
 	// Season + quality choices are honored only when the policy allows them.
 	scope := pol.DefaultSeasonScope
 	var seasons []int
-	if mt == mediaTypeTV && pol.AllowSeasonChoice {
+	if mt == mediaTypeTV && (pol.AllowSeasonChoice || body.nativeSeriesID != 0) {
 		if len(body.Seasons) > 0 {
-			seasons = body.Seasons
+			seasons = slices.Clone(body.Seasons)
+			slices.Sort(seasons)
+			seasons = slices.Compact(seasons)
+			for _, season := range seasons {
+				if !slices.Contains(reqSeasonsForScope(body.TmdbID, "all"), season) {
+					writeErr(w, http.StatusBadRequest, "invalid TV season")
+					return
+				}
+			}
 		} else if reqValidCoarseScope(body.SeasonScope) {
 			scope = body.SeasonScope
 		}
 	}
-	qualityID := 0
-	if pol.AllowQualityChoice {
-		qualityID = body.QualityProfileID
+	profiles := reqAllowedProfiles[reqLibraryUser{u.ID, instanceID}]
+	preferred := pol.QualityRadarr
+	if mt == mediaTypeTV {
+		preferred = pol.QualitySonarr
+	}
+	qualityID := body.QualityProfileID
+	if !pol.AllowQualityChoice {
+		if qualityID != 0 && len(profiles) > 0 {
+			reqProfileDenied.write(w)
+			return
+		}
+		qualityID = 0
+	}
+	profileAllowed := func(id int) bool {
+		return reqProfileExists(instance.ServiceType, id) && (len(profiles) == 0 || slices.Contains(profiles, id))
+	}
+	if qualityID != 0 && !profileAllowed(qualityID) {
+		reqProfileDenied.write(w)
+		return
+	}
+	if nativeID != 0 {
+		if len(profiles) > 0 && (!profileAllowed(nativeProfile) || (qualityID != 0 && qualityID != nativeProfile)) {
+			reqProfileDenied.write(w)
+			return
+		}
+		qualityID = nativeProfile
+	} else if qualityID == 0 {
+		qualityID = preferred
+		if !profileAllowed(qualityID) {
+			for _, profile := range reqProfiles(instance.ServiceType) {
+				if profileAllowed(profile.ID) {
+					qualityID = profile.ID
+					break
+				}
+			}
+		}
+		if !profileAllowed(qualityID) {
+			reqProfileDenied.write(w)
+			return
+		}
+	}
+	folder, folderErr := reqLoadFolders(instance, u.ID).selectFolder(body.reqFolderSelection, body.TmdbID, nativeID, matchRevision)
+	if folderErr != nil {
+		folderErr.write(w)
+		return
 	}
 	scopeStr := ""
 	if mt == mediaTypeTV {
-		if len(seasons) > 0 {
-			b, _ := json.Marshal(seasons)
-			scopeStr = string(b)
-		} else {
-			scopeStr = scope
+		if len(seasons) == 0 {
+			seasons = reqSeasonsForScope(body.TmdbID, scope)
 		}
+		b, _ := json.Marshal(seasons)
+		scopeStr = string(b)
 	}
 
+	mode := body.RequestMode
+	if mode == "" {
+		mode = "library_copy"
+	}
+	row := reqLogRow{UserID: u.ID, TmdbID: body.TmdbID, TvdbID: tvdbID, MediaType: mt,
+		Title: canonicalTitle, InstanceID: instanceID, SeasonScope: scopeStr, QualityProfileID: qualityID,
+		Folder: folder, NativeRequest: body.nativeSeriesID != 0, RequestMode: mode, RequestedAt: time.Now(), Waiters: map[int]string{}}
 	if pol.RequireApproval {
-		pendingTitle := strings.TrimSpace(body.Title)
-		if pendingTitle == "" {
-			pendingTitle = canonicalTitle
-		}
-		duplicate := false
-		pendingCount := 0
 		reqMu.Lock()
-		for _, row := range reqLog {
-			if row.UserID == u.ID && row.TmdbID == body.TmdbID &&
-				row.MediaType == mt && row.Status == statusPending {
-				duplicate = true
-				break
+		for _, prior := range reqLog {
+			if prior.UserID == u.ID && prior.TmdbID == body.TmdbID && prior.MediaType == mt &&
+				prior.Status == statusPending && prior.InstanceID == instanceID &&
+				prior.SeasonScope == scopeStr && prior.RequestMode == mode {
+				previous := prior.Folder
+				reqMu.Unlock()
+				if previous.Original != folder.Original || previous.NativeID != folder.NativeID ||
+					previous.Generation != folder.Generation || previous.MatchRevision != folder.MatchRevision {
+					reqFolderChanged.write(w)
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"success": true, "status": statusPending, "title": canonicalTitle, "instance_id": instanceID})
+				return
 			}
 		}
-		if !duplicate {
-			reqLog = append(reqLog, &reqLogRow{
-				ID: reqNextID, UserID: u.ID, TmdbID: body.TmdbID, TvdbID: tvdbID,
-				MediaType: mt, Title: pendingTitle, Status: statusPending,
-				SeasonScope: scopeStr, QualityProfileID: qualityID,
-				// The library this request is waiting FOR. Books always
-				// carried it; movies and TV do now too, so the approval queue
-				// names which library an approval would act on.
-				InstanceID:  instanceID,
-				RequestedAt: time.Now(), Waiters: map[int]string{},
-			})
-			reqNextID++
-			pendingCount = reqLockedPendingCount()
-		}
 		reqMu.Unlock()
-		if !duplicate {
-			wsToAdmins(evtRequestPending, map[string]any{
-				"tmdb_id":       body.TmdbID,
-				"media_type":    mt,
-				"title":         pendingTitle,
-				"pending_count": pendingCount,
-			})
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"success": true, "status": statusPending, "title": pendingTitle,
-		})
+	}
+	if !reqChargeAllowance(w, u, &reqCreateBody{MediaType: mt, Seasons: seasons}) {
 		return
 	}
-
-	// Direct execution: honest live status, then kick the simulation.
-	if mt == mediaTypeTV && len(seasons) == 0 {
-		seasons = reqSeasonsForScope(body.TmdbID, scope)
+	row.Status = statusPending
+	if !pol.RequireApproval {
+		row.Status = statusRequested
 	}
-	status := reqKickTitle(body.TmdbID, mt, instanceID, seasons)
-	reqUpsertTitleRow(u.ID, body.TmdbID, tvdbID, mt, canonicalTitle, scopeStr, qualityID, status)
+	reqMu.Lock()
+	row.ID = reqNextID
+	reqNextID++
+	reqLog = append(reqLog, &row)
+	pendingCount := reqLockedPendingCount()
+	reqMu.Unlock()
+	status := statusPending
+	if pol.RequireApproval {
+		wsToAdmins(evtRequestPending, map[string]any{
+			"tmdb_id": body.TmdbID, "media_type": mt, "title": canonicalTitle, "pending_count": pendingCount,
+		})
+	} else {
+		status = reqKickTitle(row, seasons)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success": true, "status": status, "title": canonicalTitle,
-		// The library the request was routed to, so the app can show which
-		// one answered without guessing.
-		"instance_id": instanceID,
+		"success": true, "status": status, "title": canonicalTitle, "instance_id": instanceID,
 	})
 }
 
@@ -463,29 +543,50 @@ func reqBookPark(w http.ResponseWriter, u *DemoUser, book *DemoBook, foreignID, 
 
 // ─── Execution helpers ──────────────────────────────────
 
-// reqKickTitle checks live availability and (unless already fully available)
-// starts the download simulation. Returns the immediate REST status.
-func reqKickTitle(tmdbID int, mediaType, instanceID string, seasons []int) string {
-	key := reqTitleKey(mediaType, tmdbID)
+// reqKickTitle commits the simulated queue at the pinned library before
+// returning, so the very next refresh can see the accepted seasons.
+// Call with reqRoutingMu held.
+func reqKickTitle(row reqLogRow, seasons []int) string {
+	tmdbID, mediaType, instanceID := row.TmdbID, row.MediaType, row.InstanceID
+	key := reqTitleKey(mediaType, tmdbID, instanceID)
+	initial := arrRequestLive(tmdbID, mediaType, instanceID)
 	reqMu.Lock()
-	cur := ""
-	if st := reqTitleStates[key]; st != nil {
-		cur = st.Status
-	}
-	reqMu.Unlock()
-	if cur == statusAvailable {
+	st := reqTitleStates[key]
+	if (st != nil && st.Status == statusAvailable) || (st == nil && initial.Status == statusAvailable) {
+		for _, saved := range reqLog {
+			if saved.ID == row.ID {
+				saved.Status = statusAvailable
+				break
+			}
+		}
+		reqMu.Unlock()
 		return statusAvailable
 	}
-	if instanceID == "" {
-		instanceID = instRadarr
-		if mediaType == mediaTypeTV {
-			instanceID = instSonarr
+	if st == nil {
+		st = &initial
+		reqTitleStates[key] = st
+	}
+	activeSeasons, active := reqActiveSims[key]
+	if !active {
+		st.Status, st.Progress = statusRequested, 0
+	}
+	for _, season := range seasons {
+		st.MonitoredSeasons[season] = true
+		if !slices.Contains(activeSeasons, season) {
+			activeSeasons = append(activeSeasons, season)
 		}
 	}
-	reqMu.Lock()
-	reqTitleInstances[key] = instanceID
+	reqActiveSims[key] = activeSeasons
 	reqMu.Unlock()
-	startDownloadSimulation(tmdbID, mediaType, instanceID, seasons)
+	if mediaType == mediaTypeTV {
+		arrStartSeriesDownload(tmdbID, instanceID, row.Folder.Effective, row.QualityProfileID, seasons)
+	} else {
+		arrStartMovieDownload(tmdbID, instanceID, row.Folder.Effective, row.QualityProfileID)
+	}
+	reqTitleEvent(row, evtArrQueueChanged, map[string]any{"instance_id": instanceID, "service_type": reqService(mediaType)})
+	if !active {
+		go reqRunDownloadSim(row, st)
+	}
 	return statusRequested
 }
 
@@ -493,10 +594,7 @@ func reqKickTitle(tmdbID int, mediaType, instanceID string, seasons []int) strin
 // empty instance_id means the caller's effective default. A library the
 // caller does not hold is refused rather than quietly swapped for theirs.
 func reqResolveArrInstance(u *DemoUser, mediaType, requested string) (instanceID string, errStatus int, errMsg string) {
-	serviceType := serviceRadarr
-	if mediaType == mediaTypeTV {
-		serviceType = serviceSonarr
-	}
+	serviceType := reqService(mediaType)
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
 		id := effectiveInstanceIDFor(u, serviceType)
@@ -513,35 +611,6 @@ func reqResolveArrInstance(u *DemoUser, mediaType, requested string) (instanceID
 		return "", http.StatusForbidden, serviceType + " instance is not available to you"
 	}
 	return requested, 0, ""
-}
-
-// reqUpsertTitleRow records a movie/TV request in the log: the user's latest
-// non-pending row for the title is refreshed, else a new row is appended.
-func reqUpsertTitleRow(userID, tmdbID, tvdbID int, mediaType, title, scopeStr string, qualityID int, status string) {
-	now := time.Now()
-	reqMu.Lock()
-	defer reqMu.Unlock()
-	for i := len(reqLog) - 1; i >= 0; i-- {
-		row := reqLog[i]
-		if row.UserID == userID && row.TmdbID == tmdbID &&
-			row.MediaType == mediaType && row.Status != statusPending {
-			row.Status = status
-			row.DenyReason = ""
-			row.SeasonScope = scopeStr
-			if qualityID != 0 {
-				row.QualityProfileID = qualityID
-			}
-			row.RequestedAt = now
-			return
-		}
-	}
-	reqLog = append(reqLog, &reqLogRow{
-		ID: reqNextID, UserID: userID, TmdbID: tmdbID, TvdbID: tvdbID,
-		MediaType: mediaType, Title: title, Status: status,
-		SeasonScope: scopeStr, QualityProfileID: qualityID,
-		RequestedAt: now, Waiters: map[int]string{},
-	})
-	reqNextID++
 }
 
 // reqUpsertBookRow records a directly-executed book request.
@@ -629,78 +698,29 @@ func reqSeasonsForScope(tmdbID int, scope string) []int {
 // REST spellings, progress 0..1. Other domains (the arr fakes) derive
 // hasFile/episode stats from it.
 func requestStatusForTmdb(tmdbID int, mediaType string) (status string, progress float64) {
+	return reqLibraryLiveStatus(tmdbID, mediaType, "")
+}
+
+func reqLibraryLiveStatus(tmdbID int, mediaType, instanceID string) (status string, progress float64) {
 	reqMu.Lock()
 	defer reqMu.Unlock()
-	st := reqTitleStates[reqTitleKey(mediaType, tmdbID)]
+	st := reqTitleStates[reqTitleKey(mediaType, tmdbID, instanceID)]
 	if st == nil || st.Status == "" {
 		return statusUnavailable, 0
 	}
 	return st.Status, st.Progress
 }
 
-// startDownloadSimulation runs the movie/TV download ticker (gap-plan §4.2):
-// ~10 s "requested" → 20 × 1.5 s download_progress broadcasts (progress a
-// 0..1 fraction, status "downloading") → terminal request_status_changed
-// ("available", or "partially_available" WS-spelling for incomplete TV),
-// calling arrOnRequestStarted/arrOnRequestCompleted in lockstep. A nil/empty
-// seasons list means every season.
-func startDownloadSimulation(tmdbID int, mediaType string, instanceID string, seasons []int) {
-	if mediaType != mediaTypeMovie && mediaType != mediaTypeTV {
-		return
-	}
-	if instanceID == "" {
-		if mediaType == mediaTypeTV {
-			instanceID = instSonarr
-		} else {
-			instanceID = instRadarr
+func reqTitleEvent(row reqLogRow, event string, data map[string]any) {
+	for _, u := range allUsers() {
+		if userCanSeeInstance(u, row.InstanceID) && cpAllowsTmdb(u, row.MediaType, row.TmdbID) {
+			wsToUser(u.ID, event, data)
 		}
 	}
-	key := reqTitleKey(mediaType, tmdbID)
-	reqMu.Lock()
-	if reqActiveSims[key] {
-		reqMu.Unlock()
-		return
-	}
-	reqActiveSims[key] = true
-	reqMu.Unlock()
-	go reqRunDownloadSim(key, tmdbID, mediaType, instanceID, seasons)
 }
 
-func reqRunDownloadSim(key string, tmdbID int, mediaType, instanceID string, seasons []int) {
-	serviceType := serviceRadarr
-	if mediaType == mediaTypeTV {
-		serviceType = serviceSonarr
-		if len(seasons) == 0 {
-			seasons = reqSeasonsForScope(tmdbID, "all")
-		}
-	}
-
-	// Phase 1 — requested.
-	reqMu.Lock()
-	st := reqTitleStates[key]
-	if st == nil {
-		st = &reqTitleState{}
-		reqTitleStates[key] = st
-	}
-	if st.SeasonFiles == nil {
-		st.SeasonFiles = map[int]int{}
-	}
-	if st.MonitoredSeasons == nil {
-		st.MonitoredSeasons = map[int]bool{}
-	}
-	if st.Status == "" || st.Status == statusUnavailable {
-		st.Status = statusRequested
-		st.Progress = 0
-	}
-	for _, n := range seasons {
-		st.MonitoredSeasons[n] = true
-	}
-	reqMu.Unlock()
-
-	arrOnRequestStarted(tmdbID, mediaType)
-	wsBroadcast(evtArrQueueChanged, map[string]any{
-		"instance_id": instanceID, "service_type": serviceType,
-	})
+func reqRunDownloadSim(row reqLogRow, st *reqTitleState) {
+	tmdbID, mediaType, instanceID := row.TmdbID, row.MediaType, row.InstanceID
 	time.Sleep(10 * time.Second)
 
 	// Phase 2 — downloading: 20 steps, 1.5 s apart, progress 0..1 fraction.
@@ -714,7 +734,8 @@ func reqRunDownloadSim(key string, tmdbID int, mediaType, instanceID string, sea
 		reqMu.Lock()
 		st.Progress = p
 		reqMu.Unlock()
-		wsBroadcast(evtDownloadProgress, map[string]any{
+		arrRequestProgress(row, p)
+		reqTitleEvent(row, evtDownloadProgress, map[string]any{
 			"tmdb_id":     tmdbID,
 			"media_type":  mediaType,
 			"progress":    p,
@@ -722,58 +743,76 @@ func reqRunDownloadSim(key string, tmdbID int, mediaType, instanceID string, sea
 			"instance_id": instanceID,
 		})
 		if i%5 == 0 {
-			wsBroadcast(evtArrQueueChanged, map[string]any{
-				"instance_id": instanceID, "service_type": serviceType,
+			reqTitleEvent(row, evtArrQueueChanged, map[string]any{
+				"instance_id": instanceID, "service_type": reqService(mediaType),
 			})
 		}
 	}
 
-	// Phase 3 — terminal.
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
+	reqFinishTitle(row, st)
+}
+
+// reqFinishTitle imports only the accepted, aired episodes and refreshes the
+// same library's status/history. Call with reqRoutingMu held.
+func reqFinishTitle(row reqLogRow, st *reqTitleState) {
+	tmdbID, mediaType, instanceID := row.TmdbID, row.MediaType, row.InstanceID
+	key := reqTitleKey(mediaType, tmdbID, instanceID)
+	reqMu.Lock()
+	seasons := reqActiveSims[key]
+	reqMu.Unlock()
 	restStatus, wsStatus, progress := statusAvailable, statusAvailable, 1.0
+	var seasonFiles map[int]int
 	if mediaType == mediaTypeTV {
+		seasonFiles = arrCompleteSeries(tmdbID, instanceID, seasons)
 		if show, ok := findShow(tmdbID); ok {
-			reqMu.Lock()
-			for _, n := range seasons {
-				for _, se := range show.Seasons {
-					if se.SeasonNumber == n {
-						st.SeasonFiles[n] = se.EpisodeCount
-					}
-				}
-			}
 			total, files := 0, 0
 			for _, se := range show.Seasons {
 				total += se.EpisodeCount
-				files += st.SeasonFiles[se.SeasonNumber]
+				files += seasonFiles[se.SeasonNumber]
 			}
-			reqMu.Unlock()
 			if total > 0 && files < total {
 				restStatus = statusPartial
 				wsStatus = wsStatusPartiallyAvailable
 				progress = float64(files) / float64(total)
 			}
 		}
+	} else {
+		arrCompleteMovie(tmdbID, instanceID)
 	}
 	reqMu.Lock()
 	st.Status = restStatus
 	st.Progress = progress
+	if seasonFiles != nil {
+		st.SeasonFiles = seasonFiles
+	}
 	for _, row := range reqLog {
-		if row.TmdbID == tmdbID && row.MediaType == mediaType &&
+		if row.TmdbID == tmdbID && row.MediaType == mediaType && reqRowInstance(row) == instanceID &&
 			(row.Status == statusRequested || row.Status == statusDownloading) {
 			row.Status = restStatus
+			if mediaType == mediaTypeTV && restStatus == statusPartial {
+				show, ok := findShow(tmdbID)
+				selected := reqRowSeasons(row)
+				if ok && len(selected) > 0 && !slices.ContainsFunc(show.Seasons, func(season DemoSeason) bool {
+					return slices.Contains(selected, season.SeasonNumber) && seasonFiles[season.SeasonNumber] < season.EpisodeCount
+				}) {
+					row.Status = statusAvailable
+				}
+			}
 		}
 	}
 	delete(reqActiveSims, key)
 	reqMu.Unlock()
 
-	arrOnRequestCompleted(tmdbID, mediaType, seasons)
-	wsBroadcast(evtRequestStatusChanged, map[string]any{
+	reqTitleEvent(row, evtRequestStatusChanged, map[string]any{
 		"tmdb_id":     tmdbID,
 		"media_type":  mediaType,
 		"status":      wsStatus,
 		"instance_id": instanceID,
 	})
-	wsBroadcast(evtArrQueueChanged, map[string]any{
-		"instance_id": instanceID, "service_type": serviceType,
+	reqTitleEvent(row, evtArrQueueChanged, map[string]any{
+		"instance_id": instanceID, "service_type": reqService(mediaType),
 	})
 }
 
@@ -812,9 +851,10 @@ func reqHistoryHandler(w http.ResponseWriter, r *http.Request) {
 		// Kids accounts: a movie or show outside the account's limits (a
 		// request made before the limits were set, say) is left out of its
 		// own history. Book and music rows carry no rating and stay.
-		if (row.MediaType == mediaTypeMovie || row.MediaType == mediaTypeTV) &&
-			!cpAllowsTmdb(u, row.MediaType, row.TmdbID) {
-			continue
+		if row.MediaType == mediaTypeMovie || row.MediaType == mediaTypeTV {
+			if !cpAllowsTmdb(u, row.MediaType, row.TmdbID) || !userCanSeeInstance(u, reqRowInstance(&row)) {
+				continue
+			}
 		}
 		status := reqOverlayRowStatus(&row, e.formatSlice)
 		bookFormat := reqNormalizeBookFormat(row.BookFormat)
@@ -888,16 +928,19 @@ func reqOverlayRowStatus(row *reqLogRow, formatSlice string) string {
 	if row.MediaType == mediaTypeMusic {
 		return musicRowLiveStatus(row)
 	}
-	live, _ := requestStatusForTmdb(row.TmdbID, row.MediaType)
+	if row.Status == statusDenied {
+		return statusDenied
+	}
+	if row.MediaType == mediaTypeTV && row.InstanceID != "" && row.Folder != (reqSavedFolder{}) {
+		return row.Status
+	}
+	live, _ := reqLibraryLiveStatus(row.TmdbID, row.MediaType, row.InstanceID)
 	// History rows never show "downloading" (the digest has no queue view).
 	if live == statusDownloading {
 		live = statusRequested
 	}
-	if row.Status == statusDenied {
-		if live != statusUnavailable {
-			return live
-		}
-		return statusDenied
+	if live == statusUnavailable && row.Folder != (reqSavedFolder{}) {
+		return row.Status
 	}
 	return live
 }
@@ -910,32 +953,59 @@ func reqOptionsHandler(w http.ResponseWriter, r *http.Request) {
 	if mediaType == "" {
 		mediaType = mediaTypeMovie
 	}
-	// Quality profiles are per-library, so a named instance scopes them. A
-	// library the caller does not hold is refused rather than answered with
-	// their default library's profiles under someone else's name.
-	if requested := strings.TrimSpace(r.URL.Query().Get("instance_id")); requested != "" && mediaType != mediaTypeBook && mediaType != mediaTypeMusic {
-		if _, errStatus, errMsg := reqResolveArrInstance(u, mediaType, requested); errMsg != "" {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
+	pol := reqEffectivePolicy(u)
+	out := struct {
+		reqFolderView
+		CanSeason    bool                `json:"can_choose_season"`
+		CanQuality   bool                `json:"can_choose_quality"`
+		Scope        string              `json:"default_season_scope"`
+		Profiles     []reqQualityProfile `json:"quality_profiles"`
+		TVRestricted bool                `json:"tv_profile_restricted"`
+	}{CanSeason: pol.AllowSeasonChoice && mediaType == mediaTypeTV, Scope: pol.DefaultSeasonScope, Profiles: []reqQualityProfile{}}
+	if mediaType == mediaTypeMovie || mediaType == mediaTypeTV {
+		var tmdbID int
+		if raw := r.URL.Query().Get("tmdb_id"); raw != "" {
+			var err error
+			tmdbID, err = strconv.Atoi(raw)
+			if err != nil || tmdbID < 1 {
+				reqInvalidFolder.write(w)
+				return
+			}
+			if !cpAllowsTmdb(u, mediaType, tmdbID) {
+				writeErr(w, http.StatusNotFound, "title not available")
+				return
+			}
+		}
+		instanceID, errStatus, errMsg := reqResolveArrInstance(u, mediaType, r.URL.Query().Get("instance_id"))
+		if errMsg != "" {
 			writeErr(w, errStatus, errMsg)
 			return
 		}
-	}
-	pol := reqEffectivePolicy(u)
-	canSeason := pol.AllowSeasonChoice && mediaType == mediaTypeTV
-	canQuality := pol.AllowQualityChoice && mediaType != mediaTypeBook && mediaType != mediaTypeMusic
-	profiles := []reqQualityProfile{}
-	if canQuality {
-		if mediaType == mediaTypeTV {
-			profiles = append(profiles, reqSonarrProfiles...)
-		} else {
-			profiles = append(profiles, reqRadarrProfiles...)
+		inst := instanceByID(instanceID)
+		if inst == nil {
+			reqFolderChanged.write(w)
+			return
 		}
+		allowed := reqAllowedProfiles[reqLibraryUser{u.ID, instanceID}]
+		out.CanQuality = pol.AllowQualityChoice
+		out.TVRestricted = mediaType == mediaTypeTV && len(allowed) > 0
+		if out.CanQuality {
+			for _, profile := range reqProfiles(inst.ServiceType) {
+				if len(allowed) == 0 || slices.Contains(allowed, profile.ID) {
+					out.Profiles = append(out.Profiles, profile)
+				}
+			}
+		}
+		nativeID, _ := arrRequestTitle(tmdbID, mediaType, instanceID)
+		match := ""
+		if mediaType == mediaTypeTV && tmdbID != 0 {
+			match = reqTVMatchRevision(tmdbID)
+		}
+		out.reqFolderView = reqLoadFolders(inst, u.ID).titleView(tmdbID, nativeID, match)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"can_choose_season":    canSeason,
-		"can_choose_quality":   canQuality,
-		"default_season_scope": pol.DefaultSeasonScope,
-		"quality_profiles":     profiles,
-	})
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ─── GET /api/requests/{tmdb_id}/status ─────────────────
@@ -962,76 +1032,6 @@ func reqTmdbStatusHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// The user's latest own row decides the pending/denied overlays.
-	var latest *reqLogRow
-	var stCopy *reqTitleState
-	reqMu.Lock()
-	for _, row := range reqLog {
-		if row.UserID != u.ID || row.TmdbID != tmdbID || row.MediaType != mediaType {
-			continue
-		}
-		if latest == nil || row.RequestedAt.After(latest.RequestedAt) ||
-			(row.RequestedAt.Equal(latest.RequestedAt) && row.ID > latest.ID) {
-			latest = row
-		}
-	}
-	if st := reqTitleStates[reqTitleKey(mediaType, tmdbID)]; st != nil && st.Status != "" {
-		cp := reqTitleState{
-			Status: st.Status, Progress: st.Progress,
-			SeasonFiles:      map[int]int{},
-			MonitoredSeasons: map[int]bool{},
-		}
-		for k, v := range st.SeasonFiles {
-			cp.SeasonFiles[k] = v
-		}
-		for k, v := range st.MonitoredSeasons {
-			cp.MonitoredSeasons[k] = v
-		}
-		stCopy = &cp
-	}
-	rowStatus := ""
-	if latest != nil {
-		rowStatus = latest.Status
-	}
-	reqMu.Unlock()
-
-	liveNonUnavailable := stCopy != nil && stCopy.Status != statusUnavailable
-	resp := map[string]any{"status": statusUnavailable, "progress": 0}
-	switch {
-	case rowStatus == statusPending:
-		resp["status"] = statusPending
-	case rowStatus == statusDenied && !liveNonUnavailable:
-		resp["status"] = statusDenied
-	case stCopy != nil:
-		resp["status"] = stCopy.Status
-		resp["progress"] = stCopy.Progress
-	}
-	if mediaType == mediaTypeTV && stCopy != nil {
-		if show, ok := findShow(tmdbID); ok {
-			resp["seasons"] = reqSeasonRows(show, stCopy)
-		}
-	}
-
-	// The requested library, when the caller named one. A library they do not
-	// hold is a 403, not a silent fall back to their default — answering with
-	// someone else's library would be a quiet lie about what they can see.
-	serviceType := serviceRadarr
-	if mediaType == mediaTypeTV {
-		serviceType = serviceSonarr
-	}
-	requested := r.URL.Query().Get("instance_id")
-	if requested != "" {
-		inst := instanceByID(requested)
-		if inst == nil || inst.ServiceType != serviceType {
-			writeErr(w, http.StatusBadRequest, "invalid "+serviceType+" instance")
-			return
-		}
-		if !userAssignedInstance(u, requested) {
-			writeErr(w, http.StatusForbidden, serviceType+" instance is not available to you")
-			return
-		}
-	}
-
 	// A title a kids account may not see has no state to report: it reads
 	// unavailable, the same as a title the library does not hold, and
 	// carries nothing else (no seasons, releases, or sibling libraries).
@@ -1041,12 +1041,20 @@ func reqTmdbStatusHandler(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	serviceType := reqService(mediaType)
+	requested := r.URL.Query().Get("instance_id")
+	instanceID, errStatus, errMsg := reqResolveArrInstance(u, mediaType, requested)
+	if errMsg != "" {
+		writeErr(w, errStatus, errMsg)
+		return
+	}
+	resp := reqLibraryStatus(u.ID, tmdbID, mediaType, instanceID)
 
 	// Release dates let a title that reads "Requested" say it is simply not
 	// out yet rather than looking like a stalled download. Movies only, and
 	// only for one already in the library — an unadded title has no arr
 	// record to read dates off.
-	if mediaType == mediaTypeMovie {
+	if mediaType == mediaTypeMovie && instanceID == instRadarr {
 		if releases := reqMovieReleases(tmdbID); releases != nil {
 			resp["releases"] = releases
 		}
@@ -1055,13 +1063,12 @@ func reqTmdbStatusHandler(w http.ResponseWriter, r *http.Request) {
 	// Sibling libraries, present only when the user actually holds more than
 	// one of this type. Digest grade: the headline status stays the selected
 	// library's full live read, these are the chips beside it.
-	visible := visibleInstanceIDs(u, serviceType)
-	if len(visible) > 1 {
-		defaultID := effectiveInstanceIDFor(u, serviceType)
+	visible := grantedInstanceIDs(u, serviceType)
+	if len(visible) > 1 && r.URL.Query().Get("include_instance_statuses") != "false" {
 		statuses := map[string]any{}
 		for _, id := range visible {
 			statuses[id] = map[string]any{
-				"status": reqInstanceStatus(id, defaultID, tmdbID, mediaType, resp["status"]),
+				"status": reqLibraryStatus(u.ID, tmdbID, mediaType, id)["status"],
 			}
 		}
 		resp["instance_statuses"] = statuses
@@ -1069,33 +1076,88 @@ func reqTmdbStatusHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// reqInstanceStatus is one library's digest-grade answer for a title. The
-// demo tracks availability per title rather than per library, so the library
-// the title was actually routed to reports the live status and every sibling
-// reports what it really holds: nothing.
-func reqInstanceStatus(instanceID, defaultID string, tmdbID int, mediaType string, headline any) string {
+func reqRowInstance(row *reqLogRow) string {
+	if row.InstanceID != "" {
+		return row.InstanceID
+	}
+	return reqDefaultLibrary(row.MediaType)
+}
+
+func reqRowSeasons(row *reqLogRow) []int {
+	var seasons []int
+	if strings.HasPrefix(row.SeasonScope, "[") && json.Unmarshal([]byte(row.SeasonScope), &seasons) == nil {
+		return seasons
+	}
+	return reqSeasonsForScope(row.TmdbID, row.SeasonScope)
+}
+
+func reqOwnTitleRows(userID, tmdbID int, mediaType, instanceID string) []reqLogRow {
 	reqMu.Lock()
-	routed := reqTitleInstances[reqTitleKey(mediaType, tmdbID)]
+	defer reqMu.Unlock()
+	rows := []reqLogRow{}
+	for i := len(reqLog) - 1; i >= 0; i-- {
+		row := reqLog[i]
+		if row.UserID == userID && row.TmdbID == tmdbID && row.MediaType == mediaType && reqRowInstance(row) == instanceID {
+			rows = append(rows, *row)
+		}
+	}
+	return rows
+}
+
+func reqSeasonOverlay(rows []reqLogRow, season int, live string) string {
+	for _, row := range rows {
+		if season != 0 && !slices.Contains(reqRowSeasons(&row), season) {
+			continue
+		}
+		if live != statusAvailable && (row.Status == statusPending ||
+			(row.Status == statusDenied && (live == statusUnavailable || (season != 0 && live == statusPartial)))) {
+			return row.Status
+		}
+		break
+	}
+	return live
+}
+
+func reqLibraryStatus(userID, tmdbID int, mediaType, instanceID string) map[string]any {
+	rows := reqOwnTitleRows(userID, tmdbID, mediaType, instanceID)
+	st := arrRequestLive(tmdbID, mediaType, instanceID)
+	reqMu.Lock()
+	key := reqTitleKey(mediaType, tmdbID, instanceID)
+	active := slices.Clone(reqActiveSims[key])
+	if live := reqTitleStates[key]; live != nil {
+		st = *live
+		st.SeasonFiles = maps.Clone(st.SeasonFiles)
+		st.MonitoredSeasons = maps.Clone(st.MonitoredSeasons)
+	}
 	reqMu.Unlock()
-	if routed == "" {
-		// Never routed anywhere. THIS user's effective default is the library
-		// that would take it, so it carries the headline and the siblings
-		// hold nothing — anchoring on the global default instead would credit
-		// the wrong library for anyone holding a pin.
-		if instanceID == defaultID {
-			if s, ok := headline.(string); ok {
-				return s
+	resp := map[string]any{"status": reqSeasonOverlay(rows, 0, st.Status), "progress": st.Progress, "status_known": true}
+	if mediaType == mediaTypeTV {
+		if show, ok := findShow(tmdbID); ok {
+			seasons := reqSeasonRows(show, &st, active)
+			pending, denied, clear := 0, 0, 0
+			for _, season := range seasons {
+				status := reqSeasonOverlay(rows, season["season_number"].(int), season["status"].(string))
+				season["status"] = status
+				switch status {
+				case statusPending:
+					pending++
+				case statusDenied:
+					denied++
+				case statusUnavailable:
+					clear++
+				}
+			}
+			resp["seasons"] = seasons
+			resp["status"] = st.Status
+			switch {
+			case pending > 0 && pending+denied+clear == len(seasons):
+				resp["status"] = statusPending
+			case denied > 0 && denied+clear == len(seasons):
+				resp["status"] = statusDenied
 			}
 		}
-		return statusUnavailable
 	}
-	if routed != instanceID {
-		return statusUnavailable
-	}
-	if s, ok := headline.(string); ok {
-		return s
-	}
-	return statusUnavailable
+	return resp
 }
 
 // reqMovieReleases reports a movie's theatrical and digital dates as plain
@@ -1120,7 +1182,7 @@ func reqMovieReleases(tmdbID int) map[string]string {
 
 // reqSeasonRows builds the TV seasons array: real season_numbers (no season
 // 0), statuses limited to available|partial|requested|unavailable.
-func reqSeasonRows(show *DemoShow, st *reqTitleState) []map[string]any {
+func reqSeasonRows(show *DemoShow, st *reqTitleState, active []int) []map[string]any {
 	out := make([]map[string]any, 0, len(show.Seasons))
 	for _, se := range show.Seasons {
 		files := st.SeasonFiles[se.SeasonNumber]
@@ -1133,6 +1195,9 @@ func reqSeasonRows(show *DemoShow, st *reqTitleState) []map[string]any {
 		case se.EpisodeCount > 0 && files >= se.EpisodeCount:
 			status = statusAvailable
 			progress = 1
+		case st.Status == statusDownloading && slices.Contains(active, se.SeasonNumber):
+			status = statusDownloading
+			progress = st.Progress
 		case files > 0:
 			status = statusPartial
 			progress = float64(files) / float64(se.EpisodeCount)
@@ -1145,6 +1210,7 @@ func reqSeasonRows(show *DemoShow, st *reqTitleState) []map[string]any {
 			"episode_count":      se.EpisodeCount,
 			"status":             status,
 			"progress":           progress,
+			"status_known":       true,
 		})
 	}
 	return out

@@ -8,7 +8,9 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -288,6 +290,7 @@ func dlActivitySnapshot(u *DemoUser, scope string) ([]dlActivityGroup, []dlActiv
 		appendJob(instQbittorrent, "qBittorrent", serviceQbittorrent, item.Hash, item.Name,
 			item.State, item.Size, left, item.DLSpeed, false)
 	}
+	dlActivityRequestJobs(u, scope, groups, jobs)
 	outGroups := make([]dlActivityGroup, 0, len(groups))
 	for _, g := range groups {
 		var size, left int64
@@ -307,4 +310,89 @@ func dlActivitySnapshot(u *DemoUser, scope string) ([]dlActivityGroup, []dlActiv
 	}
 	sort.Slice(outJobs, func(i, j int) bool { return outJobs[i].ID < outJobs[j].ID })
 	return outGroups, outJobs
+}
+
+// Simulated requests use the fake arr queues as the source of truth. Those
+// jobs have no separate download-client record or control in the demo.
+func dlActivityRequestJobs(u *DemoUser, scope string, groups map[string]*dlActivityGroup, jobs map[string]dlActivityJob) {
+	arrEnsureSeeded()
+	type requestJob struct {
+		queue                arrQueueItem
+		tmdbID, sourceSeason int
+		mediaType, instance  string
+	}
+	var candidates []requestJob
+	arrMu.Lock()
+	for _, q := range arrRQueue {
+		if m := arrRMovieByIDLocked(q.MovieID); m != nil && strings.HasPrefix(q.DownloadID, "SABnzbd_nzo_req") {
+			candidates = append(candidates, requestJob{queue: *q, tmdbID: m.TmdbID, mediaType: mediaTypeMovie, instance: m.InstanceID})
+		}
+	}
+	for _, q := range arrSQueue {
+		if st := arrSSeriesByIDLocked(q.SeriesID); st != nil && strings.HasPrefix(q.DownloadID, "SABnzbd_nzo_tvreq") {
+			season := q.SeasonNumber
+			if st.TmdbID == 90005 && season == 3 {
+				season = 2
+			}
+			candidates = append(candidates, requestJob{*q, st.TmdbID, season, mediaTypeTV, st.InstanceID})
+		}
+	}
+	arrMu.Unlock()
+	for _, item := range candidates {
+		if !userCanSeeInstance(u, item.instance) || !cpAllowsTmdb(u, item.mediaType, item.tmdbID) {
+			continue
+		}
+		if scope == "mine" {
+			rows := reqOwnTitleRows(u.ID, item.tmdbID, item.mediaType, item.instance)
+			if !slices.ContainsFunc(rows, func(row reqLogRow) bool {
+				return (row.Status == statusRequested || row.Status == statusDownloading) &&
+					(item.sourceSeason == 0 || slices.Contains(reqRowSeasons(&row), item.sourceSeason))
+			}) {
+				continue
+			}
+		}
+		instance := instanceByID(item.instance)
+		if instance == nil {
+			continue
+		}
+		groupID := reqTitleKey(item.mediaType, item.tmdbID, item.instance)
+		group := groups[groupID]
+		if group == nil {
+			group = &dlActivityGroup{ID: groupID, MediaType: item.mediaType, InstanceID: item.instance,
+				InstanceName: instance.Name, tmdbID: item.tmdbID, DetailsKnown: true, JobIDs: []string{}, Children: []dlActivityChild{}}
+			groups[groupID] = group
+		}
+		id := instSab + ":" + item.queue.DownloadID
+		job := dlActivityJob{ID: id, Status: dlActivityStatus(item.queue.Status, false),
+			SizeBytes: item.queue.Size, SizeLeftBytes: item.queue.SizeLeft}
+		if job.SizeBytes > 0 {
+			job.Progress = float64(job.SizeBytes-job.SizeLeftBytes) / float64(job.SizeBytes) * 100
+		}
+		if u.Role == roleAdmin {
+			job.Name = item.queue.Title
+		}
+		jobs[id] = job
+		group.JobIDs = append(group.JobIDs, id)
+		var poster string
+		if item.mediaType == mediaTypeMovie {
+			if movie, ok := findMovie(item.tmdbID); ok {
+				group.Title, group.Year, poster = movie.Title, movie.Year(), movie.PosterPath
+			}
+		} else if show, ok := findShow(item.tmdbID); ok {
+			group.Title, group.Year, poster = show.Name, show.Year(), show.PosterPath
+			for _, season := range show.Seasons {
+				if season.SeasonNumber == item.sourceSeason {
+					for _, ep := range season.Episodes {
+						if ep.ID == item.queue.EpisodeID {
+							group.Children = append(group.Children, dlActivityChild{ID: strconv.Itoa(ep.ID),
+								Title: ep.Name, Season: intPtr(item.queue.SeasonNumber), Episode: ep.EpisodeNumber, JobIDs: []string{id}})
+						}
+					}
+				}
+			}
+		}
+		if poster != "" {
+			group.Artwork = "https://image.tmdb.org/t/p/w500" + poster
+		}
+	}
 }

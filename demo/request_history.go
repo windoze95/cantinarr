@@ -190,6 +190,7 @@ func reqAdminHistoryHandler(w http.ResponseWriter, r *http.Request) {
 			"decision": reqHistoryDecision(row), "deny_reason": row.DenyReason,
 			"requested_at": row.RequestedAt, "requesters": users,
 		}
+		reqAdminFolderFields(item, row)
 		switch row.MediaType {
 		case mediaTypeMovie:
 			if movie, ok := findMovie(row.TmdbID); ok && movie.PosterPath != "" {

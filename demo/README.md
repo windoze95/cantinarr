@@ -40,6 +40,7 @@ Full parity with the current Cantinarr API surface:
 - **Requests** — movie, TV (per-season), book (ebook/audiobook), and album requests with the full approval flow: pending → approve/deny → simulated download progress → available/partial, routed to a chosen library
 - **Kids accounts** — one seeded requester is a kids account with a content policy (rating caps, unrated and genre blocks); every title surface hides what it may not see, a hidden title's page reads "not available to your account", and its requests are refused; admins see the Child tag on the Users screen and edit the policy from that user's request settings, with the real certification catalog (US and GB)
 - **Multiple libraries** — two Radarr and two Sonarr instances, reached through explicit per-user assignments; the Library chooser, per-library status chips, instance-scoped quality profiles, and assignment editor all have something to show
+- **Request destinations** — the household requester can pick a folder and an allowed quality profile on Radarr 4K or Sonarr Anime. Admins can change instance defaults and per-user restrictions, review the saved choice, and approve with an allowed replacement. Settings last until the demo restarts.
 - **Books browsing** — the Chaptarr library by author and by series, with per-format ownership on every title, and book pages that link out to Goodreads and Open Library (the classics carry their real Goodreads and Open Library work ids; the invented titles carry none and show no Links line)
 - **Trending Books** — a Hardcover-connected trending row on the seeded Chaptarr instance, with typed identity keys so an owned book carries its availability badge; the retired Open Library discovery routes answer `catalog_retired` instead of an empty shelf. Admins connect Hardcover per instance by API token or device sign-in, and can share one connection across instances
 - **Music browsing** — the Lidarr library by artist, Recently Added, owned-aware search, requestable albums that walk pending → requested → downloading → available, and the admin Music module (library, queue with the Import Doctor, wanted, calendar, history, release search)
@@ -56,6 +57,14 @@ Full parity with the current Cantinarr API surface:
 - **Admin console** — instance management (arrs incl. Lidarr, download clients incl. a qBittorrent in API-key mode, Tautulli, Tracearr, Tdarr, and media servers), per-user library assignments and optional requester tags, arr library browsing and editing (fake Radarr/Sonarr/Chaptarr/Lidarr proxies; Radarr Edit Movie, tags, refresh), saved request history with a simulated requester-tag retry, download-client queue/history for two clients, Monitoring with both providers, issues + AI remediation (agent actions, runs, approval rules, reopen, and music included), configuration change history, the external address invite links are built from, users/devices, the 15-item setup checklist with skippable items, and update status
 - **Live updates** — WebSocket hub pushing download progress, request status changes, queue snapshots, approvals, issues, agent actions, allowance changes, and Plex invite events to the right audiences
 - **Server settings** — the outbound proxy the server would route its own internet traffic through (password write-only), Discord request alerts and personal mention preferences with simulated delivery, and the master push-notification policy with a switch per category
+
+### Try the household picker
+
+1. As the household requester (`user`), search Discover for **Classic Science Theater**. Open the detail, select **Sonarr Anime**, and request **Season 2**. In the picker, select **Ultra-HD 2160p** and **tv-anthologies**.
+2. As an administrator, open **Settings → Approvals**. Review the request for Sonarr Anime. Keep its folder or select **tv-archive** and approve. The original and effective folders are saved in **Request History**.
+3. Return to the title on Sonarr Anime. Season 2 moves from Pending to Requested, then downloads and becomes Available. Unrelated seasons stay unavailable. Use **The General** on **Radarr 4K** to try the movie picker. Use **Tales from the Public Domain** from the default Sonarr library to try the native numbering example (library Season 3 is catalog Season 2).
+
+**Request Defaults** exposes each library's default folder. The household account's **Request Settings** exposes that user's allowed folders and profiles. Requester options show folder labels; admin editors and approval/history views show paths. The demo simulates one-shot library requests; it does not add title playback or follow future episodes.
 
 ## File Map
 
@@ -75,6 +84,7 @@ Full parity with the current Cantinarr API surface:
 | `plex.go` | The simulated plex.tv PIN flow, shared by the instance editor and the user sign-in |
 | `instances.go` | Instance CRUD, media roots, per-instance users and grants, media-server libraries, Plex link, test, proxy dispatch |
 | `requests.go` | `/api/requests*` — create, options, TMDB status, lifecycle machine |
+| `request_routing.go` | In-memory folder defaults and per-user folder/profile restrictions, revisioned choices, and approval review |
 | `tv_library.go` | Native Sonarr-series navigation and revision-guarded requests through `/api/requests/tv-library` |
 | `requests_admin.go` | Admin request queue, approve/deny, global request settings |
 | `request_history.go` | Saved admin request history and simulated requester-tag retry |

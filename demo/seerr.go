@@ -390,6 +390,8 @@ func seerrGetRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func seerrDeleteRequest(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := seerrRequestID(r)
 	if !ok {
 		seerrError(w, http.StatusNotFound, "Request not found.")
@@ -413,6 +415,8 @@ func seerrDeleteRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func seerrDecideRequest(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, ok := seerrRequestID(r)
 	if !ok {
 		seerrError(w, http.StatusNotFound, "Request not found.")

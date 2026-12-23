@@ -88,7 +88,7 @@ func main() {
 
 // startSimulations wires the domain tickers. The downloads_queue snapshot
 // loop is the only standing ticker: request/book download simulations start
-// on demand (startDownloadSimulation / bookStartFormatSimulation) and the
+// on demand (reqKickTitle / bookStartFormatSimulation) and the
 // Tautulli drift is applied per activity poll.
 func startSimulations() {
 	dlStartDownloadsTicker()

@@ -129,6 +129,7 @@ type DemoInstance struct {
 	TagRequests       bool
 	AutoAddUsers      bool
 	MediaDownloads    bool
+	RequestGeneration uint64              // Changes when the fake arr connection is replaced.
 	MediaPathMappings []map[string]string // {"arr_path": ..., "cantinarr_path": ...}; never nil
 	// MediaServerConfig is the jellyfin/emby/plex-only configuration. Zero for
 	// every other type. Only PublicAddress ever reaches a requester, and only
