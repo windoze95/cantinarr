@@ -522,6 +522,8 @@ func reqBookPark(w http.ResponseWriter, u *DemoUser, book *DemoBook, foreignID, 
 			}
 			row.Waiters[u.ID] = bookFormatFromSlice(
 				bookMergeFormats(row.Waiters[u.ID], overlap))
+		} else if row.UserID == u.ID && row.OwnerBookFormat != "" {
+			row.OwnerBookFormat = bookFormatFromSlice(bookMergeFormats(row.OwnerBookFormat, overlap))
 		}
 	}
 	newFormats := []string{}
@@ -718,9 +720,13 @@ func reqUpsertBookRow(userID int, foreignID, instanceID, title, format, searchTe
 		if row.UserID == userID && row.MediaType == mediaTypeBook && row.Narration == nil &&
 			row.ForeignID == foreignID && row.InstanceID == instanceID &&
 			row.Status != statusPending {
+			if row.DenyReason == "Cancelled" || len(row.Waiters) > 0 {
+				break // Preserve the previous subscribers' receipts.
+			}
 			row.Status = status
 			row.DenyReason = ""
 			row.BookFormat = format
+			row.OwnerBookFormat, row.RetriedBookFormat = "", ""
 			if searchTerm != "" {
 				row.SearchTerm = searchTerm
 			}
@@ -748,6 +754,9 @@ func reqUpsertMusicRow(userID int, foreignID, instanceID, title, searchTerm, sta
 		if row.UserID == userID && row.MediaType == mediaTypeMusic &&
 			row.ForeignID == foreignID && row.InstanceID == instanceID &&
 			row.Status != statusPending {
+			if row.DenyReason == "Cancelled" {
+				break
+			}
 			row.Status = status
 			row.DenyReason = ""
 			row.AddFailureReason = ""
@@ -931,7 +940,7 @@ func reqHistoryHandler(w http.ResponseWriter, r *http.Request) {
 	reqMu.Lock()
 	for _, row := range reqLog {
 		if row.UserID == u.ID {
-			entries = append(entries, histEntry{row: *row, formatSlice: row.BookFormat})
+			entries = append(entries, histEntry{row: *row, formatSlice: row.ownerFormat()})
 			continue
 		}
 		if row.Status == statusPending && row.MediaType == mediaTypeBook {

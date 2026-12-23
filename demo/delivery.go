@@ -13,18 +13,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-)
-
-var (
-	dlvMu sync.Mutex
-
-	// dlvCancelled records request ids a requester withdrew this session, so
-	// the saved receipt reports `cancelled` instead of reappearing.
-	dlvCancelled = map[int64]bool{}
 )
 
 func registerDelivery(r chi.Router) {
@@ -38,9 +29,6 @@ func registerDelivery(r chi.Router) {
 // dlvState is the delivery state one saved row is in, derived from the
 // request's own status. Nothing here consults the arr: that is the point.
 func dlvState(row *reqLogRow) string {
-	if dlvCancelled[row.ID] {
-		return "cancelled"
-	}
 	switch row.Status {
 	case statusDenied:
 		return "cancelled"
@@ -49,6 +37,9 @@ func dlvState(row *reqLogRow) string {
 	case statusPending:
 		if row.ParkReason == reqParkReasonAuthorImport {
 			return "waiting_library"
+		}
+		if row.RetriedBookFormat != "" && (row.RetriedBookFormat == bookFormatBoth || row.BookFormat == row.RetriedBookFormat) {
+			return "approval"
 		}
 		if row.ParkReason == reqParkReasonDelivery || row.AddFailureReason != "" {
 			return "attention"
@@ -71,7 +62,7 @@ func dlvState(row *reqLogRow) string {
 
 // dlvMessage explains the state in the requester's vocabulary — never arr
 // jargon, and never silence where an explanation exists.
-func dlvMessage(row *reqLogRow, state string) string {
+func dlvMessage(row *reqLogRow, state string, canRetry bool) string {
 	if state == "cancelled" {
 		if row.Status == statusDenied && row.DenyReason != "" && row.DenyReason != "Cancelled" {
 			return row.DenyReason
@@ -86,17 +77,20 @@ func dlvMessage(row *reqLogRow, state string) string {
 	case "narration_changed":
 		return "The library could not confirm this recording. Check the choices again; no substitute was requested."
 	case "access_unavailable":
-		return "Access to the selected library changed. Your request is saved."
+		return "Access to the selected library changed. The request is saved."
 	case reqAddFailureMetadataUnresolved:
 		if row.MediaType == mediaTypeMusic {
+			if !canRetry {
+				return "Lidarr couldn’t match this album."
+			}
 			return "Lidarr couldn’t match this album. Retry to check for the same album again."
 		}
 	}
 	switch state {
 	case "approval":
-		return "Waiting for approval. Your request is saved."
+		return "Waiting for approval."
 	case "waiting_library":
-		return reqBookAuthorImportingMessage
+		return "The library is importing this author. Delivery resumes automatically when the import finishes."
 	case "complete":
 		return "The library accepted this request."
 	case "attention":
@@ -107,18 +101,19 @@ func dlvMessage(row *reqLogRow, state string) string {
 	return "Waiting to be picked up."
 }
 
-// dlvStateView is one DeliveryState. `can_manage` gates the retry affordance
-// and `can_cancel` the withdraw one, so a finished row offers neither.
-func dlvStateView(row *reqLogRow) map[string]any {
+// These flags also gate Flutter's controls on title and ID reads. Compute
+// them alongside the message so read-only viewers get progress, not prompts.
+func dlvStateView(row *reqLogRow, u *DemoUser) map[string]any {
 	state := dlvState(row)
-	open := state != "complete" && state != "cancelled"
+	canCancel := dlvPending(row) && (row.UserID == u.ID || u.Role == roleAdmin)
+	canRetry := canCancel && dlvRetryable(row) && dlvRetryLibrary(row)
 	out := map[string]any{
 		"request_id": row.ID,
 		"state":      state,
 		"attempts":   1,
-		"message":    dlvMessage(row, state),
-		"can_manage": state == "retry" || state == "attention",
-		"can_cancel": open,
+		"message":    dlvMessage(row, state, canRetry),
+		"can_manage": canRetry,
+		"can_cancel": canCancel,
 	}
 	if row.MediaType == mediaTypeBook {
 		out["format"] = reqNormalizeBookFormat(row.BookFormat)
@@ -133,7 +128,7 @@ func dlvStateView(row *reqLogRow) map[string]any {
 	} else if !row.RequestedAt.IsZero() {
 		out["last_attempt_at"] = row.RequestedAt.UTC().Format(time.RFC3339)
 	}
-	if row.AddFailureReason != "" {
+	if row.AddFailureReason != "" && state == "attention" {
 		out["code"] = row.AddFailureReason
 	}
 	if row.DeliveryCode != "" && state != "cancelled" {
@@ -145,19 +140,20 @@ func dlvStateView(row *reqLogRow) map[string]any {
 }
 
 // dlvResponse is the CreateResponse shape every delivery surface answers in.
-func dlvResponse(rows []*reqLogRow, title, instanceID string) map[string]any {
+func dlvResponse(rows []*reqLogRow, title, instanceID string, u *DemoUser) map[string]any {
 	delivery := []map[string]any{}
 	status := statusUnavailable
 	var requestID int64
 	for _, row := range rows {
 		if row.MediaType == mediaTypeBook {
 			for _, format := range bookConcreteFormats(reqNormalizeBookFormat(row.BookFormat)) {
-				entry := dlvStateView(row)
-				entry["format"] = format
+				slice := *row
+				slice.BookFormat = format
+				entry := dlvStateView(&slice, u)
 				delivery = append(delivery, entry)
 			}
 		} else {
-			delivery = append(delivery, dlvStateView(row))
+			delivery = append(delivery, dlvStateView(row, u))
 		}
 		if requestID == 0 {
 			requestID = row.ID
@@ -171,9 +167,6 @@ func dlvResponse(rows []*reqLogRow, title, instanceID string) map[string]any {
 			if instanceID == "" {
 				instanceID = row.InstanceID
 			}
-		}
-		if dlvCancelled[row.ID] {
-			status = statusUnavailable
 		}
 	}
 	out := map[string]any{
@@ -194,10 +187,8 @@ func dlvResponse(rows []*reqLogRow, title, instanceID string) map[string]any {
 	return out
 }
 
-func dlvReceipt(row *reqLogRow, includeLive bool) map[string]any {
-	dlvMu.Lock()
-	out := dlvResponse([]*reqLogRow{row}, "", "")
-	dlvMu.Unlock()
+func dlvReceipt(row *reqLogRow, includeLive bool, u *DemoUser) map[string]any {
+	out := dlvResponse([]*reqLogRow{row}, "", "", u)
 	if row.Narration != nil {
 		out["has_narration_requests"] = true
 		status := row.Status
@@ -219,8 +210,13 @@ func dlvReceipt(row *reqLogRow, includeLive bool) map[string]any {
 		dlvMarkSaved(out)
 	}
 	if row.ParkReason == reqParkReasonAuthorImport {
-		out["book_formats"] = map[string]string{row.BookFormat: statusRequested}
-		out["book_format_waits"] = map[string]any{row.BookFormat: reqBookWaitJSON(row.RequestedAt)}
+		formats := map[string]string{}
+		waits := map[string]any{}
+		for _, format := range bookConcreteFormats(row.BookFormat) {
+			formats[format] = statusRequested
+			waits[format] = reqBookWaitJSON(row.RequestedAt)
+		}
+		out["book_formats"], out["book_format_waits"] = formats, waits
 	}
 	return out
 }
@@ -299,6 +295,7 @@ func dlvRowByID(id int64) *reqLogRow {
 func dlvPersonalRow(row *reqLogRow, userID int) (reqLogRow, bool) {
 	copy := *row
 	if row.UserID == userID {
+		copy.BookFormat = row.ownerFormat()
 		return copy, true
 	}
 	if format, subscribed := row.Waiters[userID]; subscribed && row.MediaType == mediaTypeBook && row.Narration == nil {
@@ -338,13 +335,7 @@ func dlvStatusHandler(w http.ResponseWriter, r *http.Request) {
 		if row.MediaType == mediaTypeBook || row.MediaType == mediaTypeMusic {
 			canReadLive = includeLive && userAssignedInstance(u, row.InstanceID)
 		}
-		out := dlvReceipt(row, canReadLive)
-		if row.UserID != u.ID && u.Role != roleAdmin {
-			for _, receipt := range out["delivery"].([]map[string]any) {
-				receipt["can_manage"] = false
-				receipt["can_cancel"] = false
-			}
-		}
+		out := dlvReceipt(row, canReadLive, u)
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
@@ -399,9 +390,7 @@ func dlvStatusHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = ordinary
 	}
-	dlvMu.Lock()
-	defer dlvMu.Unlock()
-	out := dlvResponse(rows, "", instanceID)
+	out := dlvResponse(rows, "", instanceID, u)
 	if hasNarrations {
 		out["has_narration_requests"] = true
 		out["success"] = true
@@ -438,21 +427,16 @@ func dlvSavedMusicHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows := dlvRowsFor(u.ID, mediaTypeMusic, "", 0, inst.ID)
-	dlvMu.Lock()
-	defer dlvMu.Unlock()
 	out := []map[string]any{}
 	for _, row := range rows {
 		entry := map[string]any{
 			"request_id": row.ID,
 			"foreign_id": row.ForeignID,
 			"status":     row.Status,
-			"delivery":   []map[string]any{dlvStateView(row)},
+			"delivery":   []map[string]any{dlvStateView(row, u)},
 		}
 		if row.ParkReason != "" || row.Status == statusAvailable || row.Status == statusDownloading || row.Status == statusPartial {
 			entry["status"] = statusRequested
-		}
-		if dlvCancelled[row.ID] {
-			entry["status"] = statusUnavailable
 		}
 		if canonical, aliased := lidCanonicalForeignID(row.ForeignID); aliased {
 			entry["canonical_foreign_id"] = canonical
@@ -464,10 +448,48 @@ func dlvSavedMusicHandler(w http.ResponseWriter, r *http.Request) {
 
 // ─── Actions ────────────────────────────────────────────
 
-// dlvActionHandler performs one delivery action on the caller's own request.
-// `cancel` withdraws it; `retry` puts a stuck row back in the queue.
+func dlvPending(row *reqLogRow) bool {
+	if row.Status != statusPending {
+		return false
+	}
+	switch row.MediaType {
+	case mediaTypeBook, mediaTypeMusic:
+		return row.ForeignID != "" && row.InstanceID != ""
+	case mediaTypeMovie, mediaTypeTV:
+		return row.TmdbID > 0
+	}
+	return false
+}
+
+func dlvRetryable(row *reqLogRow) bool {
+	if dlvState(row) != "attention" {
+		return false
+	}
+	if row.MediaType == mediaTypeMusic || row.Narration != nil {
+		// Only a parked delivery has passed approval.
+		return row.ParkReason == reqParkReasonDelivery
+	}
+	// Ordinary book failures requeue for review, never dispatch on retry.
+	return row.MediaType == mediaTypeBook && row.AddFailureReason != "" && row.ParkReason == ""
+}
+
+// Retry submits work to the pinned library as the original requester.
+// An admin can manage that instance without making it a personal default.
+func dlvRetryLibrary(row *reqLogRow) bool {
+	inst := instMgmtResolve(row.InstanceID)
+	if inst == nil || !userAssignedInstance(userByID(row.UserID), inst.ID) {
+		return false
+	}
+	switch row.MediaType {
+	case mediaTypeBook:
+		return inst.ServiceType == serviceChaptarr && inst.ID == instChaptarr
+	case mediaTypeMusic:
+		return inst.ServiceType == serviceLidarr && inst.ID == instLidarr
+	}
+	return false
+}
+
 func dlvActionHandler(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r)
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	if err != nil || id < 1 {
 		writeErr(w, http.StatusBadRequest, "invalid request id")
@@ -476,7 +498,6 @@ func dlvActionHandler(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Action     string `json:"action"`
 		BookFormat string `json:"book_format"`
-		ForeignID  string `json:"foreign_id"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body) != nil {
 		writeErr(w, http.StatusBadRequest, "invalid delivery action")
@@ -484,73 +505,121 @@ func dlvActionHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	reqRoutingMu.Lock()
 	defer reqRoutingMu.Unlock()
+	u := userByID(userFrom(r).ID)
 	row := dlvRowByID(id)
-	if row == nil || row.UserID != u.ID {
-		writeErr(w, http.StatusForbidden, "that request is not yours")
+	if row == nil || u == nil || (row.UserID != u.ID && u.Role != roleAdmin) {
+		writeErr(w, http.StatusForbidden, "request is not available to you")
 		return
 	}
-	if row.MediaType == mediaTypeMusic || row.Narration != nil {
-		if !userAssignedInstance(u, row.InstanceID) {
-			writeErr(w, http.StatusForbidden, "request library is not available to you")
-			return
-		}
-		if row.Status != statusPending ||
-			(body.BookFormat != "" && (row.Narration == nil || body.BookFormat != bookFormatAudiobook)) {
-			writeErr(w, http.StatusBadRequest, "This request can no longer be changed.")
-			return
-		}
-		switch body.Action {
-		case "cancel":
-			reqMu.Lock()
-			for _, target := range reqLog {
-				if target.ID == id {
-					target.Status, target.DenyReason = statusDenied, "Cancelled"
-					target.ParkReason, target.DeliveryCode = "", ""
-					break
-				}
-			}
-			reqMu.Unlock()
-		case "retry":
-			if row.ParkReason != reqParkReasonDelivery {
-				writeErr(w, http.StatusBadRequest, "This request is waiting for an approval decision.")
-				return
-			}
-			if row.Narration != nil {
-				demoDispatchNarration(*row)
-			} else {
-				musicDispatch(*row)
-			}
-		default:
-			writeErr(w, http.StatusBadRequest, "unknown delivery action")
-			return
-		}
-		writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(id), true))
+	if !dlvPending(row) {
+		writeErr(w, http.StatusBadRequest, "This request is no longer waiting for delivery.")
 		return
 	}
-
-	dlvMu.Lock()
-	defer dlvMu.Unlock()
+	// A personal book receipt may cover fewer formats than the shared job.
+	scope := row.BookFormat
+	if u.Role != roleAdmin {
+		scope = row.ownerFormat()
+	}
+	if format := body.BookFormat; format != "" && (row.MediaType != mediaTypeBook ||
+		(format != bookFormatEbook && format != bookFormatAudiobook) ||
+		(reqNormalizeBookFormat(scope) != bookFormatBoth && format != scope)) {
+		writeErr(w, http.StatusBadRequest, "Choose a requested book format.")
+		return
+	}
 	switch body.Action {
 	case "cancel":
-		dlvCancelled[id] = true
+		if body.BookFormat != "" {
+			writeErr(w, http.StatusBadRequest, "Cancel applies to the saved request.")
+			return
+		}
+		id = dlvCancel(id, u.Role == roleAdmin)
 	case "retry":
-		delete(dlvCancelled, id)
-		dlvClearFailure(id)
-		row = dlvRowByID(id)
+		if body.BookFormat != "" {
+			scope = body.BookFormat
+		}
+		if row.MediaType == mediaTypeBook {
+			scope = reqNormalizeBookFormat(scope)
+		}
+		row.BookFormat = scope
+		if !dlvRetryable(row) {
+			writeErr(w, http.StatusBadRequest, "This delivery is not waiting for a retry.")
+			return
+		}
+		if !dlvRetryLibrary(row) {
+			writeErr(w, http.StatusForbidden, "The saved request library is not available.")
+			return
+		}
+		switch {
+		case row.Narration != nil:
+			demoDispatchNarration(*row)
+		case row.MediaType == mediaTypeMusic:
+			musicDispatch(*row)
+		default:
+			dlvClearFailure(id, scope)
+		}
 	default:
 		writeErr(w, http.StatusBadRequest, "unknown delivery action")
 		return
 	}
-	writeJSON(w, http.StatusOK, dlvResponse([]*reqLogRow{row}, "", ""))
+	row = dlvRowByID(id)
+	if row == nil {
+		writeErr(w, http.StatusNotFound, "request not found")
+		return
+	}
+	if u.Role != roleAdmin {
+		personal, _ := dlvPersonalRow(row, u.ID)
+		row = &personal
+	}
+	writeJSON(w, http.StatusOK, dlvReceipt(row, false, u))
 }
 
-// dlvClearFailure puts a row that needed attention back in the queue.
-func dlvClearFailure(id int64) {
+// The routing lock serializes the pending check, cancellation, and dispatch.
+// Keep the original job and ID for remaining subscribers, and give a departing
+// owner a personal cancellation receipt, as on the server.
+func dlvCancel(id int64, admin bool) int64 {
+	reqMu.Lock()
+	defer reqMu.Unlock()
+	for _, row := range reqLog {
+		if row.ID != id {
+			continue
+		}
+		if !admin && len(row.Waiters) > 0 {
+			departed, _ := dlvPersonalRow(row, row.UserID)
+			departed.ID, departed.Waiters, departed.OwnerBookFormat = reqNextID, nil, ""
+			reqNextID++
+			reqLog = append(reqLog, &departed)
+			next := 0
+			var formats []string
+			for uid, format := range row.Waiters {
+				if next == 0 || uid < next {
+					next = uid
+				}
+				formats = append(formats, bookConcreteFormats(format)...)
+			}
+			row.UserID, row.OwnerBookFormat = next, row.Waiters[next]
+			row.BookFormat = bookFormatFromSlice(formats)
+			if row.BookFormat == row.RetriedBookFormat {
+				row.AddFailureReason = ""
+			}
+			delete(row.Waiters, next)
+			row = &departed
+		}
+		row.Status, row.DenyReason = statusDenied, "Cancelled"
+		row.ParkReason, row.AddFailureReason, row.DeliveryCode, row.RetriedBookFormat = "", "", "", ""
+		return row.ID
+	}
+	return id
+}
+
+func dlvClearFailure(id int64, format string) {
 	reqMu.Lock()
 	defer reqMu.Unlock()
 	for _, row := range reqLog {
 		if row.ID == id {
-			row.AddFailureReason = ""
+			row.RetriedBookFormat = bookFormatFromSlice(bookMergeFormats(row.RetriedBookFormat, bookConcreteFormats(format)))
+			if row.RetriedBookFormat == bookFormatBoth || row.RetriedBookFormat == reqNormalizeBookFormat(row.BookFormat) {
+				row.AddFailureReason = ""
+			}
 			row.RequestedAt = time.Now()
 			return
 		}

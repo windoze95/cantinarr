@@ -608,8 +608,15 @@ snake_case vs arr camelCase).
   selections never participate in format-wide deduplication or approval.
 - `GET /api/requests/delivery-status?request_id=…&include_live=false` is a
   saved-only read. Admins may inspect it; non-admins need ownership or a
-  subscribed book format and a current grant. This does not grant mutation.
-  Row 6 reports `waiting_library` with the `author_import` code.
+  subscribed book format and a current grant. A book waiter sees only their
+  subscribed formats and has no delivery actions, by title or request ID.
+- `POST /api/requests/{id}/delivery` lets owners and admins retry eligible
+  pending delivery in the requester's pinned library, or cancel pending intent
+  without contacting that library. On a shared book, an owner's withdrawal
+  preserves the remaining subscribers' formats; an admin cancels the job.
+  Row 6 (`waiting_library`, `author_import`) can be cancelled. Row 14 can be
+  retried or cancelled. Either action updates the saved row used on refresh;
+  accepting an album search does not mean the files are available yet.
 - Normalized book series, book title and recent reads, and music library
   artist, album status and recent reads use the selected library. The native
   book/music fixtures belong to the seeded Chaptarr and Lidarr; a newly

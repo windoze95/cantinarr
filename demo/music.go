@@ -464,7 +464,7 @@ func reqCreateMusic(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
 		if !pol.RequireApproval {
 			musicDispatch(*row)
 		}
-		writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(row.ID), true))
+		writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(row.ID), true, u))
 		return
 	}
 	if pol.RequireApproval {
@@ -480,13 +480,13 @@ func reqCreateMusic(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
 			return
 		}
 		row := musicPark(u, foreignID, album.Title, inst.ID, searchTerm, true)
-		writeJSON(w, http.StatusOK, dlvReceipt(row, true))
+		writeJSON(w, http.StatusOK, dlvReceipt(row, true, u))
 		return
 	}
 
 	status := musicExecute(canonical, inst.ID)
 	row := reqUpsertMusicRow(u.ID, foreignID, inst.ID, album.Title, searchTerm, status)
-	resp := dlvReceipt(row, true)
+	resp := dlvReceipt(row, true, u)
 	if aliased && lidAlbumInLibrary(canonical) {
 		resp["canonical_foreign_id"] = canonical
 	}

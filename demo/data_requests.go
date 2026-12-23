@@ -59,6 +59,16 @@ type reqLogRow struct {
 	// waits: their queue card offers "Try again" (POST …/{id}/wait) alongside
 	// deny.
 	AddFailureReason string
+
+	OwnerBookFormat   string // personal slice when a shared job transfers to a waiter
+	RetriedBookFormat string // formats returned to approval after a failed add
+}
+
+func (row *reqLogRow) ownerFormat() string {
+	if row.OwnerBookFormat != "" {
+		return row.OwnerBookFormat
+	}
+	return row.BookFormat
 }
 
 // reqTitleState is the live availability of one movie/TV title — the demo's

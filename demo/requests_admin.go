@@ -79,7 +79,7 @@ func reqAdminScanPending(parked bool) []reqAdminPendingEntry {
 
 // reqAdminPendingRowJSON renders one PendingRequest row (shared by the
 // approval queue and the waiting list, which differ only in the wait fields).
-func reqAdminPendingRowJSON(e reqAdminPendingEntry) map[string]any {
+func reqAdminPendingRowJSON(e reqAdminPendingEntry, admin *DemoUser) map[string]any {
 	row := e.row
 	username := ""
 	if u := userByID(row.UserID); u != nil {
@@ -145,9 +145,7 @@ func reqAdminPendingRowJSON(e reqAdminPendingEntry) map[string]any {
 		}
 		// Saved delivery progress is visible on the waiting card. The receipt
 		// comes from the request row, while library availability stays live.
-		dlvMu.Lock()
-		m["delivery"] = []map[string]any{dlvStateView(&row)}
-		dlvMu.Unlock()
+		m["delivery"] = []map[string]any{dlvStateView(&row, admin)}
 	}
 	if row.AddFailureReason != "" && row.MediaType != mediaTypeMusic {
 		m["add_failure_reason"] = row.AddFailureReason
@@ -155,11 +153,11 @@ func reqAdminPendingRowJSON(e reqAdminPendingEntry) map[string]any {
 	return m
 }
 
-func reqAdminQueueHandler(w http.ResponseWriter, _ *http.Request) {
+func reqAdminQueueHandler(w http.ResponseWriter, r *http.Request) {
 	entries := reqAdminScanPending(false)
 	out := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, reqAdminPendingRowJSON(e))
+		out = append(out, reqAdminPendingRowJSON(e, userFrom(r)))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -168,11 +166,11 @@ func reqAdminQueueHandler(w http.ResponseWriter, _ *http.Request) {
 // pending rows the server owns and retries itself. Informational only — these
 // rows carry no decision, which is why they are served apart from the queue
 // (and excluded from the badge/pending_count) rather than mixed into it.
-func reqAdminWaitingHandler(w http.ResponseWriter, _ *http.Request) {
+func reqAdminWaitingHandler(w http.ResponseWriter, r *http.Request) {
 	entries := reqAdminScanPending(true)
 	out := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, reqAdminPendingRowJSON(e))
+		out = append(out, reqAdminPendingRowJSON(e, userFrom(r)))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -254,7 +252,7 @@ func reqAdminApproveHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if snapshot.MediaType == mediaTypeMusic {
 		musicDispatch(snapshot)
-		writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(id), true))
+		writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(id), true, userFrom(r)))
 		return
 	}
 	if snapshot.MediaType == mediaTypeBook {
@@ -265,7 +263,7 @@ func reqAdminApproveHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if snapshot.Narration != nil {
 			demoDispatchNarration(snapshot)
-			writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(id), true))
+			writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(id), true, userFrom(r)))
 			return
 		}
 		reqAdminApproveBook(w, target, &snapshot)
@@ -579,7 +577,7 @@ func reqAdminApproveBook(w http.ResponseWriter, target *reqLogRow, snapshot *req
 	reqMu.Unlock()
 
 	// Notify the owner and every subscribed waiter with their own slice.
-	notify := map[int]string{snapshot.UserID: reqNormalizeBookFormat(snapshot.BookFormat)}
+	notify := map[int]string{snapshot.UserID: reqNormalizeBookFormat(snapshot.ownerFormat())}
 	for uid, slice := range waiters {
 		notify[uid] = reqNormalizeBookFormat(slice)
 	}
@@ -620,6 +618,8 @@ func reqAdminApproveBook(w http.ResponseWriter, target *reqLogRow, snapshot *req
 // watch covers it again (a declared-failed import is also asked to reopen,
 // which in the demo simply resumes).
 func reqAdminWaitHandler(w http.ResponseWriter, r *http.Request) {
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request id")
@@ -673,6 +673,7 @@ func reqAdminWaitHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	target.ParkReason = reqParkReasonAuthorImport
 	target.AddFailureReason = ""
+	target.RetriedBookFormat = ""
 	reqMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true, "status": statusRequested, "title": "",
@@ -746,7 +747,7 @@ func reqAdminDenyHandler(w http.ResponseWriter, r *http.Request) {
 	snapshot = *target
 	reqMu.Unlock()
 
-	recipients := map[int]string{snapshot.UserID: reqNormalizeBookFormat(snapshot.BookFormat)}
+	recipients := map[int]string{snapshot.UserID: reqNormalizeBookFormat(snapshot.ownerFormat())}
 	for uid, slice := range waiters {
 		recipients[uid] = reqNormalizeBookFormat(slice)
 	}

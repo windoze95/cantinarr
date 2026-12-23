@@ -168,7 +168,7 @@ func reqAdminHistoryHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		owner := map[string]any{"user_id": row.UserID, "username": ownerName}
 		if row.MediaType == mediaTypeBook {
-			owner["book_format"] = reqNormalizeBookFormat(row.BookFormat)
+			owner["book_format"] = reqNormalizeBookFormat(row.ownerFormat())
 		}
 		users := []map[string]any{owner}
 		for uid, format := range row.Waiters {

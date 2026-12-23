@@ -141,7 +141,7 @@ func TestBookMusicParityChild(t *testing.T) {
 	reqMu.Unlock()
 	call("GET", delivery(6)+"&include_live=false", kid, nil, 200, `"format":"ebook"`, `"can_cancel":false`)
 	call("POST", "/api/requests/6/delivery", kid, map[string]any{"action": "cancel"}, 403)
-	call("POST", "/api/requests/6/delivery", admin, map[string]any{"action": "cancel"}, 403)
+	call("POST", "/api/requests/6/delivery", admin, map[string]any{"action": "cancel"}, 200, `"state":"cancelled"`)
 	withUser(4, func(u *DemoUser) { delete(u.InstanceGrants, serviceChaptarr) })
 	call("GET", delivery(6), kid, nil, 403)
 
@@ -191,8 +191,10 @@ func TestBookMusicParityChild(t *testing.T) {
 		t.Fatalf("album artwork: %d %v", art.Code, art.Header())
 	}
 	musicID := requestID(call("POST", "/api/requests", user, map[string]any{"media_type": "music", "foreign_id": album,
-		"instance_id": instLidarr, "title": "minimal_worlds"}, 200, `"state":"approval"`))
+		"instance_id": instLidarr, "title": "minimal_worlds"}, 200, `"state":"approval"`, `"can_manage":false`))
 	status := "/api/requests/music-status?instance_id=" + instLidarr + "&foreign_id=" + album + "&include_saved=false"
+	call("POST", fmt.Sprintf("/api/requests/%d/delivery", musicID), admin, map[string]any{"action": "retry"}, 400)
+	call("GET", delivery(musicID)+"&include_live=false", admin, nil, 200, `"state":"approval"`, `"can_manage":false`)
 	call("POST", approve(musicID), admin, nil, 200, `"status":"requested"`, `"state":"complete"`)
 	call("GET", status, user, nil, 200, `"status":"requested"`)
 	lidarrOnAlbumDownloading(album)

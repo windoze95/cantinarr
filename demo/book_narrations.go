@@ -150,9 +150,7 @@ func demoNarrationsHandler(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if row != nil {
-				dlvMu.Lock()
-				choice["receipt"] = dlvStateView(row)
-				dlvMu.Unlock()
+				choice["receipt"] = dlvStateView(row, u)
 			}
 			choices = append(choices, choice)
 		}
@@ -164,7 +162,7 @@ func demoNarrationsHandler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if previous := byEdition[edition.ID]; previous != nil && previous.Status != statusDenied {
-			writeJSON(w, http.StatusOK, dlvReceipt(previous, true))
+			writeJSON(w, http.StatusOK, dlvReceipt(previous, true, u))
 			return
 		}
 		if live := demoNarrationLive(edition); live == "unsupported" || live == statusAvailable {
@@ -193,7 +191,7 @@ func demoNarrationsHandler(w http.ResponseWriter, r *http.Request) {
 		} else {
 			demoDispatchNarration(*row)
 		}
-		writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(row.ID), true))
+		writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(row.ID), true, u))
 		return
 	}
 	writeErr(w, http.StatusConflict, "This recording or library changed. Refresh the narrations and choose again.")
