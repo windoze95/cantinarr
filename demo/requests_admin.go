@@ -346,6 +346,10 @@ func reqAdminApproveTitle(w http.ResponseWriter, target *reqLogRow, snapshot *re
 			return
 		}
 		scope = override.SeasonScope
+		if snapshot.Pilot && scope == "pilot" {
+			// A native pilot can map to a later catalog season.
+			explicit = reqRowSeasons(snapshot)
+		}
 	} else if strings.HasPrefix(snapshot.SeasonScope, "[") {
 		_ = json.Unmarshal([]byte(snapshot.SeasonScope), &explicit)
 	} else if reqValidCoarseScope(snapshot.SeasonScope) {

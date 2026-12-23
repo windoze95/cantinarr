@@ -224,6 +224,9 @@ func tvLibraryCreateHandler(w http.ResponseWriter, r *http.Request) {
 			scope = body.SeasonScope
 		}
 	}
+	// Only a coarse pilot selection is episode-level. After mapping, both
+	// that and an explicit first season carry the same source season list.
+	pilot := len(targets) == 0 && scope == "pilot"
 	if len(targets) == 0 {
 		for _, target := range seasonMap {
 			targets = append(targets, target)
@@ -253,8 +256,11 @@ func tvLibraryCreateHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	request := reqCreateBody{TmdbID: tmdbID, MediaType: mediaTypeTV,
-		InstanceID: body.InstanceID, Seasons: sources, SeasonScope: body.SeasonScope,
+		InstanceID: body.InstanceID, Seasons: sources, nativePilot: pilot,
 		QualityProfileID: body.QualityProfileID, nativeSeriesID: body.SeriesID, matchRevision: matchRevision}
+	if pilot {
+		request.RequestMode = "missing"
+	}
 	recorder := httptest.NewRecorder()
 	reqCreateMovieTVLocked(recorder, u, &request)
 	if recorder.Code < 200 || recorder.Code >= 300 {

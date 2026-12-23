@@ -108,6 +108,7 @@ type reqCreateBody struct {
 	Seasons          []int  `json:"seasons"`
 	RequestMode      string `json:"request_mode"`
 	nativeSeriesID   int
+	nativePilot      bool
 	matchRevision    string
 	preview          bool
 }
@@ -282,6 +283,9 @@ func reqCreateMovieTVLocked(w http.ResponseWriter, u *DemoUser, body *reqCreateB
 	}
 	scopeStr := ""
 	pilot := mt == mediaTypeTV && len(seasons) == 0 && scope == "pilot"
+	if body.nativeSeriesID != 0 {
+		pilot = body.nativePilot
+	}
 	if mt == mediaTypeTV {
 		if len(seasons) == 0 {
 			seasons = reqSeasonsForScope(body.TmdbID, scope)
