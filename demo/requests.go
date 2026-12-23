@@ -23,6 +23,7 @@ const reqParkedBookMessage = "This book couldn't be matched in the library, so i
 
 func registerRequests(r chi.Router) {
 	r.Post("/requests", reqCreateHandler)
+	r.Post("/requests/{requestID}/follow/stop", demoStopFollow)
 	r.Get("/requests", reqHistoryHandler)
 	r.Get("/requests/options", reqOptionsHandler)
 	r.Get("/requests/tv-library", tvLibraryGetHandler)
@@ -108,6 +109,7 @@ type reqCreateBody struct {
 	RequestMode      string `json:"request_mode"`
 	nativeSeriesID   int
 	matchRevision    string
+	preview          bool
 }
 
 func reqCreateHandler(w http.ResponseWriter, r *http.Request) {
@@ -209,6 +211,10 @@ func reqCreateMovieTVLocked(w http.ResponseWriter, u *DemoUser, body *reqCreateB
 		reqFolderChanged.write(w)
 		return
 	}
+	if mt == mediaTypeTV && body.TvdbID != 0 && body.TvdbID != tvdbID {
+		writeErr(w, http.StatusConflict, "the TV identity changed; refresh and retry")
+		return
+	}
 
 	// Season + quality choices are honored only when the policy allows them.
 	scope := pol.DefaultSeasonScope
@@ -275,6 +281,7 @@ func reqCreateMovieTVLocked(w http.ResponseWriter, u *DemoUser, body *reqCreateB
 		return
 	}
 	scopeStr := ""
+	pilot := mt == mediaTypeTV && len(seasons) == 0 && scope == "pilot"
 	if mt == mediaTypeTV {
 		if len(seasons) == 0 {
 			seasons = reqSeasonsForScope(body.TmdbID, scope)
@@ -289,21 +296,37 @@ func reqCreateMovieTVLocked(w http.ResponseWriter, u *DemoUser, body *reqCreateB
 	}
 	row := reqLogRow{UserID: u.ID, TmdbID: body.TmdbID, TvdbID: tvdbID, MediaType: mt,
 		Title: canonicalTitle, InstanceID: instanceID, SeasonScope: scopeStr, QualityProfileID: qualityID,
-		Folder: folder, NativeRequest: body.nativeSeriesID != 0, RequestMode: mode, RequestedAt: time.Now(), Waiters: map[int]string{}}
+		Folder: folder, NativeRequest: body.nativeSeriesID != 0, RequestMode: mode, Pilot: pilot,
+		RequestedAt: time.Now(), Waiters: map[int]string{}}
+	ok, noWork := demoPrepareRequest(w, u, &row, seasons, body.RequestMode == "missing")
+	if !ok {
+		return
+	}
+	if body.preview {
+		demoWritePreview(w, u, row, seasons, noWork)
+		return
+	}
+	if noWork {
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "status": statusAvailable,
+			"title": canonicalTitle, "instance_id": instanceID})
+		return
+	}
 	if pol.RequireApproval {
 		reqMu.Lock()
 		for _, prior := range reqLog {
 			if prior.UserID == u.ID && prior.TmdbID == body.TmdbID && prior.MediaType == mt &&
-				prior.Status == statusPending && prior.InstanceID == instanceID &&
-				prior.SeasonScope == scopeStr && prior.RequestMode == mode {
+				(prior.Status == statusPending || (prior.Follow == "active" && prior.Status != statusDenied)) &&
+				prior.InstanceID == instanceID && prior.SeasonScope == scopeStr && prior.RequestMode == mode &&
+				demoSameReceipt(*prior, row) {
 				previous := prior.Folder
+				priorStatus := prior.Status
 				reqMu.Unlock()
 				if previous.Original != folder.Original || previous.NativeID != folder.NativeID ||
 					previous.Generation != folder.Generation || previous.MatchRevision != folder.MatchRevision {
 					reqFolderChanged.write(w)
 					return
 				}
-				writeJSON(w, http.StatusOK, map[string]any{"success": true, "status": statusPending, "title": canonicalTitle, "instance_id": instanceID})
+				writeJSON(w, http.StatusOK, map[string]any{"success": true, "status": priorStatus, "title": canonicalTitle, "instance_id": instanceID})
 				return
 			}
 		}
@@ -330,9 +353,12 @@ func reqCreateMovieTVLocked(w http.ResponseWriter, u *DemoUser, body *reqCreateB
 	} else {
 		status = reqKickTitle(row, seasons)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"success": true, "status": status, "title": canonicalTitle, "instance_id": instanceID,
-	})
+	reply := map[string]any{"success": true, "status": status, "title": canonicalTitle, "instance_id": instanceID}
+	demoRequestIntent(reply, row)
+	if !pol.RequireApproval {
+		demoWriteFollowing(reply, []reqLogRow{row})
+	}
+	writeJSON(w, http.StatusOK, reply)
 }
 
 func reqCreateBook(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
@@ -547,6 +573,36 @@ func reqBookPark(w http.ResponseWriter, u *DemoUser, book *DemoBook, foreignID, 
 // returning, so the very next refresh can see the accepted seasons.
 // Call with reqRoutingMu held.
 func reqKickTitle(row reqLogRow, seasons []int) string {
+	var episodes map[int]bool
+	exact := row.MediaType == mediaTypeTV && (row.Pilot || row.EpisodeScope != nil)
+	if row.MediaType == mediaTypeTV {
+		episodes = map[int]bool{}
+		chosen := demoEpisodeSelection(row.TmdbID, seasons, row.Pilot, time.Now())
+		if row.EpisodeScope != nil {
+			chosen = row.EpisodeScope.Missing
+		}
+		files := demoNativeEpisodeFiles(row.TmdbID, row.InstanceID)
+		coverage := demoMediaCoverage{}
+		if row.EpisodeScope != nil {
+			coverage = demoCoverage(userByID(row.UserID), row.MediaType, row.TmdbID)
+		}
+		for _, ep := range chosen {
+			if !files[ep.ID] && !coverage.Episodes[ep.ID] {
+				episodes[ep.ID] = true
+			}
+		}
+		if len(episodes) == 0 && exact {
+			return statusRequested
+		}
+	}
+	return reqKickEpisodes(row, seasons, episodes, exact)
+}
+
+// reqActiveEpisodes is protected by reqMu. Each running title imports the
+// union of accepted exact IDs, so overlapping requests cannot widen work.
+var reqActiveEpisodes = map[string]map[int]bool{}
+
+func reqKickEpisodes(row reqLogRow, seasons []int, episodes map[int]bool, exact bool) string {
 	tmdbID, mediaType, instanceID := row.TmdbID, row.MediaType, row.InstanceID
 	key := reqTitleKey(mediaType, tmdbID, instanceID)
 	initial := arrRequestLive(tmdbID, mediaType, instanceID)
@@ -571,15 +627,23 @@ func reqKickTitle(row reqLogRow, seasons []int) string {
 		st.Status, st.Progress = statusRequested, 0
 	}
 	for _, season := range seasons {
-		st.MonitoredSeasons[season] = true
+		if !exact {
+			st.MonitoredSeasons[season] = true
+		}
 		if !slices.Contains(activeSeasons, season) {
 			activeSeasons = append(activeSeasons, season)
 		}
 	}
 	reqActiveSims[key] = activeSeasons
+	if episodes != nil {
+		if reqActiveEpisodes[key] == nil {
+			reqActiveEpisodes[key] = map[int]bool{}
+		}
+		maps.Copy(reqActiveEpisodes[key], episodes)
+	}
 	reqMu.Unlock()
 	if mediaType == mediaTypeTV {
-		arrStartSeriesDownload(tmdbID, instanceID, row.Folder.Effective, row.QualityProfileID, seasons)
+		arrStartSeriesWork(tmdbID, instanceID, row.Folder.Effective, row.QualityProfileID, seasons, episodes, exact)
 	} else {
 		arrStartMovieDownload(tmdbID, instanceID, row.Folder.Effective, row.QualityProfileID)
 	}
@@ -761,11 +825,12 @@ func reqFinishTitle(row reqLogRow, st *reqTitleState) {
 	key := reqTitleKey(mediaType, tmdbID, instanceID)
 	reqMu.Lock()
 	seasons := reqActiveSims[key]
+	episodes := reqActiveEpisodes[key]
 	reqMu.Unlock()
 	restStatus, wsStatus, progress := statusAvailable, statusAvailable, 1.0
 	var seasonFiles map[int]int
 	if mediaType == mediaTypeTV {
-		seasonFiles = arrCompleteSeries(tmdbID, instanceID, seasons)
+		seasonFiles = arrCompleteSeries(tmdbID, instanceID, seasons, episodes)
 		if show, ok := findShow(tmdbID); ok {
 			total, files := 0, 0
 			for _, se := range show.Seasons {
@@ -803,6 +868,7 @@ func reqFinishTitle(row reqLogRow, st *reqTitleState) {
 		}
 	}
 	delete(reqActiveSims, key)
+	delete(reqActiveEpisodes, key)
 	reqMu.Unlock()
 
 	reqTitleEvent(row, evtRequestStatusChanged, map[string]any{
@@ -886,6 +952,8 @@ func reqHistoryHandler(w http.ResponseWriter, r *http.Request) {
 		if row.InstanceID != "" {
 			m["instance_id"] = row.InstanceID
 		}
+		demoRequestIntent(m, row)
+		demoWriteFollowing(m, []reqLogRow{row})
 		if status == statusDenied && row.DenyReason != "" {
 			m["deny_reason"] = row.DenyReason
 		}
@@ -1011,7 +1079,13 @@ func reqOptionsHandler(w http.ResponseWriter, r *http.Request) {
 // ─── GET /api/requests/{tmdb_id}/status ─────────────────
 
 func reqTmdbStatusHandler(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r)
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
+	u := userByID(userFrom(r).ID)
+	if u == nil {
+		writeErr(w, http.StatusUnauthorized, "requester is no longer available")
+		return
+	}
 	tmdbID, err := strconv.Atoi(chi.URLParam(r, "tmdb_id"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid tmdb_id")
@@ -1049,6 +1123,10 @@ func reqTmdbStatusHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := reqLibraryStatus(u.ID, tmdbID, mediaType, instanceID)
+	if coverage := demoCoverage(u, mediaType, tmdbID).view(mediaType, tmdbID); coverage != nil {
+		resp["availability"] = coverage
+	}
+	demoWriteFollowing(resp, reqOwnTitleRows(u.ID, tmdbID, mediaType, instanceID))
 
 	// Release dates let a title that reads "Requested" say it is simply not
 	// out yet rather than looking like a stalled download. Movies only, and

@@ -143,6 +143,7 @@ type DemoInstance struct {
 // the instance manages (Plex only). AutoApprove (Plex) grants the server to
 // anyone who shares a Plex email and sends their invite at once.
 type DemoMediaServerConfig struct {
+	AvailabilityScan  *demoScanConfig
 	PublicAddress     string
 	LibraryIDs        []string // never nil
 	MachineIdentifier string
@@ -157,6 +158,11 @@ func (c *DemoMediaServerConfig) clone() *DemoMediaServerConfig {
 	}
 	out := *c
 	out.LibraryIDs = append([]string{}, c.LibraryIDs...)
+	if c.AvailabilityScan != nil {
+		scan := *c.AvailabilityScan
+		scan.LibraryIDs = append([]string{}, scan.LibraryIDs...)
+		out.AvailabilityScan = &scan
+	}
 	return &out
 }
 
@@ -195,6 +201,7 @@ var (
 
 func init() {
 	seedCoreState()
+	demoScans[instEmby] = demoCompletedScan(instMgmtResolve(instEmby), time.Now().UTC())
 }
 
 func seedCoreState() {
@@ -364,8 +371,9 @@ func seedCoreState() {
 			URL: "http://emby:8096", IsDefault: false, MediaDownloads: false,
 			MediaPathMappings: []map[string]string{},
 			MediaServerConfig: &DemoMediaServerConfig{
-				PublicAddress: "https://emby.demo.example",
-				LibraryIDs:    []string{},
+				PublicAddress:    "https://emby.demo.example",
+				LibraryIDs:       []string{},
+				AvailabilityScan: &demoScanConfig{Enabled: true, LibraryIDs: []string{demoEmbyShows}},
 			},
 		},
 		{
@@ -436,9 +444,16 @@ func lockedUserByName(name string) *DemoUser {
 // createInvitedUser creates (or returns the existing) account for a connect
 // link: role user, no password, password/passkey sign-in disabled.
 func createInvitedUser(name string) *DemoUser {
+	return createDemoInviteUser(name, false)
+}
+
+func createDemoInviteUser(name string, requireNew bool) *DemoUser {
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	if u := lockedUserByName(name); u != nil {
+		if requireNew {
+			return nil
+		}
 		return u
 	}
 	u := &DemoUser{
@@ -820,13 +835,17 @@ func refreshSession(refreshToken string) (map[string]any, error) {
 // "cantinarr://connect?token=<64hex>&server=<urlencoded DEMO_SERVER_URL>".
 func mintConnectToken(username string) (link string, expiresAt time.Time) {
 	u := createInvitedUser(username)
+	origin, _ := connectLinkOrigin()
+	return mintConnectTokenFor(u, origin)
+}
+
+func mintConnectTokenFor(u *DemoUser, origin string) (link string, expiresAt time.Time) {
 	stateMu.Lock()
 	token := randomHex(32)
 	expiresAt = time.Now().Add(connectTokenTTL)
 	demoConnectTokens[token] = &demoConnectTokenRec{Token: token, UserID: u.ID, ExpiresAt: expiresAt}
 	u.HasPendingInvite = true
 	stateMu.Unlock()
-	origin, _ := connectLinkOrigin()
 	link = fmt.Sprintf("cantinarr://connect?token=%s&server=%s", token, url.QueryEscape(origin))
 	return link, expiresAt
 }

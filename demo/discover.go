@@ -405,19 +405,19 @@ func discHandleTrending(w http.ResponseWriter, r *http.Request) {
 			ti++
 		}
 	}
-	writeJSON(w, http.StatusOK, discEnvelope(page, cpKeepItems(u, discFilterEnglish(items))))
+	demoWriteCatalog(w, r, discEnvelope(page, cpKeepItems(u, discFilterEnglish(items))), "")
 }
 
 func discHandleMoviesPopular(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
 	page := discQueryPage(r)
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, demoMovies), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, demoMovies), false))), mediaTypeMovie)
 }
 
 func discHandleTVPopular(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
 	page := discQueryPage(r)
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, demoShows), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, demoShows), false))), mediaTypeTV)
 }
 
 func discHandleMoviesTopRated(w http.ResponseWriter, r *http.Request) {
@@ -425,7 +425,7 @@ func discHandleMoviesTopRated(w http.ResponseWriter, r *http.Request) {
 	page := discQueryPage(r)
 	sorted := discCloneMovies()
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].VoteAverage > sorted[j].VoteAverage })
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, sorted), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, sorted), false))), mediaTypeMovie)
 }
 
 // discHandleMoviesUpcoming / discHandleMoviesNowPlaying serve fixed windows
@@ -435,7 +435,7 @@ func discHandleMoviesUpcoming(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r)
 	page := discQueryPage(r)
 	n := min(6, len(demoMovies))
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, demoMovies[:n]), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, demoMovies[:n]), false))), mediaTypeMovie)
 }
 
 func discHandleMoviesNowPlaying(w http.ResponseWriter, r *http.Request) {
@@ -443,7 +443,7 @@ func discHandleMoviesNowPlaying(w http.ResponseWriter, r *http.Request) {
 	page := discQueryPage(r)
 	lo := min(6, len(demoMovies))
 	hi := min(12, len(demoMovies))
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, demoMovies[lo:hi]), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, demoMovies[lo:hi]), false))), mediaTypeMovie)
 }
 
 // ─── TV rows ────────────────────────────────────────────────────────────
@@ -479,7 +479,7 @@ func discHandleTVOnTheAir(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	discSortShowsByPopularity(matched)
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, matched), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, matched), false))), mediaTypeTV)
 }
 
 // discHandleTVTopRated backs "Top Rated" (TMDB /tv/top_rated).
@@ -488,7 +488,7 @@ func discHandleTVTopRated(w http.ResponseWriter, r *http.Request) {
 	page := discQueryPage(r)
 	sorted := discCloneShows()
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].VoteAverage > sorted[j].VoteAverage })
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, sorted), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, sorted), false))), mediaTypeTV)
 }
 
 // discHandleTVUpcoming backs "Coming Soon": premieres only, first air date
@@ -506,7 +506,7 @@ func discHandleTVUpcoming(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	discSortShowsByPopularity(matched)
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, matched), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, matched), false))), mediaTypeTV)
 }
 
 // ─── Featured rows ──────────────────────────────────────────────────────
@@ -528,7 +528,7 @@ func discHandleMoviesFeatured(w http.ResponseWriter, r *http.Request) {
 		sort.SliceStable(movies, func(i, j int) bool { return movies[i].Popularity > movies[j].Popularity })
 	}
 	items := discFilterEnglish(discMovieItems(cpKeepMovies(u, movies), true))
-	writeJSON(w, http.StatusOK, discFeaturedEnvelope(source, page, items))
+	demoWriteCatalog(w, r, discFeaturedEnvelope(source, page, items), mediaTypeMovie)
 }
 
 func discHandleTVFeatured(w http.ResponseWriter, r *http.Request) {
@@ -540,7 +540,7 @@ func discHandleTVFeatured(w http.ResponseWriter, r *http.Request) {
 		sort.SliceStable(shows, func(i, j int) bool { return shows[i].Popularity > shows[j].Popularity })
 	}
 	items := discFilterEnglish(discTVItems(cpKeepShows(u, shows), true))
-	writeJSON(w, http.StatusOK, discFeaturedEnvelope(source, page, items))
+	demoWriteCatalog(w, r, discFeaturedEnvelope(source, page, items), mediaTypeTV)
 }
 
 func discFeaturedEnvelope(source string, page int, items []map[string]any) map[string]any {
@@ -837,7 +837,7 @@ func discHandleDiscoverMovies(w http.ResponseWriter, r *http.Request) {
 		}
 		return less(matched[i], matched[j])
 	})
-	writeJSON(w, http.StatusOK, discEnvelope(f.page, discMovieItems(cpKeepMovies(u, matched), false)))
+	demoWriteCatalog(w, r, discEnvelope(f.page, discMovieItems(cpKeepMovies(u, matched), false)), mediaTypeMovie)
 }
 
 func discHandleDiscoverTV(w http.ResponseWriter, r *http.Request) {
@@ -860,7 +860,7 @@ func discHandleDiscoverTV(w http.ResponseWriter, r *http.Request) {
 		}
 		return less(matched[i], matched[j])
 	})
-	writeJSON(w, http.StatusOK, discEnvelope(f.page, discTVItems(cpKeepShows(u, matched), false)))
+	demoWriteCatalog(w, r, discEnvelope(f.page, discTVItems(cpKeepShows(u, matched), false)), mediaTypeTV)
 }
 
 // ─── Search ─────────────────────────────────────────────────────────────
@@ -895,7 +895,7 @@ func discHandleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Multi-search is NEVER english-filtered (srv-discover §1.5).
-	writeJSON(w, http.StatusOK, discEnvelope(page, results))
+	demoWriteCatalog(w, r, discEnvelope(page, results), "")
 }
 
 // ─── Lookups behind the filter sheet ────────────────────────────────────
@@ -1195,7 +1195,7 @@ func discHandleMovieDetail(w http.ResponseWriter, r *http.Request) {
 	if x == nil {
 		x = &discMovieExtra{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"adult":                 false,
 		"backdrop_path":         m.BackdropPath,
 		"belongs_to_collection": nil,
@@ -1225,7 +1225,9 @@ func discHandleMovieDetail(w http.ResponseWriter, r *http.Request) {
 		"vote_average":          m.VoteAverage,
 		"vote_count":            m.VoteCount,
 		"videos":                map[string]any{"results": []any{}},
-	})
+	}
+	demoOverlayCatalog(payload, mediaTypeMovie, r)
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // discShowLastAirDate is the air date of the latest episode that has aired
@@ -1294,7 +1296,7 @@ func discHandleTVDetail(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"adult":                false,
 		"backdrop_path":        s.BackdropPath,
 		"content_ratings":      discShowContentRatingsJSON(s.TmdbID),
@@ -1335,7 +1337,9 @@ func discHandleTVDetail(w http.ResponseWriter, r *http.Request) {
 			"instagram_id": nil,
 			"twitter_id":   nil,
 		},
-	})
+	}
+	demoOverlayCatalog(payload, mediaTypeTV, r)
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // discHandleMovieRelated serves both recommendations and similar: up to 6
@@ -1358,7 +1362,7 @@ func discHandleMovieRelated(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, others), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discMovieItems(cpKeepMovies(u, others), false))), mediaTypeMovie)
 }
 
 // discHandleTVRelated serves recommendations/similar for TV: every other
@@ -1375,7 +1379,7 @@ func discHandleTVRelated(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, others), false))))
+	demoWriteCatalog(w, r, discEnvelope(page, discFilterEnglish(discTVItems(cpKeepShows(u, others), false))), mediaTypeTV)
 }
 
 // ─── Persons ────────────────────────────────────────────────────────────
@@ -1477,11 +1481,11 @@ func discHandlePersonCredits(w http.ResponseWriter, r *http.Request) {
 	// Rows carry id + media_type, so the policy judges them like any list;
 	// a person whose only credit is hidden shows an empty filmography, which
 	// is the real behaviour.
-	writeJSON(w, http.StatusOK, map[string]any{
+	demoWriteCatalog(w, r, map[string]any{
 		"id":   p.ID,
 		"cast": cpKeepItems(u, cast),
 		"crew": cpKeepItems(u, crew),
-	})
+	}, "")
 }
 
 // ─── Discovery settings (admin) ─────────────────────────────────────────

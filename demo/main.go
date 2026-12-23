@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -86,12 +87,17 @@ func main() {
 	}
 }
 
-// startSimulations wires the domain tickers. The downloads_queue snapshot
-// loop is the only standing ticker: request/book download simulations start
-// on demand (reqKickTitle / bookStartFormatSimulation) and the
-// Tautulli drift is applied per activity poll.
+// startSimulations starts queue snapshots and checks for newly aired followed
+// episodes. Request and book download simulations still start on demand.
 func startSimulations() {
 	dlStartDownloadsTicker()
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			demoSweepFollows(now)
+		}
+	}()
 }
 
 func buildRouter() chi.Router {
@@ -166,6 +172,8 @@ func buildRouter() chi.Router {
 			registerContentPolicy(r)
 			registerExternalAddress(r)
 			registerMediaAccess(r)
+			registerDemoAvailability(r)
+			r.Post("/metadata/presentation", demoPresentationHandler)
 			registerMediaApps(r)
 			registerNotifications(r)
 			registerRequests(r)

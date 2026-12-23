@@ -64,7 +64,16 @@ Full parity with the current Cantinarr API surface:
 2. As an administrator, open **Settings → Approvals**. Review the request for Sonarr Anime. Keep its folder or select **tv-archive** and approve. The original and effective folders are saved in **Request History**.
 3. Return to the title on Sonarr Anime. Season 2 moves from Pending to Requested, then downloads and becomes Available. Unrelated seasons stay unavailable. Use **The General** on **Radarr 4K** to try the movie picker. Use **Tales from the Public Domain** from the default Sonarr library to try the native numbering example (library Season 3 is catalog Season 2).
 
-**Request Defaults** exposes each library's default folder. The household account's **Request Settings** exposes that user's allowed folders and profiles. Requester options show folder labels; admin editors and approval/history views show paths. The demo simulates one-shot library requests; it does not add title playback or follow future episodes.
+**Request Defaults** exposes each library's default folder. The household account's **Request Settings** exposes that user's allowed folders and profiles. Requester options show folder labels; admin editors and approval/history views show paths.
+
+### Try playable availability and episode requests
+
+1. As `admin`, edit **Emby** under **Settings → Instances**. **Scan library availability** already selects **Shows** and has scanned two items. Use **Scan now**, or save **Movies** alongside **Shows**, scan, and add **Movies** to the household grant to include **His Girl Friday**.
+2. Under **Settings → Users → user → Library access only**, **Emby → Shows** is already granted. Remove and re-add it to see the two states. This association adds no Emby account or playback access. A separate explicit Emby account link replaces it; unlinking never restores it.
+3. As `user`, search Discover for **Tales from the Public Domain** (catalog ID `90005`). The playable panel shows **partial** coverage from Emby. On **Sonarr**, choose **Follow selected seasons** and select **Season 1**. Emby has S01E01 and S01E03; Sonarr has S01E01 and S01E05–08. Approving the missing-only request queues only S01E02 and S01E04. **Request in library** uses the selected destination independently of Emby, so a pilot copy on **Sonarr Anime** can request only S01E01.
+4. After approval, use **Stop following** on the detail screen. Stopping preserves work already sent to the simulated Sonarr. Revoking **Library access only** removes the playable projection on refresh. Without a valid scan, the demo reports unknown coverage and refuses missing-only requests in that scope.
+
+French metadata shows **Contes du domaine public** and **La Dame du vendredi** in supported catalog views; other languages fall back to authorized source text. All scans, account imports, and episode delivery use in-memory fixtures. A scan reports running when accepted and completes by the next status read. There is no media playback.
 
 ## File Map
 
@@ -81,10 +90,13 @@ Full parity with the current Cantinarr API surface:
 | `data_policy.go` | Per-title certifications (US/GB) for the catalog and the seeded kids policy |
 | `external_address.go` | `/api/admin/external-address` — the origin invite links are built from |
 | `mediaaccess.go` | `/api/media-servers*` + `/api/admin/media-servers*` — accounts, linking, Plex sign-in, watch links, import |
+| `media_availability.go` | Selected video libraries, simulated scan/status, household grants, and requester-scoped playable coverage |
+| `metadata_presentation.go` | Local movie/TV metadata presentation and fallback for catalog and native records |
 | `plex.go` | The simulated plex.tv PIN flow, shared by the instance editor and the user sign-in |
 | `instances.go` | Instance CRUD, media roots, per-instance users and grants, media-server libraries, Plex link, test, proxy dispatch |
 | `requests.go` | `/api/requests*` — create, options, TMDB status, lifecycle machine |
 | `request_routing.go` | In-memory folder defaults and per-user folder/profile restrictions, revisioned choices, and approval review |
+| `request_availability.go` | Read-only movie/TV preview, saved exact episode evidence, and the selected-season follow lifecycle |
 | `tv_library.go` | Native Sonarr-series navigation and revision-guarded requests through `/api/requests/tv-library` |
 | `requests_admin.go` | Admin request queue, approve/deny, global request settings |
 | `request_history.go` | Saved admin request history and simulated requester-tag retry |

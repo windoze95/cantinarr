@@ -380,6 +380,15 @@ func reqAdminApproveTitle(w http.ResponseWriter, target *reqLogRow, snapshot *re
 		writeErr(w, http.StatusConflict, "the selected library seasons cannot be changed during approval")
 		return
 	}
+	if (snapshot.Pilot || snapshot.RequestMode == "missing") &&
+		(!slices.Equal(seasons, reqRowSeasons(snapshot)) || (override.SeasonScope != "" && (override.SeasonScope == "pilot") != snapshot.Pilot)) {
+		writeErr(w, http.StatusConflict, "the accepted episode scope cannot be changed during approval")
+		return
+	}
+	ok, alreadyAvailable := demoReviewCoverage(w, *snapshot)
+	if !ok {
+		return
+	}
 	if !userAssignedInstance(userByID(snapshot.UserID), cfg.inst.ID) {
 		writeErr(w, http.StatusForbidden, "library is no longer assigned to this requester")
 		return
@@ -391,16 +400,23 @@ func reqAdminApproveTitle(w http.ResponseWriter, target *reqLogRow, snapshot *re
 		return
 	}
 	target.Status = statusRequested
+	if alreadyAvailable {
+		target.Status = statusAvailable
+	}
 	target.InstanceID = cfg.inst.ID
 	target.Folder = saved
 	target.QualityProfileID = profile
 	if snapshot.MediaType == mediaTypeTV {
 		data, _ := json.Marshal(seasons)
 		target.SeasonScope = string(data)
+		target.Pilot = snapshot.Pilot || scope == "pilot"
 	}
 	*snapshot = *target
 	reqMu.Unlock()
-	status := reqKickTitle(*snapshot, seasons)
+	status := statusAvailable
+	if !alreadyAvailable {
+		status = reqKickTitle(*snapshot, seasons)
+	}
 	wsToUser(snapshot.UserID, evtRequestDecision, map[string]any{
 		"decision":    "approved",
 		"tmdb_id":     snapshot.TmdbID,
@@ -409,9 +425,10 @@ func reqAdminApproveTitle(w http.ResponseWriter, target *reqLogRow, snapshot *re
 		"status":      status,
 		"instance_id": snapshot.InstanceID,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{
-		"success": true, "status": status, "title": snapshot.Title,
-	})
+	reply := map[string]any{"success": true, "status": status, "title": snapshot.Title}
+	reqAdminFolderFields(reply, *snapshot)
+	demoWriteFollowing(reply, []reqLogRow{*snapshot})
+	writeJSON(w, http.StatusOK, reply)
 }
 
 func reqAdminTitleTarget(w http.ResponseWriter, row reqLogRow) (reqFolderConfig, int, int, string, bool) {

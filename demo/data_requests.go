@@ -38,6 +38,12 @@ type reqLogRow struct {
 	Folder           reqSavedFolder
 	NativeRequest    bool
 	RequestMode      string
+	Pilot            bool
+	EpisodeScope     *demoRequestScope
+	EvidenceSources  []string
+	Follow           string
+	FollowMessage    string
+	FollowSeen       []int
 	SearchTerm       string
 	RequestedAt      time.Time
 	Waiters          map[int]string // user id -> that waiter's format slice

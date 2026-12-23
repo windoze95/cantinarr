@@ -286,7 +286,8 @@ state accessors from `init()` (cross-file init order is not guaranteed).
 
 Register functions `main.go` mounts (must exist, exact names):
 `registerConfig`, `registerUsersAdmin`, `registerContentPolicy`,
-`registerExternalAddress`, `registerMediaAccess`, `registerNotifications`,
+`registerExternalAddress`, `registerMediaAccess`, `registerDemoAvailability`,
+`registerNotifications`,
 `registerRequests`, `registerRequestsAdmin`, `registerBooks`, `registerMusic`,
 `registerDiscover`, `registerTrakt`, `registerAI`, `registerAIAdmin`,
 `registerIssues`, `registerRemediation`, `registerProposals`,
@@ -309,8 +310,35 @@ instance, and `plex.go` is now only the shared PIN simulation.)
 `handleLidarrProxy` (hook table, §7); the non-admin read allowlist selects
 `api/v1` for chaptarr and lidarr.
 
-`startSimulations()` is a no-op hook in main.go; the integration pass wires
-the tickers there. Domain files must NOT define it.
+`startSimulations()` in `main.go` starts the downloads snapshot ticker and
+checks approved TV follows for newly aired episodes. Domain files must NOT
+define it.
+
+### Playable coverage and metadata presentation
+
+- `media_server_config.availability_scan` contains `enabled` and an explicit
+  list of video `library_ids`. `/api/admin/media-availability/{instanceID}/`
+  serves `libraries`, `status`, and POST `scan`. Only selected libraries can
+  contribute to the scan. The seeded Emby **Shows** scan contains two exact
+  episodes of title `90005`; adding **Movies** includes title `3085`.
+- `/api/admin/users/{userID}/media-availability` reads/replaces local
+  `associations`. The seed grants user 2 Emby **Shows**. Explicit account
+  links retire corresponding household grants atomically. Import reports
+  `username_conflict` for a local namesake and never links it implicitly.
+- `GET /api/requests/{tmdb_id}/status` keeps arr status and `availability`
+  separate. Only authorized, currently selected libraries may contribute a
+  `household` or `linked_account` source. An eligible unscanned source is
+  unknown. Scan, grant, and follow changes emit `media_availability_changed`.
+- `POST /api/requests/preview` and create share movie/TV validation.
+  `request_scope` records missing and initially satisfied catalog episodes
+  for the approval queue and saved history. Approval rechecks the pinned
+  destination and evidence without widening that receipt. Approved explicit
+  missing-season follows only queue exact newly aired episodes from those
+  seasons; POST `/api/requests/{requestID}/follow/stop` stops future work.
+- `POST /api/metadata/presentation` takes 1–50 unique keyed exact catalog or
+  native references. `metadata_language=fr` (including regional French tags)
+  selects the seeded translation when available. Missing translations keep
+  authorized source text; authorization failures return no batch metadata.
 
 `demoServerURL` (main.go) is the advertised base URL from `DEMO_SERVER_URL`
 (default `http://localhost:<listen port>`). `demoListenPort()` is `DEMO_PORT`

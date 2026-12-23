@@ -213,6 +213,14 @@ func uaUserDeleteHandler(w http.ResponseWriter, r *http.Request) {
 	case nil:
 		// The content policy row cascades with the user in the real schema.
 		cpForgetUser(id)
+		msvMu.Lock()
+		delete(demoHouseholds, id)
+		for key, account := range msvAccounts {
+			if account.UserID == id {
+				delete(msvAccounts, key)
+			}
+		}
+		msvMu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 	case errUserNotFound:
 		writeErr(w, http.StatusNotFound, "user not found")
@@ -481,5 +489,6 @@ func uaInstanceGrantsPutHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "user not found")
 		return
 	}
+	wsToUser(id, "media_availability_changed", map[string]any{})
 	writeJSON(w, http.StatusOK, userInstanceGrants(userByID(id)))
 }

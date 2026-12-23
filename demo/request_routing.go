@@ -367,8 +367,15 @@ func reqAdminFolderFields(out map[string]any, row reqLogRow) {
 		out["original_destination"] = reqFolderSummary(row.Folder.Original)
 		out["effective_destination"] = reqFolderSummary(row.Folder.Effective)
 	}
+	demoRequestIntent(out, row)
+}
+
+func demoRequestIntent(out map[string]any, row reqLogRow) {
 	if row.RequestMode != "" {
 		out["request_mode"] = row.RequestMode
+	}
+	if row.EpisodeScope != nil {
+		out["request_scope"] = row.EpisodeScope
 	}
 	if row.MediaType == mediaTypeTV && row.Folder != (reqSavedFolder{}) {
 		out["source_seasons"] = reqRowSeasons(&row)

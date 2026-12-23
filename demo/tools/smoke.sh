@@ -355,6 +355,19 @@ chk GET /api/notifications/preferences user 200 '(keys|length)==15 and .push_ena
 chk GET /api/media-servers user 200 'type=="array"'
 chk "GET" "/api/media-servers/watch?media_type=movie&tmdb_id=961" user 200 'type=="array"'
 chk GET /api/admin/media-servers/accounts admin 200 'type=="array"'
+EMBY_AVAIL=/api/admin/media-availability/emby-5b6a7988
+HOUSEHOLD=/api/admin/users/2/media-availability
+PLAYABLE_TV="/api/requests/90005/status?media_type=tv&instance_id=sonarr-5e6f7a8b"
+MISSING_TV='{"media_type":"tv","tmdb_id":90005,"instance_id":"sonarr-5e6f7a8b","request_mode":"missing","seasons":[1]}'
+chk GET "$EMBY_AVAIL/libraries" admin 200 'any(.libraries[]; .id=="emby-lib-shows")'
+chk GET "$EMBY_AVAIL/status" admin 200 '.item_count==2 and has("last_success_at")'
+chk GET "$EMBY_AVAIL/status" user 403 ''
+chk GET "$HOUSEHOLD" admin 200 'any(.associations[]; .library_ids==["emby-lib-shows"])'
+chk GET "$PLAYABLE_TV" user 200 '.availability.status=="partial" and .availability.status_known and any(.availability.sources[]; .access_mode=="household")'
+chk GET "$PLAYABLE_TV" kid 200 'has("availability")|not'
+chk POST '/api/metadata/presentation?metadata_language=fr-CA' user 200 '.presentations.show.title=="Contes du domaine public" and .presentations.movie.title=="La Dame du vendredi"' '{"references":[{"key":"show","media_type":"tv","tmdb_id":90005},{"key":"movie","media_type":"movie","tmdb_id":3085}]}'
+chk POST '/api/metadata/presentation?metadata_language=ja' user 200 '.presentations.show.title=="Tales from the Public Domain"' '{"references":[{"key":"show","media_type":"tv","tmdb_id":90005}]}'
+chk POST /api/requests/preview user 200 '.fits and ([.request_scope.missing_episodes[].tmdb_id]==[90005102,90005104]) and any(.request_scope.initially_satisfied_episodes[]; .tmdb_id==90005103)' "$MISSING_TV"
 chk GET /api/issues user 200 '(.issues|type=="array")'
 chk GET /api/admin/issues admin 200 '(.issues|type=="array") and ([.issues[]|select(.media_type=="music")]|length)>=1'
 chk GET /api/issues/1 admin 200 '.issue.can_reopen==true and .issue.status=="resolved"'
@@ -485,6 +498,23 @@ chk POST /api/auth/passkey/setup-link user 403 ''
 chk DELETE /api/auth/passkeys/abc user 403 ''
 
 if [ $MUTATE = 1 ]; then
+  chk PUT "$HOUSEHOLD" admin 200 '.associations==[]' '{"associations":[]}'
+  chk GET "$PLAYABLE_TV" user 200 'has("availability")|not'
+  chk PUT /api/instances/emby-5b6a7988 admin 200 '.media_server_config.availability_scan.enabled' '{"name":"Emby","url":"http://emby:8096","media_server_config":{"public_address":"https://emby.demo.example","availability_scan":{"enabled":true,"library_ids":["emby-lib-movies","emby-lib-shows"]}}}'
+  chk POST "$EMBY_AVAIL/scan" admin 202 '.state=="running"'
+  chk GET "$EMBY_AVAIL/status" admin 200 '.item_count==3 and has("last_success_at")'
+  chk PUT "$HOUSEHOLD" admin 200 'any(.associations[]; .library_ids==["emby-lib-shows"])' '{"associations":[{"instance_id":"emby-5b6a7988","library_ids":["emby-lib-shows"]}]}'
+  chk GET "$PLAYABLE_TV" user 200 '.availability.status=="partial"'
+  chk POST /api/requests user 200 '.status=="pending" and ([.request_scope.missing_episodes[].tmdb_id]==[90005102,90005104])' "$MISSING_TV"
+  chk GET /api/admin/requests admin 200 'any(.[]; .tmdb_id==90005 and .request_mode=="missing")'
+  playable_request_id=$(jq -r '[.[]|select(.tmdb_id==90005 and .request_mode=="missing")][-1].id // empty' "$SMOKE_BODY")
+  if [ -n "$playable_request_id" ]; then
+    chk POST "/api/admin/requests/$playable_request_id/approve" admin 200 '.following[0].state=="active"'
+    chk POST "/api/requests/$playable_request_id/follow/stop" user 200 '.state=="stopped" and (.can_stop|not)'
+    chk GET "$PLAYABLE_TV" user 200 '.following[0].state=="stopped"'
+  fi
+  chk PUT "$HOUSEHOLD" admin 200 '.associations==[]' '{"associations":[]}'
+  chk GET "$PLAYABLE_TV" user 200 'has("availability")|not'
   # assignment edits change only the named account and preserve other users
   chk PATCH /api/instances/radarr-1a2b3c4d/assignments admin 200 '([.[]|select(.user_id==3)][0]|.assigned==true and .effective_default_id=="radarr-1a2b3c4d") and ([.[]|select(.user_id==2)][0].assigned==true)' '{"action":"add","user_ids":[3]}'
   chk PATCH /api/instances/radarr-1a2b3c4d/assignments admin 200 '([.[]|select(.user_id==3)][0]|.assigned==false and .effective_default_id=="") and ([.[]|select(.user_id==2)][0].assigned==true)' '{"action":"remove","user_ids":[3]}'

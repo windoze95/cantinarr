@@ -560,7 +560,11 @@ func arrSeedSonarr(now time.Time) {
 					continue // unaired — no file
 				}
 				airedIdx++
-				if airedIdx%9 == 4 {
+				// In the availability fixture Emby owns S01E03 while
+				// neither server has S01E02. Keep those distinct from
+				// the ordinary Sonarr files in the same season.
+				if airedIdx%9 == 4 || (show.TmdbID == demoPlayableShow && season.SeasonNumber == 1 &&
+					(ep.EpisodeNumber == 2 || ep.EpisodeNumber == 3)) {
 					continue // deterministic missing episode (wanted/missing row)
 				}
 				filedIdx++
@@ -1012,6 +1016,10 @@ func arrRequestProgress(row reqLogRow, progress float64) {
 }
 
 func arrStartSeriesDownload(tmdbID int, instanceID, folder string, profile int, seasons []int) bool {
+	return arrStartSeriesWork(tmdbID, instanceID, folder, profile, seasons, nil, false)
+}
+
+func arrStartSeriesWork(tmdbID int, instanceID, folder string, profile int, seasons []int, episodes map[int]bool, exact bool) bool {
 	show, ok := findShow(tmdbID)
 	if !ok {
 		return false
@@ -1043,17 +1051,27 @@ func arrStartSeriesDownload(tmdbID int, instanceID, folder string, profile int, 
 		if len(seasons) != 0 && !slices.Contains(seasons, n) {
 			continue
 		}
-		st.SeasonMonitored[n] = true
+		if !exact {
+			st.SeasonMonitored[n] = true
+		}
 		target := arrSNativeSeasonNumber(st, n)
-		if slices.ContainsFunc(arrSQueue, func(q *arrQueueItem) bool {
+		if !exact && slices.ContainsFunc(arrSQueue, func(q *arrQueueItem) bool {
 			return q.SeriesID == st.ID && q.SeasonNumber == target && q.TrackedDownloadState == "downloading"
 		}) {
 			continue
 		}
 		for _, ep := range season.Episodes {
 			air, ok := arrDate(ep.AirDate)
-			if !ok || air.After(time.Now()) || st.Files[ep.ID] != nil {
+			if (episodes != nil && !episodes[ep.ID]) || (episodes == nil && (!ok || air.After(time.Now()))) || st.Files[ep.ID] != nil {
 				continue
+			}
+			if exact {
+				st.EpMonitored[ep.ID] = true
+				if slices.ContainsFunc(arrSQueue, func(q *arrQueueItem) bool {
+					return q.SeriesID == st.ID && q.EpisodeID == ep.ID && q.TrackedDownloadState == "downloading"
+				}) {
+					continue
+				}
 			}
 			title := fmt.Sprintf("%s.S%02dE%02d.%s.%s-DEMO", arrDotted(show.Name), target, ep.EpisodeNumber, arrDotted(ep.Name), quality)
 			arrSQueue = append(arrSQueue, &arrQueueItem{
@@ -1066,7 +1084,9 @@ func arrStartSeriesDownload(tmdbID int, instanceID, folder string, profile int, 
 				StatusMessages: []arrStatusMessage{},
 			})
 			arrSNextQueueID++
-			break
+			if !exact {
+				break
+			}
 		}
 	}
 	return true
@@ -1117,7 +1137,7 @@ func arrCompleteMovie(tmdbID int, instanceID string) {
 	)
 }
 
-func arrCompleteSeries(tmdbID int, instanceID string, seasons []int) map[int]int {
+func arrCompleteSeries(tmdbID int, instanceID string, seasons []int, episodes map[int]bool) map[int]int {
 	show, ok := findShow(tmdbID)
 	if !ok {
 		return nil
@@ -1141,7 +1161,7 @@ func arrCompleteSeries(tmdbID int, instanceID string, seasons []int) map[int]int
 		imported := false
 		for _, ep := range season.Episodes {
 			air, ok := arrDate(ep.AirDate)
-			if !ok || air.After(now) {
+			if (episodes != nil && !episodes[ep.ID]) || (episodes == nil && (!ok || air.After(now))) {
 				continue // unaired episodes stay missing (partial season)
 			}
 			if st.Files[ep.ID] != nil {
@@ -1168,7 +1188,8 @@ func arrCompleteSeries(tmdbID int, instanceID string, seasons []int) map[int]int
 	// Drop this series' queue items.
 	kept := arrSQueue[:0]
 	for _, q := range arrSQueue {
-		if q.SeriesID == st.ID && slices.ContainsFunc(seasons, func(n int) bool { return arrSNativeSeasonNumber(st, n) == q.SeasonNumber }) {
+		if q.SeriesID == st.ID && ((episodes != nil && episodes[q.EpisodeID]) ||
+			(episodes == nil && slices.ContainsFunc(seasons, func(n int) bool { return arrSNativeSeasonNumber(st, n) == q.SeasonNumber }))) {
 			continue
 		}
 		kept = append(kept, q)

@@ -172,6 +172,9 @@ func instMgmtJSON(inst *DemoInstance) map[string]any {
 			msc["auto_approve"] = true
 		}
 		out["media_server_config"] = msc
+		if cfg.AvailabilityScan != nil {
+			msc["availability_scan"] = cfg.AvailabilityScan
+		}
 	}
 	return out
 }
@@ -211,10 +214,11 @@ type instMgmtBody struct {
 // The server-managed fields (client id, Plex owner) are deliberately absent:
 // they are recorded by the PIN link, never taken from a request.
 type instMgmtMediaServerBody struct {
-	PublicAddress     string   `json:"public_address"`
-	LibraryIDs        []string `json:"library_ids"`
-	MachineIdentifier string   `json:"machine_identifier"`
-	AutoApprove       bool     `json:"auto_approve"`
+	AvailabilityScan  *demoScanConfig `json:"availability_scan"`
+	PublicAddress     string          `json:"public_address"`
+	LibraryIDs        []string        `json:"library_ids"`
+	MachineIdentifier string          `json:"machine_identifier"`
+	AutoApprove       bool            `json:"auto_approve"`
 }
 
 func instMgmtIsArrType(st string) bool {
@@ -265,7 +269,16 @@ func instMgmtValidateMediaServerConfig(serviceType string, body *instMgmtMediaSe
 	if serviceType == servicePlex && address == "" {
 		address = plexPublicAddress
 	}
+	scan := body.AvailabilityScan
+	if scan != nil {
+		if !demoVideoProvider(serviceType) || !demoValidLibraries(serviceType, scan.LibraryIDs) ||
+			(scan.Enabled && len(scan.LibraryIDs) == 0) {
+			return nil, "select valid movie or TV libraries for availability scanning"
+		}
+		scan.LibraryIDs = append([]string{}, scan.LibraryIDs...)
+	}
 	return &DemoMediaServerConfig{
+		AvailabilityScan:  scan,
 		PublicAddress:     address,
 		LibraryIDs:        ids,
 		MachineIdentifier: machine,
@@ -704,6 +717,9 @@ func instMgmtHandleUpdate(w http.ResponseWriter, r *http.Request) {
 			inst.MediaDownloads = newDownloads
 		}
 		if mediaServerConfig != nil { // omitted key = keep stored config
+			if mediaServerConfig.AvailabilityScan == nil && inst.MediaServerConfig != nil {
+				mediaServerConfig.AvailabilityScan = inst.MediaServerConfig.AvailabilityScan
+			}
 			inst.MediaServerConfig = mediaServerConfig
 		}
 	})
@@ -717,6 +733,9 @@ func instMgmtHandleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if serviceType == serviceTdarr {
 		instMgmtSetTdarrKeyed(id, creds.hasKey)
+	}
+	if demoVideoProvider(serviceType) {
+		demoAvailabilityConfigChanged(existing, instMgmtResolve(id))
 	}
 	// The re-rendered row, so the editor reopens on the shape it just saved.
 	writeJSON(w, http.StatusOK, instMgmtJSON(instMgmtResolve(id)))
@@ -817,6 +836,14 @@ func instMgmtHandleDelete(w http.ResponseWriter, r *http.Request) {
 	// and any media-server accounts recorded against it.
 	dropInstanceGrants(id)
 	msvDropInstance(id)
+	if demoVideoProvider(inst.ServiceType) {
+		msvMu.Lock()
+		for _, associations := range demoHouseholds {
+			delete(associations, id)
+		}
+		msvMu.Unlock()
+		demoAvailabilityConfigChanged(inst, nil)
+	}
 	// Per-user pins pointing at the deleted instance are removed (chaptarr
 	// grants revoked).
 	for _, u := range allUsers() {
@@ -961,11 +988,7 @@ func instMgmtHandleMediaServerLibraries(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server_name": name + " Demo",
 		"version":     version,
-		"libraries": []map[string]any{
-			{"id": prefix + "-lib-movies", "name": "Movies", "collection_type": "movies"},
-			{"id": prefix + "-lib-shows", "name": "Shows", "collection_type": "tvshows"},
-			{"id": prefix + "-lib-books", "name": "Books", "collection_type": "books"},
-		},
+		"libraries":   append(demoVideoLibraries(serviceType), plexLibrary{ID: prefix + "-lib-books", Name: "Books", Type: "books"}),
 	})
 }
 
@@ -982,6 +1005,8 @@ func instMgmtHandleAssignments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPatch {
+		reqRoutingMu.Lock()
+		defer reqRoutingMu.Unlock()
 		var body struct {
 			Action  string `json:"action"`
 			UserIDs []int  `json:"user_ids"`
@@ -1016,6 +1041,9 @@ func instMgmtHandleAssignments(w http.ResponseWriter, r *http.Request) {
 			u.InstanceGrants[inst.ServiceType] = kept
 		}
 		stateMu.Unlock()
+		for _, uid := range body.UserIDs {
+			wsToUser(uid, "media_availability_changed", map[string]any{})
+		}
 	}
 	rows := []map[string]any{}
 	for _, u := range allUsers() {
@@ -1093,6 +1121,7 @@ func instMgmtHandlePutGrantUsers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	demoAvailabilityChanged()
 	writeJSON(w, http.StatusOK, instMgmtGrantRowsJSON(inst.ServiceType))
 }
 
