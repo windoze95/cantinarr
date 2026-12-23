@@ -1,28 +1,103 @@
 #!/usr/bin/env bash
-# smoke.sh — read-mostly parity smoke test for the demo server.
-#
-# Usage:  demo/tools/smoke.sh [BASE_URL] [--mutate]
-#   BASE_URL defaults to http://localhost:8484 (the live demo is
-#   https://demo.cantinarr.com; go through Cloudflare, set a User-Agent).
-#   --mutate also exercises create/approve/deny flows, which leave junk in
-#   the in-memory state: restart the demo afterwards.
+# Usage: demo/tools/smoke.sh [https://demo.cantinarr.com | --fresh | --mutate]
+# No argument means read-only public verification. Local modes build and start
+# their own loopback server. --mutate also runs public probes after the writes.
 #
 # Every check is one line in the table below:
 #   method | path | who | expected status | jq predicate (must print "true")
 # who is admin, user, kid, or none. The jq predicate runs against the body
 # (or `.` = null for a non-JSON body). Keep the table in route-table order so
 # a gap in coverage is easy to spot.
-set -u
-BASE="${1:-http://localhost:8484}"
+set -uo pipefail
+PUBLIC=https://demo.cantinarr.com
+mode="${1:-$PUBLIC}"
+if (( $# > 1 )) || [[ "$mode" != "$PUBLIC" && "$mode" != --fresh && "$mode" != --mutate ]]; then
+  echo "usage: $0 [$PUBLIC | --fresh | --mutate]" >&2
+  exit 2
+fi
 MUTATE=0
-for a in "$@"; do [ "$a" = "--mutate" ] && MUTATE=1; done
 UA="cantinarr-demo-smoke/1"
 pass=0; fail=0; failures=()
-SMOKE_BODY=$(mktemp)
-trap 'rm -f "$SMOKE_BODY"' EXIT
+scratch=$(mktemp -d) || exit 2
+SMOKE_BODY="$scratch/body"
+pid=
+cleanup() {
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -f -- "$scratch/body" "$scratch/server" "$scratch/origin" "$scratch/server.log"
+  rmdir -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+demo_curl() {
+  # -q must come first: curlrc can otherwise enable redirects, proxies, or
+  # alternate destinations. Command-line options below never enable redirects.
+  curl -q --noproxy '*' --max-redirs 0 --connect-timeout 5 --max-time 15 -sS -A "$UA" "$@"
+}
+
+public_probe() {
+  local path="$1" want="$2" predicate="$3" who="${4:-}"
+  local auth=() code
+  if [ -n "$who" ]; then auth=(--basic --user "$who:demo"); fi
+  if code=$(demo_curl "${auth[@]}" -o "$SMOKE_BODY" -w '%{http_code}' "$BASE$path") &&
+    [ "$code" = "$want" ] && jq -e "$predicate" "$SMOKE_BODY" >/dev/null; then
+    pass=$((pass+1))
+  else
+    fail=$((fail+1))
+    failures+=("read-only GET $path [${who:-public}] got ${code:-no response}; expected $want and $predicate")
+  fi
+}
+
+public_checks() {
+  public_probe /api/health 200 '.status=="ok"'
+  public_probe /api/auth/me 401 'has("error")'
+  public_probe /api/auth/me 200 '.username=="admin" and .role=="admin"' admin
+  public_probe /api/auth/me 200 '.username=="user" and .role=="user"' user
+  public_probe /api/config 200 '(.instances|type=="array") and (.version|type=="string") and .metadata_language_tags==true' user
+  public_probe /api/requests 200 'type=="array" and all(.[]; has("status_known"))' user
+  public_probe /api/admin/requests/history 200 '(.requests|type=="array") and (.requesters|type=="array")' admin
+  public_probe /api/admin/requests/history 403 'has("error")' user
+}
+
+report() {
+  echo "passed: $pass  failed: $fail  (base $BASE, mode=$mode)"
+  for f in "${failures[@]}"; do echo "  FAIL $f"; done
+  [ "$fail" = 0 ]
+}
+
+if [ "$mode" = "$PUBLIC" ]; then
+  BASE="$PUBLIC"
+  public_checks
+  report
+  exit $?
+fi
+
+demo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) || exit 2
+# CI and contributors prime the toolchain/module cache separately. The
+# disposable simulator build must never fetch anything itself.
+(cd "$demo_dir" && GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS= go build -o "$scratch/server" .) || exit 2
+: >"$scratch/origin" || exit 2
+"$scratch/server" --smoke-local >"$scratch/origin" 2>"$scratch/server.log" &
+pid=$!
+BASE=
+for _ in {1..100}; do
+  kill -0 "$pid" 2>/dev/null || break
+  if read -r BASE <"$scratch/origin" && [[ "$BASE" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then break; fi
+  sleep 0.1
+done
+if [[ ! "$BASE" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+  cat "$scratch/server.log" >&2
+  exit 2
+fi
+[ "$mode" = --mutate ] && MUTATE=1
+public_checks
 
 login() {
-  curl -sS -A "$UA" -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
+  demo_curl -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
     -d "{\"username\":\"$1\",\"password\":\"demo\",\"device_name\":\"smoke\"}" | jq -r '.access_token // empty'
 }
 ADMIN=$(login admin); USER=$(login user); KID=$(login kid)
@@ -37,10 +112,10 @@ chk() {
   local t; t=$(tok "$who")
   local out code
   if [ -n "$body" ]; then
-    out=$(curl -sS -A "$UA" -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
+    out=$(demo_curl -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
       ${t:+-H "Authorization: Bearer $t"} -H 'Content-Type: application/json' -d "$body")
   else
-    out=$(curl -sS -A "$UA" -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
+    out=$(demo_curl -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
       ${t:+-H "Authorization: Bearer $t"})
   fi
   code="$out"
@@ -62,10 +137,10 @@ chk_key() {
   local method="$1" path="$2" want="$3" pred="$4" key="$5" body="${6:-}"
   local out code
   if [ -n "$body" ]; then
-    out=$(curl -sS -A "$UA" -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
+    out=$(demo_curl -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
       -H "X-Api-Key: $key" -H 'Content-Type: application/json' -d "$body")
   else
-    out=$(curl -sS -A "$UA" -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
+    out=$(demo_curl -o "$SMOKE_BODY" -w '%{http_code}' -X "$method" "$BASE$path" \
       -H "X-Api-Key: $key")
   fi
   code="$out"
@@ -80,12 +155,13 @@ chk_key() {
   fi
 }
 
-R="$BASE"
 # ── infrastructure / auth ────────────────────────────────
 chk GET /static/downloads/moby-dick.png none 200 ''
 chk GET /static/downloads/livery-stable-blues.png none 200 ''
 chk GET /api/health none 200 '.status=="ok"'
 chk GET /api/auth/status none 200 '.needs_setup==false'
+calendar_start=$(date -u -d '60 days ago' +%F)
+calendar_end=$(date -u -d '60 days' +%F)
 chk GET /api/auth/me admin 200 '.username=="admin" and .child==false and (.content_limits==null)'
 chk GET /api/auth/me user 200 '.username=="user" and .child==false'
 chk GET /api/auth/me kid 200 '.child==true and .content_limits.max_movie_rating=="PG" and .content_limits.max_tv_rating=="TV-PG" and .content_limits.rating_region=="US"'
@@ -267,16 +343,16 @@ chk GET /api/instances/radarr-1a2b3c4d/api/v3/tag admin 200 'type=="array" and l
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/tag user 403 ''
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/qualityprofile admin 200 'type=="array" and length>=1 and (all(.[]; has("id") and has("name")))'
 # every library record's profile must be one the fake actually serves (the editor resolves the name from this list)
-PROFILE_IDS=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/qualityprofile" | jq -c '[.[].id]')
+PROFILE_IDS=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/qualityprofile" | jq -c '[.[].id]')
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/movie admin 200 "all(.[]; .qualityProfileId as \$q | ($PROFILE_IDS|index(\$q))!=null)"
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/queue admin 200 '.records|type=="array"'
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/queue kid 200 '(.records|type=="array") and (all(.records[]; .movie.tmdbId!=964 or true))'
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/history user 200 '.records|type=="array"'
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/wanted/missing user 200 '.records|type=="array"'
-chk "GET" "/api/instances/radarr-1a2b3c4d/api/v3/calendar?start=2026-01-01&end=2027-12-31" user 200 'type=="array"'
+chk GET "/api/instances/radarr-1a2b3c4d/api/v3/calendar?start=$calendar_start&end=$calendar_end" user 200 'type=="array"'
 chk GET /api/instances/radarr-1a2b3c4d/api/v3/rootfolder admin 200 'type=="array" and .[0].path=="/movies"'
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/series user 200 'type=="array" and length==7 and (all(.[]; has("imdbId")|not)) and (all(.[]; has("network")))'
-SPROFILE_IDS=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/sonarr-5e6f7a8b/api/v3/qualityprofile" | jq -c '[.[].id]')
+SPROFILE_IDS=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/sonarr-5e6f7a8b/api/v3/qualityprofile" | jq -c '[.[].id]')
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/series admin 200 "all(.[]; .qualityProfileId as \$q | ($SPROFILE_IDS|index(\$q))!=null)"
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/series/5 user 200 '([.seasons[].seasonNumber]|sort)==[1,3]'
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/series kid 200 'type=="array" and length==4'
@@ -287,7 +363,7 @@ chk GET /api/instances/sonarr-5e6f7a8b/api/v3/tag admin 200 'type=="array"'
 chk GET /api/instances/sonarr-5e6f7a8b/api/v3/queue admin 200 '.records|type=="array"'
 chk "GET" "/api/instances/sonarr-5e6f7a8b/api/v3/queue/details?seriesId=2" admin 200 'map(select(.downloadId=="SABnzbd_nzo_demo_reviewed")|.episodeId)|sort==[90002104,90002113]'
 chk "GET" "/api/instances/sonarr-5e6f7a8b/api/v3/manualimport?downloadId=SABnzbd_nzo_demo_reviewed" user 403 ''
-chk "GET" "/api/instances/sonarr-5e6f7a8b/api/v3/calendar?start=2026-01-01&end=2027-12-31" admin 200 'type=="array" and length>0'
+chk GET "/api/instances/sonarr-5e6f7a8b/api/v3/calendar?start=$calendar_start&end=$calendar_end" admin 200 'type=="array" and length>0'
 chk GET /api/instances/chaptarr-9c0d1e2f/api/v1/author user 200 'type=="array"'
 chk GET /api/instances/chaptarr-9c0d1e2f/api/v1/book user 200 'type=="array"'
 chk GET /api/instances/chaptarr-9c0d1e2f/api/v1/rootfolder admin 200 'type=="array"'
@@ -317,7 +393,7 @@ chk "GET" "$L/wanted/cutoff?page=1&pageSize=50" admin 200 '(.records|length)==1'
 # The two calendar fixture dates are relative to process start, so discover
 # their current dates rather than assuming a freshly restarted demo.
 for album_id in 5 9; do
-  album_date=$(curl -fsS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE$L/album/$album_id" | jq -r '.releaseDate[:10]')
+  album_date=$(demo_curl -f -H "Authorization: Bearer $ADMIN" "$BASE$L/album/$album_id" | jq -r '.releaseDate[:10]')
   chk "GET" "$L/calendar?start=$album_date&end=$album_date&includeArtist=true" admin 200 "type==\"array\" and length==1 and .[0].id==$album_id and (.[0].artist|type==\"object\")"
 done
 chk "GET" "$L/track?albumId=1" user 200 'type=="array" and length==10 and (all(.[]; has("trackNumber") and has("hasFile") and has("duration")))'
@@ -362,7 +438,8 @@ chk GET /api/watch-history/tracearr-8e9f0a1b/activity user 403 ''
 # ── notifications / media servers / issues / ai / misc ───
 chk GET /api/notifications/preferences user 200 '.push_enabled==true and .new_music==true and .media_server_access==true and .plex_invite_sent==.media_server_access and .request_auto_approved==false and .content_upgraded==false and .requester_only==false and .server_policy.enabled==true'
 chk GET /api/media-servers user 200 'type=="array"'
-chk "GET" "/api/media-servers/watch?media_type=movie&tmdb_id=961" user 200 'type=="array"'
+chk GET "/api/media-servers/watch?media_type=movie&tmdb_id=961" user 200 'length==1 and .[0].service_type=="jellyfin" and .[0].state=="found" and (.[0].url|startswith("https://jellyfin.demo.example/"))'
+chk GET "/api/media-servers/watch?media_type=tv&tmdb_id=90005" user 200 'length==1 and .[0].service_type=="jellyfin" and .[0].state=="missing" and (.[0]|has("url")|not)'
 chk GET /api/admin/media-servers/accounts admin 200 'type=="array"'
 EMBY_AVAIL=/api/admin/media-availability/emby-5b6a7988
 HOUSEHOLD=/api/admin/users/2/media-availability
@@ -561,7 +638,7 @@ if [ $MUTATE = 1 ]; then
   chk POST /api/admin/issues/1/resolve admin 200 '.status=="resolved" and .resolution=="Marked resolved."' '{"disposition":"resolved"}'
   # key issuance and the session-independent Seerr-compatible transport
   chk POST /api/admin/seerr-api admin 200 '.configured==true and (.api_key|startswith("cantinarr-"))'
-  SEERR_KEY=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/admin/seerr-api" | jq -r '.api_key')
+  SEERR_KEY=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE/api/admin/seerr-api" | jq -r '.api_key')
   chk_key GET /api/v1/status 200 '.version=="demo" and .updateAvailable==false' "$SEERR_KEY"
   chk_key GET /api/v1/request/count 200 '.total>0 and (.movie|type=="number") and (.tv|type=="number")' "$SEERR_KEY"
   chk_key GET "/api/v1/request?take=5&skip=0" 200 '.pageInfo.pageSize==5 and (.results|length)>0 and (all(.results[]; .type=="movie" or .type=="tv"))' "$SEERR_KEY"
@@ -589,7 +666,7 @@ if [ $MUTATE = 1 ]; then
   chk GET "$TV_STATUS" user 200 '([.seasons[]|select(.status=="requested")|.season_number]==[2]) and all(.seasons[]|select(.season_number!=2); .status=="unavailable")'
   chk GET "/api/admin/requests/history?media_type=tv&user_id=2" admin 200 'any(.requests[]; .tmdb_id==90002 and .instance_id=="sonarr-6f7a8b9c" and .decision=="approved" and .original_destination.label=="tv-anthologies" and .effective_destination.label=="tv-archive")'
   # radarr edit round-trip
-  body=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/movie/1" | jq -c '.monitored=false | .tags=[1,2]')
+  body=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE/api/instances/radarr-1a2b3c4d/api/v3/movie/1" | jq -c '.monitored=false | .tags=[1,2]')
   chk PUT /api/instances/radarr-1a2b3c4d/api/v3/movie/1 admin 202 '.monitored==false and (.tags==[1,2])' "$body"
   chk POST /api/instances/radarr-1a2b3c4d/api/v3/command admin 201 '.name=="RefreshMovie"' '{"name":"RefreshMovie","movieIds":[1]}'
   # qBittorrent shape switch and back
@@ -635,7 +712,7 @@ if [ $MUTATE = 1 ]; then
   # music issue
   chk POST /api/issues user 200 '(.issue_id|type=="number")' '{"instance_id":"lidarr-4d5e6f7a","media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000002","category":"bad_copy"}'
   # lidarr manual import completes album 9: import every candidate the fake lists, as the Import Doctor does
-  CANDS=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE$L/manualimport?downloadId=SABnzbd_nzo_demo_music_9" | jq -c '[.[]|{path,artistId:.artist.id,albumId:.album.id,albumReleaseId,trackIds:[.tracks[].id],quality,downloadId}]')
+  CANDS=$(demo_curl -H "Authorization: Bearer $ADMIN" "$BASE$L/manualimport?downloadId=SABnzbd_nzo_demo_music_9" | jq -c '[.[]|{path,artistId:.artist.id,albumId:.album.id,albumReleaseId,trackIds:[.tracks[].id],quality,downloadId}]')
   chk POST $L/command admin 201 '.name=="ManualImport"' "{\"name\":\"ManualImport\",\"files\":$CANDS,\"importMode\":\"move\"}"
   chk GET $L/album/9 admin 200 '.statistics.trackFileCount==8 and .statistics.trackCount==8'
   chk "GET" "$L/queue?page=1&pageSize=50" admin 200 '(.records|length)==1'
@@ -645,9 +722,15 @@ if [ $MUTATE = 1 ]; then
   chk POST /api/requests/6/delivery admin 200 '.delivery[0].state=="cancelled"' '{"action":"cancel"}'
   chk GET "/api/requests/delivery-status?request_id=6&include_live=false" user 200 '.delivery[0].state=="cancelled" and (has("book_format_waits")|not)'
   chk GET /api/admin/requests/waiting admin 200 'all(.[]; .id!=6 and .id!=14)'
+  echo "Rechecking the public read-only probes on the used simulator"
+  chk GET /api/admin/devices admin 200 'type=="array"'
+  devices_before=$(jq -c 'sort_by(.id)' "$SMOKE_BODY")
+  public_checks
+  chk GET /api/admin/devices admin 200 'type=="array"'
+  if [ "$(jq -c 'sort_by(.id)' "$SMOKE_BODY")" != "$devices_before" ]; then
+    fail=$((fail+1))
+    failures+=("read-only probes changed the device inventory or last-seen")
+  fi
 fi
 
-echo
-echo "passed: $pass  failed: $fail  (base $BASE, mutate=$MUTATE)"
-for f in ${failures[@]+"${failures[@]}"}; do echo "  FAIL $f"; done
-[ $fail = 0 ]
+report

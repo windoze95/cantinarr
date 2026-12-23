@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -386,6 +387,9 @@ func msvHandleWatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "tmdb_id or tvdb_id required")
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	reqRoutingMu.Lock()
+	defer reqRoutingMu.Unlock()
 	if tmdbID <= 0 && mediaType == mediaTypeTV {
 		for _, show := range demoShows {
 			if show.TvdbID == tvdbID {
@@ -399,12 +403,9 @@ func msvHandleWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status, _ := requestStatusForTmdb(tmdbID, mediaType)
-	found := status == statusAvailable || status == statusPartial
-
 	out := []map[string]any{}
 	for _, inst := range msvUserServers(u) {
-		if inst.ServiceType == servicePlex {
+		if inst.ServiceType != serviceJellyfin && inst.ServiceType != serviceEmby {
 			continue
 		}
 		address := msvPublicAddress(inst)
@@ -412,7 +413,7 @@ func msvHandleWatch(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		acct := msvAccountFor(u.ID, inst.ID)
-		if acct == nil || acct.Disabled {
+		if acct == nil || acct.Disabled || acct.Pending {
 			continue
 		}
 		entry := map[string]any{
@@ -421,14 +422,24 @@ func msvHandleWatch(w http.ResponseWriter, r *http.Request) {
 			"name":         inst.Name,
 			"state":        "missing",
 		}
-		if found {
-			entry["state"] = "found"
-			entry["url"] = fmt.Sprintf("%s/web/index.html#!/details?id=%s-%d",
-				strings.TrimRight(address, "/"), mediaType, tmdbID)
+		for _, library := range demoVideoLibraries(inst.ServiceType) {
+			if (library.Type == "movies") != (mediaType == mediaTypeMovie) {
+				continue
+			}
+			if cfg := inst.MediaServerConfig; cfg != nil && len(cfg.LibraryIDs) > 0 && !slices.Contains(cfg.LibraryIDs, library.ID) {
+				continue
+			}
+			if slices.ContainsFunc(demoVideoInventory[inst.ID][library.ID], func(item demoVideoItem) bool {
+				return item.tmdbID == tmdbID
+			}) {
+				entry["state"] = "found"
+				entry["url"] = fmt.Sprintf("%s/web/index.html#!/details?id=%s-%d",
+					strings.TrimRight(address, "/"), mediaType, tmdbID)
+				break
+			}
 		}
 		out = append(out, entry)
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, out)
 }
 

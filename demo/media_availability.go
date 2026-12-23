@@ -14,6 +14,20 @@ const demoPlayableShow = 90005 // Tales from the Public Domain
 const demoPlayableMovie = 3085 // His Girl Friday
 const demoEmbyShows = "emby-lib-shows"
 
+// The Watch lookup and the selected-library scan read the same inventory.
+type demoVideoItem struct {
+	tmdbID   int
+	episodes []int // Empty for a movie.
+}
+
+var demoVideoInventory = map[string]map[string][]demoVideoItem{
+	instJellyfin: {"jf-lib-movies": {{tmdbID: 961}}}, // The General
+	instEmby: {
+		"emby-lib-movies": {{tmdbID: demoPlayableMovie}},
+		demoEmbyShows:     {{tmdbID: demoPlayableShow, episodes: []int{90005101, 90005103}}},
+	},
+}
+
 type demoScanConfig struct {
 	Enabled    bool     `json:"enabled"`
 	LibraryIDs []string `json:"library_ids"`
@@ -87,13 +101,9 @@ func demoAvailabilityChanged() {
 
 func demoCompletedScan(inst *DemoInstance, now time.Time) demoScanStatus {
 	count := 0
-	if inst.ID == instEmby {
-		selected := demoScanSelection(inst)
-		if slices.Contains(selected, demoEmbyShows) {
-			count += 2 // S01E01 and S01E03
-		}
-		if slices.Contains(selected, "emby-lib-movies") {
-			count++
+	for _, libraryID := range demoScanSelection(inst) {
+		for _, item := range demoVideoInventory[inst.ID][libraryID] {
+			count += max(1, len(item.episodes))
 		}
 	}
 	return demoScanStatus{InstanceID: inst.ID, State: "idle", Success: &now, Attempt: &now, ItemCount: count}
@@ -280,13 +290,19 @@ func demoCoverage(u *DemoUser, kind string, id int) demoMediaCoverage {
 			if demoScans[inst.ID].Success == nil {
 				out.Known = false
 				state = "unknown"
-			} else if inst.ID == instEmby {
-				switch {
-				case movie && id == demoPlayableMovie:
-					out.Movie, state = true, "available"
-				case !movie && id == demoPlayableShow:
-					out.Episodes[id*1000+101], out.Episodes[id*1000+103] = true, true
-					state = "partial"
+			} else {
+				for _, item := range demoVideoInventory[inst.ID][lib.ID] {
+					if item.tmdbID != id {
+						continue
+					}
+					if movie {
+						out.Movie, state = true, "available"
+					} else {
+						for _, episode := range item.episodes {
+							out.Episodes[episode] = true
+						}
+						state = "partial"
+					}
 				}
 			}
 			out.Sources = append(out.Sources, demoAvailabilitySource{InstanceID: inst.ID, Name: inst.Name,

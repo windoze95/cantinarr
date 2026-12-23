@@ -72,9 +72,13 @@
   .section-heading { display: grid; grid-template-columns: 1fr 1fr; align-items: start; gap: 80px; margin-bottom: 40px; }
   .section-heading h2 { max-width: 12em; font-size: clamp(32px, 4vw, 52px); }
   .section-heading p { color: var(--muted); font-size: 16px; }
-  .capability { display: grid; grid-template-columns: 1fr 1fr; gap: 80px; padding-block: 26px; border-top: 1px solid var(--line); }
-  .capability h3 { font-size: 24px; }
-  .capability p { color: var(--muted); font-size: 16px; }
+  .walkthroughs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+  .walkthrough { padding: clamp(20px, 4vw, 36px); border: 1px solid var(--line); background: var(--surface); }
+  .walkthrough h3 { font-size: clamp(24px, 3vw, 32px); }
+  .walkthrough .role { margin-bottom: 12px; color: var(--gold); font-size: 14px; }
+  .walkthrough ol { margin: 20px 0 0; padding-inline-start: 22px; color: var(--muted); font-size: 16px; }
+  .walkthrough li + li { margin-top: 12px; }
+  .walkthrough strong { color: var(--ink); }
   .more { margin-top: 24px; color: var(--muted); font-size: 14px; }
   .more strong { color: var(--ink); font-weight: 600; }
   .sandbox { display: grid; grid-template-columns: 1fr 1fr; gap: 80px; padding-block: 32px; border-block: 1px solid var(--line); }
@@ -86,7 +90,7 @@
   .footer-license { grid-column: 1/-1; padding-top: 22px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; }
   @media (max-width: 1100px) {
     .nav-links { gap: 20px; }
-    .start-grid, .section-heading, .capability, .sandbox { gap: 40px; }
+    .start-grid, .section-heading, .sandbox { gap: 40px; }
   }
   @media (max-width: 900px) {
     .page-width { width: calc(100% - 48px); }
@@ -96,7 +100,6 @@
     .start-grid { padding-block: 44px 48px; }
     .capabilities { padding-block: 44px; }
     .section-heading { gap: 20px; margin-bottom: 32px; }
-    .capability { grid-template-columns: 1fr; gap: 12px; padding-block: 24px; }
     .sandbox { gap: 16px; }
   }
   @media (max-width: 800px) {
@@ -111,6 +114,7 @@
     .lede { margin-top: 22px; }
     .actions { align-items: flex-start; flex-direction: column; gap: 22px; }
     .connect-note { max-width: 33ch; }
+    .walkthroughs { grid-template-columns: 1fr; gap: 16px; }
     .site-footer { grid-template-columns: 1fr; gap: 28px; }
     .footer-links { justify-content: flex-start; }
     .footer-license { grid-column: 1; }
@@ -228,7 +232,7 @@
       </div>
       <div>
         <h2>Choose an account</h2>
-        <p class="panel-copy">Use the regular sign-in screen to switch between the household and admin views.</p>
+        <p class="panel-copy">These are separate sessions. To switch roles on one device, sign out of the demo and sign back in with the other account. The connect link always opens the household session.</p>
         <dl class="accounts">
           <div class="account"><dt>Household user</dt><dd>Browse and request</dd><dd class="account-name"><code>user</code></dd></div>
           <div class="account"><dt>Administrator</dt><dd>Full setup and management</dd><dd class="account-name"><code>admin</code></dd></div>
@@ -238,18 +242,34 @@
     </section>
     <section class="capabilities" aria-labelledby="capabilities-title">
       <div class="section-heading">
-        <h2 id="capabilities-title">What you can try.</h2>
-        <p>Try requesting media as a household user, then sign in as an admin to manage the server.</p>
+        <h2 id="capabilities-title">Try a walkthrough.</h2>
+        <p>Start with either account. The public demo shares its sample state with other visitors, so a request or repair may already be complete.</p>
       </div>
-      <article class="capability"><h3>Browse and request</h3><p>Browse movies, shows, books, and music, then make requests across all four media types.</p></article>
-      <article class="capability"><h3>Follow a download</h3><p>Watch simulated downloads move in real time, see availability change, and try request allowances and approvals.</p></article>
-      <article class="capability"><h3>Manage your media services</h3><p>Sign in as admin to manage instances, users, access, queues, monitoring, issues, and proposed repairs.</p></article>
-      <article class="capability"><h3>Try media access</h3><p>Create or link simulated Jellyfin, Emby, Plex, and Audiobookshelf access, then choose how Watch and Listen links open.</p></article>
-      <p class="more"><strong>Also here:</strong> advanced search and filters, Chaptarr and Lidarr libraries, Tautulli and Tracearr activity, TV match corrections, Discord alerts, single sign-on settings, and the optional AI assistant.</p>
+      <div class="walkthroughs">
+        <article class="walkthrough">
+          <p class="role">Household user · <code>user</code></p>
+          <h3>Request a season</h3>
+          <ol>
+            <li>In <strong>Discover</strong>, search for <strong>Classic Science Theater</strong>. Select <strong>Sonarr Anime</strong> and request <strong>Season 2</strong> in that library.</li>
+            <li>Choose <strong>Ultra-HD 2160p</strong> and <strong>tv-anthologies</strong>. The request waits for approval.</li>
+            <li>Sign in as <code>admin</code> and approve it in <strong>Settings → Approvals</strong>. Return as <code>user</code> to see the simulated download and availability.</li>
+          </ol>
+        </article>
+        <article class="walkthrough">
+          <p class="role">Administrator · <code>admin</code></p>
+          <h3>Verify a blocked import</h3>
+          <ol>
+            <li>In <strong>Issues → Needs attention</strong>, open <strong>Classic Science Theater</strong>. The issue names two episodes from one download.</li>
+            <li>In <strong>Sonarr → Queue</strong>, select the main <strong>Sonarr</strong> instance. Open the blocked message for <strong>Classic.Science.Theater.S01.Review.Pack-DEMO</strong> and choose <strong>Manual import</strong>.</li>
+            <li>Import only <strong>S01E04</strong>. After <strong>Import verified</strong>, return to the queue and repeat for <strong>S01E13</strong>. The issue closes after both imports are verified.</li>
+          </ol>
+        </article>
+      </div>
+      <p class="more"><strong>Also here:</strong> book narrations, music requests, simulated media access, Tautulli and Tracearr monitoring, and notification setup.</p>
     </section>
     <aside class="sandbox" aria-labelledby="sandbox-title">
       <h2 id="sandbox-title">Explore freely.</h2>
-      <p>All content is public domain or fictional. Every integration is simulated, and nothing here touches a real media server.</p>
+      <p>Sample content is public-domain or fictional. There is no playback, real download, sign-in with an external provider, or notification delivery. Use sample settings rather than real credentials. Changes last until the demo restarts.</p>
     </aside>
   </div>
 </main>

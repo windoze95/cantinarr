@@ -12,14 +12,13 @@ import (
 )
 
 // notifPrefsRow is the flat preferences object (Go push.Prefs JSON tags).
-// Field order matches the real server's serialization, and PUT is a full-row
-// replace, so every key the app can toggle must be here or the toggle
-// silently reverts on reload. The agent_autoapproval_paused and
-// profile_change_pending categories deliberately share the
+// Every key the app can toggle must be here or it silently reverts on reload.
+// PUT preserves newer optional fields omitted by old clients.
+// The agent_autoapproval_paused and profile_change_pending categories share the
 // agent_action_pending preference and never appear in this JSON.
 // media_server_access replaced the old plex_invite_sent spelling when
-// Jellyfin, Emby, and Audiobookshelf joined Plex under one switch; the server
-// emits only the new key, so the demo does too.
+// Jellyfin, Emby, and Audiobookshelf joined Plex under one switch; the demo
+// also emits the old key as a compatibility alias.
 type notifPrefsRow struct {
 	PushEnabled         bool `json:"push_enabled"`
 	RequesterOnly       bool `json:"requester_only"`

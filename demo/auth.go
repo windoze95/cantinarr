@@ -87,16 +87,24 @@ func authLoginHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "username and password required")
 		return
 	}
-	u := userByName(req.Username)
-	// Unknown user, wrong password, and password sign-in disabled are
-	// deliberately indistinguishable. Admins may always use passwords.
-	if u == nil || u.Password != req.Password ||
-		(u.Role != roleAdmin && (!u.PasswordEnabled || !u.HasPassword)) {
+	u := authPasswordUser(req.Username, req.Password)
+	if u == nil {
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 	d := deviceUpsert(u.ID, req.HardwareID, req.DeviceName, req.Platform)
 	writeJSON(w, http.StatusOK, issueSession(u, d))
+}
+
+// Unknown user, wrong password, and password sign-in disabled are deliberately
+// indistinguishable. Admins may always use passwords.
+func authPasswordUser(username, password string) *DemoUser {
+	u := userByName(username)
+	if u == nil || u.Password != password ||
+		(u.Role != roleAdmin && (!u.PasswordEnabled || !u.HasPassword)) {
+		return nil
+	}
+	return u
 }
 
 // POST /api/auth/refresh — public; the refresh token is the credential.

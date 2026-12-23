@@ -1,6 +1,6 @@
 # Cantinarr Demo Server
 
-A self-contained mock backend for public demos and store distribution review. It simulates the full current Cantinarr API with in-memory data — no external services, arr instances, or databases required. All seeded content is public-domain works or fiction invented for the demo.
+A self-contained simulator for public demos and store review. It runs with in-memory fixtures and needs no external services, automation instances, or databases. Seeded works are public-domain or fictional. Integrations, downloads, imports, scans, and AI responses are simulated. The public instance is shared, and changes last until it restarts. Do not enter real credentials.
 
 ## Running
 
@@ -22,8 +22,11 @@ The server starts on **port 8484**.
 |----------|----------|-------|
 | admin    | demo     | admin |
 | user     | demo     | user  |
+| kid      | demo     | kids account with content limits |
 
-There is **no registration endpoint and no invite code** — accounts come from the seeds above or from admin-generated connect links (a third seeded account, `riley`, has a pending invite to demo that flow).
+Use the landing page's **Open in Cantinarr** link on a phone with the app installed, or add the displayed server address manually. The link opens the `user` session. To switch roles on one device, sign out of the demo and sign back in with the other credentials. Use separate devices or client sessions to keep both roles signed in.
+
+There is **no registration endpoint and no invite code**. Accounts come from the seeds or from admin-generated connect links. `riley` has a pending invite and signs in by link only.
 
 A **well-known multi-use connect token** is baked in for reviewers, bound to the `user` account and exempt from single-use redemption:
 
@@ -33,7 +36,7 @@ cantinarr://connect?token=demo00000000000000000000000000000000000000000000000000
 
 ## What's Simulated
 
-Full parity with the current Cantinarr API surface:
+App-facing surfaces supported by the demo. The [contract](contract.md) records wire shapes and deliberate differences from the server:
 
 - **Auth & session** — JWT login, opaque `cnr1.` refresh tokens, connect-link redemption, per-user permissions, device management
 - **Discovery** — trending, popular, top-rated, upcoming, and now-playing rows for movies, Airing This Week / Top Rated / Coming Soon for TV, real paging, full-text search, browse by genre, year range, rating, language, streaming service (per region), keyword, and studio, movie/TV/person details with cast, crew, studios, countries, budget and revenue, release dates by region, and IMDb/TMDB/Trakt link ids, Trakt lists/anticipated/calendar, and the optional 4K cover badge setting
@@ -48,9 +51,9 @@ Full parity with the current Cantinarr API surface:
 - **Request allowances** — per-category rolling limits (movies, TV seasons, eBooks, audiobooks, albums) with live counters and replenishment times, server defaults plus per-user overrides and resets, and a preview that answers "would this fit?" without charging. Admins are exempt; a spent allowance refuses with the app's `request_quota_exceeded` envelope
 - **Downloads by content** — requester-safe All / My Requests views and current-job badges assembled from the same mutable SABnzbd and qBittorrent fixtures as the admin queues, with the server-wide requester scope setting
 - **TV matching and native library navigation** — one bundled correction where a Sonarr series numbers its seasons differently from TMDB, native-season title navigation, the editor that maps them, a Sonarr series search, and the repair that re-sends an already-delivered request to the corrected target
-- **Media-server access** — Jellyfin, Emby, Plex, and Audiobookshelf as instances: create your own account, link one you already have, sign in with Plex, ask where a title can be watched or listened to; admins tag the Users screen, link/unlink, hand access management back ("linked only"), import a server's existing accounts, and assign Audiobookshelf libraries per user
+- **Media-server access** — Jellyfin, Emby, Plex, and Audiobookshelf as instances: create or link a simulated account, try the simulated Plex access flow, and see provider-specific Watch or Listen results. Admins can manage or import accounts and assign Audiobookshelf libraries. The separate household video grant contributes availability without creating a playback account.
 - **Tdarr progress** — read-only active nodes and workers, library selection, and per-library transcode and health counts through the same normalized routes as the real server
-- **Player preferences** — which app a Watch or Listen link opens, per media server and per platform (Infuse on iOS; Audiobookshelf, ShelfPlayer, or TheShelf for audiobooks)
+- **Player preferences** — which app a Watch or Listen link opens, per media server and platform. Watch uses each linked Jellyfin or Emby source's own inventory, even with scanning off. The seeded Jellyfin account can find **The General**; Emby has **His Girl Friday** and two episodes of **Tales from the Public Domain** after an eligible account is linked. Plex has no Watch lookup; Audiobookshelf is Listen only. Links model app behavior without media playback.
 - **Federated sign-in, configured but never federated** — OpenID Connect and Plex sign-in round-trip their admin settings and reflect into the sign-in screen, but every flow endpoint answers one clear refusal: the demo contacts no identity provider. SSO-only is refused outright so the published credentials always work
 - **AI chat** — streaming SSE assistant with tool calls and media results (kid-safe for the kids account), plus AI settings/credentials surfaces, the 41-tool registry, and the Codex and xAI Grok OAuth device flows
 - **Seerr-compatible API** — an administrator-issued `X-Api-Key` and the bounded request, media, user, status, and availability-sync surface used by Maintainerr, Dashbrr, Homepage, and similar integrations
@@ -61,7 +64,7 @@ Full parity with the current Cantinarr API surface:
 ### Try admin review and notifications
 
 1. As `admin`, open **Issues → Needs attention → Classic Science Theater**. The issue names two episodes from one blocked download and has no AI run. In **Sonarr**, select the main **Sonarr** instance and check **Queue** for `Classic.Science.Theater.S01.Review.Pack-DEMO`. Both episode rows share the same download ID.
-2. In **Sonarr → Library → Classic Science Theater → Season 1**, tap **Review import**. Select only **S01E04**, then **Import**. Check for **Import verified**, tap **Done**, and refresh the issue to see **1 of 2** verified. Repeat for **S01E13**. Both episodes now have files, the blocked rows disappear, and the issue moves to **Closed** with a **2 of 2** receipt. Verification uses fresh episode-file IDs and matching import history. Removing a queue row alone does not verify an import.
+2. In **Sonarr → Queue**, open the download's blocked message and choose **Manual import**. Select only **S01E04**, then **Import**. Check for **Import verified**, tap **Done**, and refresh the issue to see **1 of 2** verified. Return to the queue and repeat **Manual import** for **S01E13**. Both episodes now have files, the blocked rows disappear, and the issue moves to **Closed** with a **2 of 2** receipt. Verification uses fresh episode-file IDs and matching import history; the API reports `resolution_kind: arr_state_cleared`. Removing a queue row alone does not verify an import.
 3. For a stalled download, inspect **Radarr → Queue → Metropolis**, then open **Issues → Metropolis** and approve its pending fix. Refresh the queue and history: the stalled row is gone and the simulated replacement has grab and import records. For a manual grab, in **Classic Science Theater → Season 1** open an episode, tap **Interactive Search**, and grab one result. The selected release immediately appears as a completed simulated download waiting to import. The queue's **Process now** action runs the simulated import pass.
 4. Open **Settings → Notifications → Webhooks**. Enter `https://receiver.example.invalid/demo` as the webhook URL, enable **Send notifications to the webhook**, enable **Requested content available**, and set **Grouping time** to **5 minutes**. Tap **Save**, leave the screen, and reopen it. The enabled state, event, and grouping persist; the URL is masked. **Send test message** reports “Simulated test only. No notification was delivered.” Select **Remove webhook** and reopen to verify that the URL is no longer saved. Discord and Telegram offer the same save, test, and remove flow.
 5. As `user`, open **Settings → Notifications → Push Notifications**, enable **Only my requests**, leave the screen, and reopen it. The choice persists on that account. Server destination settings, Monitoring, and import repair are admin-only. As `admin`, **Monitoring** offers **Activity**, **History**, and **Stats** for both seeded providers.
@@ -72,7 +75,7 @@ The focused no-network walkthrough is `cd demo && go test -run '^TestDemoAdminRe
 
 ### Try the household picker
 
-1. As the household requester (`user`), search Discover for **Classic Science Theater**. Open the detail, select **Sonarr Anime**, and request **Season 2**. In the picker, select **Ultra-HD 2160p** and **tv-anthologies**.
+1. As the household requester (`user`), search Discover for **Classic Science Theater**. Open the detail, select **Sonarr Anime**, and request **Season 2** in that library. In the picker, select **Ultra-HD 2160p** and **tv-anthologies**.
 2. As an administrator, open **Settings → Approvals**. Review the request for Sonarr Anime. Keep its folder or select **tv-archive** and approve. The original and effective folders are saved in **Request History**.
 3. Return to the title on Sonarr Anime. Season 2 moves from Pending to Requested, then downloads and becomes Available. Unrelated seasons stay unavailable. Use **The General** on **Radarr 4K** to try the movie picker. Use **Tales from the Public Domain** from the default Sonarr library to try the native numbering example (library Season 3 is catalog Season 2).
 
@@ -86,7 +89,7 @@ The focused no-network walkthrough is `cd demo && go test -run '^TestDemoAdminRe
 4. As `user`, search Discover Music for the artist **John Oestmann** and open **minimal_worlds** (Lidarr album `16`, release group `b0000000-d3a0-4000-8000-000000000016`). Request it, then approve it under **Settings → Approvals** as `admin`. The bundled cover stays on the same album as it moves from Requested to Downloading at about 10 seconds and to Available at about 31 seconds. It then leads **Recently Added** in Music. **minimal_worlds_ii** (`13`) is already owned.
 5. As `admin`, open **Settings → Approvals → Saved Requests** and view progress for **The Lantern Sessions** (`#14`, Lidarr album `99`). Tap **Try again** to deliver that album, or **Cancel request** to withdraw it before delivery. The household requester has the same choices on the album page. **The Lighthouse at Wintermere** (`#6`) is already waiting for its ebook's author import, so its progress panel offers only **Cancel request**. Refresh Saved Requests after either action: a delivered or withdrawn request leaves the waiting list.
 
-The narrators and recordings are fictional, and all imports are in memory. The smoke script checks the saved screens by default; `--mutate` adds the approval and import walkthrough on a disposable local demo.
+The narrators and recordings are fictional, and all imports are in memory. Shared-book subscribers can read saved status for their own formats. The demo does not support **leave your own subscription** for non-owner subscribers, which the main server supports. Owner withdrawal and admin cancellation are simulated.
 
 ### Try playable availability and episode requests
 
@@ -143,8 +146,11 @@ French metadata shows **Contes du domaine public** and **La Dame du vendredi** i
 | `tdarr.go` | Normalized read-only Tdarr activity, libraries, and statistics |
 | `mediafiles.go` | Media-file coverage, tickets, ticketed downloads |
 | `notifications.go` | Push tokens + notification preferences |
+| `push_registration.go` | Per-device transport choices and simulated UnifiedPush binding maintenance |
 | `sso.go` | OpenID Connect and Plex sign-in: admin configuration, linked identities, and the refusals every flow endpoint answers |
-| `adminsettings.go` | Outbound proxy, Discord request alerts, master push-notification policy |
+| `adminsettings.go`, `notification_destinations.go` | Outbound proxy, Discord/Telegram/webhook setup and tests, and server push policy |
+| `ai_model_fallback.go` | Local model snapshots and the simulated unavailable-model fallback |
+| `sonarr_recovery.go`, `stalled_repair.go` | Queue evidence, simulated import and replacement outcomes, and issue closure |
 | `discord_preferences.go` | Personal Discord mention preferences and simulated delivery |
 | `requestquotas.go` | Request allowances: defaults, per-user overrides, live counters, preview, reset |
 | `tvmatches.go` | TV matching corrections, the Sonarr series search behind the editor, and request repairs |
@@ -168,19 +174,32 @@ French metadata shows **Contes du domaine public** and **La Dame du vendredi** i
 | `data_music_public_domain.go` | Four real CC0 releases with original covers, track titles, and durations; provenance in `assets/music/` |
 | `data_misc.go` | Genres and Trakt list fixtures |
 | `assets/` | `go:embed` — sample download file, landing HTML, Cantinarr branding and Schibsted font, and the CC0 music catalog and covers. The font's OFL notice is in `assets/fonts/` |
-| `tools/smoke.sh` | Read-mostly parity smoke test (hundreds of checks; `--mutate` adds the state-changing flows). Run it against a local or the live demo |
+| `tools/smoke.sh` | Read-only public role checks and disposable local fixture and mutation checks |
 
-## Branch Workflow
+## Smoke checks
 
-This code lives on the `demo` branch. To pull in the latest changes from `main`:
+`tools/smoke.sh` accepts only the exact public origin, `--fresh`, or `--mutate`. With no argument it runs the read-only public checks; the same mode accepts `https://demo.cantinarr.com` explicitly. It verifies health, both published roles, requester config and requests, and admin-only history. It uses GETs only, creates no device or session, and does not follow redirects or use a proxy. It does not require untouched seed settings, grants, or request history. Both published accounts must still be able to sign in with their published roles.
+
+For local checks on Linux, use a disposable network namespace and prime the Go module cache before isolating it. Both local modes build and own a new simulator on an OS-selected loopback port, and stop it on exit. They accept no target URL. `--fresh` checks the seeded fixtures (including real demo login and validation); `--mutate` adds the approval, delivery, repair-related and settings flows, then repeats the public read checks against that used instance.
 
 ```bash
-git checkout demo
-git merge main
-git push origin demo
+unshare -Urn sh -ec 'ip link set lo up; demo/tools/smoke.sh --mutate'
 ```
 
-Do not merge `demo` into `main` — demo-specific code should stay on this branch.
+## Release runbook
+
+Repeat this for every demo release:
+
+1. Start a feature branch from the current protected `demo` tip. Record the intended `main` commit, merge it into the feature branch, and keep the shared tree identical to that `main` commit. Put demo-specific changes in `demo/` and `.github/workflows/demo-ci.yml`. Verify the shared tree before review:
+
+   ```bash
+   git merge --no-edit "$MAIN_SHA"
+   git diff --exit-code "$MAIN_SHA" HEAD -- . ':(exclude)demo/**' ':(exclude).github/workflows/demo-ci.yml'
+   ```
+
+2. Open a PR targeting `demo`. Keep branch protections in place: require review and the **Demo** check from **Demo CI**, keep the PR up to date with `demo`, and do not bypass checks or push directly to `demo`. Check the exact reviewed PR head and its tested merge result. Demo CI runs on every PR to `demo` and every push to `demo`, including main-only refreshes. A maintainer uses **Create a merge commit** so the imported `main` ancestry is preserved on the next refresh. Demo commits do not flow back into `main`.
+3. Wait for post-merge Demo CI on the exact landed `demo` SHA. Recheck the shared-tree comparison on that SHA, then build the client and simulator from a clean detached worktree at that commit. For a local web client check, use the SDK in `app/.flutter-version`, run `flutter pub get --enforce-lockfile` and `flutter build web --release --no-pub` from `app/`, and verify the [landing and role walkthroughs](#try-admin-review-and-notifications) against a fresh isolated simulator. Verify the server address and mobile connect link on narrow and wide screens. The existing demo host serves the simulator and its embedded landing page; the web build verifies the matching app.
+4. Update the existing host using the [checksum and rollback procedure](#update-an-existing-demo). Record the landed SHA, toolchain versions, binary checksum, and both-role read-only verification result together.
 
 ## Cloud Deployment (DigitalOcean)
 
@@ -362,18 +381,7 @@ rm cantinarr-demo
 ### Verify
 
 ```bash
-# Health check via HTTPS
-curl -s https://demo.cantinarr.com/api/health
-
-# Auth test. The token field is access_token, NOT token — a script keyed on
-# "token" silently reads "" and every later call runs unauthenticated, which
-# looks like an empty or broken server rather than a bad script.
-curl -s -X POST https://demo.cantinarr.com/api/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"demo"}'
-
-# Full parity smoke test (read-only; add --mutate locally, then restart the
-# demo to drop the junk it leaves in memory)
+# Public health and both-role verification (read-only).
 demo/tools/smoke.sh https://demo.cantinarr.com
 
 # Confirm direct IP access is blocked (substitute the droplet's own address —
@@ -382,7 +390,7 @@ curl --max-time 5 http://<droplet-ip>:8484/api/health  # should timeout
 
 # After Cloudflare Authenticated Origin Pulls is enabled and nginx uses
 # ssl_verify_client on, direct-origin HTTPS must reject a client certificate-
-# free request. This protection is pending on the current demo host.
+# free request.
 curl -sk --noproxy '*' --max-time 5 \
   --resolve 'demo.cantinarr.com:443:<droplet-ip>' \
   https://demo.cantinarr.com/api/health  # expect nginx's missing-client-cert error
@@ -393,42 +401,72 @@ as a deploy timestamp — check the binary's mtime on the droplet instead.
 
 ### Update an existing demo
 
-Build from the committed `demo` branch worktree. Set `DEMO_SSH` to the
-authorized SSH destination; keep that address and any credentials out of the
-repository. The binary checksum ties the staged and running files to this
-build.
+Use a clean, detached worktree at the exact landed `demo` SHA with successful
+post-merge checks. Set `LANDED_SHA` to that full commit ID and `DEMO_SSH` to the
+authorized SSH destination. Keep credentials out of the repository. Run the
+following in Bash from the worktree root after the client and local smoke
+checks. The existing host's service, proxy, certificates, and DNS stay in place.
 
 ```bash
-cd demo
+set -euo pipefail
+test "$(git rev-parse HEAD)" = "$LANDED_SHA"
 test -z "$(git status --porcelain)"
-git rev-parse HEAD
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -o cantinarr-demo .
-expected_sha=$(shasum -a 256 cantinarr-demo | awk '{print $1}')
-scp cantinarr-demo "$DEMO_SSH:/tmp/cantinarr-demo.next"
-staged_sha=$(ssh "$DEMO_SSH" 'sha256sum /tmp/cantinarr-demo.next' | awk '{print $1}')
+go version
+build_dir=$(mktemp -d)
+(cd demo && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+  go build -trimpath -buildvcs=false -o "$build_dir/cantinarr-demo" .)
+expected_sha=$(sha256sum "$build_dir/cantinarr-demo" | awk '{print $1}')
+printf '%s  %s\n' "$LANDED_SHA" "$expected_sha"
+
+stage=$(ssh "$DEMO_SSH" 'mktemp /tmp/cantinarr-demo.XXXXXXXX')
+scp "$build_dir/cantinarr-demo" "$DEMO_SSH:$stage"
+staged_sha=$(ssh "$DEMO_SSH" "sha256sum '$stage'" | awk '{print $1}')
 test "$staged_sha" = "$expected_sha"
 
-ssh "$DEMO_SSH" <<'REMOTE'
+running_checksum() {
+  ssh "$DEMO_SSH" 'pid=$(systemctl show -p MainPID --value cantinarr-demo); sudo sha256sum "/proc/$pid/exe"' | awk '{print $1}'
+}
+previous_sha=$(running_checksum)
+installed_sha=$(ssh "$DEMO_SSH" 'sha256sum /usr/local/bin/cantinarr-demo' | awk '{print $1}')
+test "$previous_sha" = "$installed_sha"
+printf 'Previous running SHA-256: %s\n' "$previous_sha"
+ssh "$DEMO_SSH" "sh -es -- '$stage'" <<'REMOTE'
 set -e
 sudo cp -p /usr/local/bin/cantinarr-demo /usr/local/bin/cantinarr-demo.previous
-sudo install -m 755 /tmp/cantinarr-demo.next /usr/local/bin/cantinarr-demo
+sudo install -m 755 "$1" /usr/local/bin/cantinarr-demo.next
+sudo mv -f /usr/local/bin/cantinarr-demo.next /usr/local/bin/cantinarr-demo
 sudo systemctl restart cantinarr-demo
 sudo systemctl is-active --quiet cantinarr-demo
 REMOTE
 
-running_sha=$(ssh "$DEMO_SSH" 'sha256sum /usr/local/bin/cantinarr-demo' | awk '{print $1}')
+running_sha=$(running_checksum)
 test "$running_sha" = "$expected_sha"
-curl -fsS https://demo.cantinarr.com/api/health
-./tools/smoke.sh https://demo.cantinarr.com
+demo/tools/smoke.sh https://demo.cantinarr.com
+ssh "$DEMO_SSH" "rm -f -- '$stage'"
 ```
 
-If the service or smoke check fails, restore the saved binary, restart, and
-run the public smoke check again:
+If a check fails after replacing the binary, restore the saved binary, verify
+the running checksum equals the recorded pre-release checksum, and repeat the
+public checks. Reuse `DEMO_SSH` and the recorded `previous_sha`. Keep the staged
+artifact until the failure is understood.
 
 ```bash
-ssh "$DEMO_SSH" 'sudo install -m 755 /usr/local/bin/cantinarr-demo.previous /usr/local/bin/cantinarr-demo && sudo systemctl restart cantinarr-demo'
-./tools/smoke.sh https://demo.cantinarr.com
+set -euo pipefail
+backup_sha=$(ssh "$DEMO_SSH" 'sha256sum /usr/local/bin/cantinarr-demo.previous' | awk '{print $1}')
+test "$backup_sha" = "$previous_sha"
+ssh "$DEMO_SSH" 'set -e
+  sudo install -m 755 /usr/local/bin/cantinarr-demo.previous /usr/local/bin/cantinarr-demo.next
+  sudo mv -f /usr/local/bin/cantinarr-demo.next /usr/local/bin/cantinarr-demo
+  sudo systemctl restart cantinarr-demo
+  sudo systemctl is-active --quiet cantinarr-demo'
+restored_sha=$(ssh "$DEMO_SSH" 'pid=$(systemctl show -p MainPID --value cantinarr-demo); sudo sha256sum "/proc/$pid/exe"' | awk '{print $1}')
+test "$restored_sha" = "$previous_sha"
+demo/tools/smoke.sh https://demo.cantinarr.com
 ```
+
+If the restored binary predates the read-only role probes, verify
+`GET /api/health` and record that role verification is unavailable on that
+build. Do not substitute login on the public instance during rollback.
 
 ### Tear Down
 
@@ -440,6 +478,6 @@ Update the Cloudflare DNS A record when you create a new droplet with a differen
 
 ## Branding
 
-The landing page and bundled browser app use round 4 Play Sun artwork by Julian Poidevin. The landing page uses the transparent `deliverables/play-sun/svg/lockup-horizontal-dark.svg` from `julian-poidevin/cantinarr-logo` at commit `010eebb`, with the outlined title-case lettering and sun-yellow i-dot. The SVG is embedded locally as `assets/lockup.svg`; bump its URL version when replacing it so browsers fetch the new artwork. The logo repository is not needed at runtime. Keep this export aligned with the main application’s transparent web assets in `branding/` when updating the demo.
+The landing page uses round 4 Play Sun artwork by Julian Poidevin: the transparent `deliverables/play-sun/svg/lockup-horizontal-dark.svg` from `julian-poidevin/cantinarr-logo` at commit `010eebb`, with the outlined title-case lettering and sun-yellow i-dot. The SVG is embedded locally as `assets/lockup.svg`; bump its URL version when replacing it so browsers fetch the new artwork. The logo repository is not needed at runtime. Keep this export aligned with the main application’s transparent web assets in `branding/` when updating the demo.
 
 The favicon keeps the small-size Play Sun geometry from the main application’s `branding/play-sun-small.svg`, with its charcoal tile omitted. Its transparent 48 × 48 PNG is embedded as `assets/favicon.png`. Regenerate it through the main application’s branding exporter, copy the resulting favicon here, and bump the landing page URL version when replacing it.

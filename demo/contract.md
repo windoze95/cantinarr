@@ -1,24 +1,14 @@
-# Demo Server — Stage A Shared Contract (FROZEN)
+# Demo server contract
 
-Every identifier, constant, and seed value in this document is frozen. Domain
-implementers reference ONLY identifiers listed here plus identifiers they
-define themselves; prefix your own package-level names with a domain-distinct
-prefix (e.g. `disc…`, `arrR…`, `bookQ…`) so parallel files never collide. If a
-shared type lacks a field you need, add a domain-local supplementary map keyed
-by the entity id in your own file — do NOT edit `types.go`, `state.go`,
-`ws.go`, `auth.go`, or `main.go`.
-
-The 2026-09-04 and 2026-09-15 parity refreshes were integrated passes rather
-than parallel Stage B builds, so they edited the frozen files where this
-document says so (§2 constants, §3 seeds, §4 the `child` decoration, §5 the
-register list). The no-edit rule stands for any future parallel build.
+This inventory describes the integrated demo. `buildRouter` in `main.go`
+and the domain registrars own the exact methods and paths. Keep shared types,
+wire shapes, and seeds in sync with this reference when updating the demo.
 
 Package facts: single package `main`, module `github.com/windoze95/cantinarr-demo`,
 go 1.25, port **8484** (`DEMO_PORT` overrides it for side-by-side local runs;
 the deployed demo never sets it), chi v5 router. Allowed deps: chi v5, go-chi/cors,
 golang-jwt/jwt/v5, gorilla/websocket, google/uuid, stdlib (incl. `embed`,
-`image/png`). No new modules. Files will not compile alone until all siblings
-land — still run `gofmt -l` on your files (must be clean) and eyeball imports.
+`image/png`). No new modules.
 
 ---
 
@@ -34,7 +24,9 @@ land — still run `gofmt -l` on your files (must be clean) and eyeball imports.
   documented (the app displays them verbatim).
 - Field casing exactly as specced: Cantinarr API = snake_case; fake arr APIs
   (radarr/sonarr/chaptarr proxies) = camelCase.
-- Never return secrets or credential values — presence booleans only.
+- Saved upstream credentials are write-only; responses expose presence
+  booleans. Demo-issued session and connect credentials, the admin-only Seerr
+  key, and simulated flow codes are returned by their own API contracts.
 - All seeded content must be public-domain works or fiction invented for the
   demo.
 
@@ -60,14 +52,14 @@ Service types: `serviceRadarr` `serviceSonarr` `serviceChaptarr` `serviceLidarr`
 `serviceTdarr` `serviceJellyfin` `serviceEmby` `servicePlex`
 `serviceAudiobookshelf`
 (exact strings, lowercase). Media types describe media, service types describe
-services — never conflate. Lidarr follows the Chaptarr rule (never a global
-default; the per-user pin IS the grant). The watch-history providers are
+services — never conflate. Chaptarr and Lidarr have no global default; a
+per-user pin chooses among explicit assignments. The watch-history providers are
 `watchHistoryTypes()` (tautulli, tracearr; `isWatchHistoryType(st)`): admin
 surfaces with a global default, never granted per user.
 
 Media servers (`jellyfin`, `emby`, `plex`, `audiobookshelf`) are the types
-Cantinarr manages user ACCESS on, never library routing. They follow the Chaptarr rule: **never a
-global default, granted per user, invisible to arr routing.** Helpers in
+Cantinarr manages user access on, outside arr routing. These instances have no
+global default. Helpers in
 types.go: `mediaServerTypes()`, `isMediaServerType(st)`,
 `mediaServerKindFor(st)` (→ `mediaServerKindAccount` for
 Jellyfin/Emby/Audiobookshelf, `mediaServerKindInvite` for Plex), and
@@ -86,7 +78,8 @@ WS event name constants: `evtDownloadProgress` `evtRequestStatusChanged`
 `evtRequestDecision` `evtIssueCreated` `evtIssueUpdated`
 `evtAgentActionPending` `evtAgentActionDecided` `evtAgentAutoapprovalPaused`
 `evtRemediationAutodispatchDisabled` `evtPlexAccessRequest` `evtPlexInviteSent`
-`evtRequestQuotaChanged`.
+`evtRequestQuotaChanged`. `media_availability_changed` refreshes the
+affected availability and follow views.
 
 Auth/session constants (state.go): `demoJWTSecret` = `"demo-jwt-secret-cantinarr"`,
 `demoConnectTokenStr` = `"demo0000000000000000000000000000000000000000000000000000connect1"`
@@ -185,7 +178,7 @@ type DemoUser struct {
     ID int; Username, Role, Password string        // Password plaintext, never serialized
     PlexEmail string; PlexInvitedAt *time.Time; CreatedAt time.Time
     AISharedEnabled, HasPendingInvite, PasswordEnabled, PasskeyEnabled, HasPassword bool
-    DefaultInstances map[string]string             // service_type -> instance id (pin / chaptarr grant)
+    DefaultInstances map[string]string             // service_type -> preferred granted instance id
     InstanceGrants map[string][]string             // service_type -> instance ids (ADDITIVE access grants)
     RequireApproval *bool                          // nil = inherit global; &bool = per-user override
 }
@@ -210,7 +203,7 @@ type DemoInstance struct {
 | `withUser(id, fn func(*DemoUser)) bool` | Mutate user fields under the state lock (role, flags, DefaultInstances, RequireApproval, PlexInvitedAt…); false when absent |
 | `setUserPassword(id, pw) bool` | Store password, `HasPassword=true` |
 | `setUserPlexEmail(id, email) (changed, ok bool)` | Store email; a CHANGE clears `PlexInvitedAt` |
-| `permissionsFor(role) []string` | Exact sorted permission lists (admin 19, user 6 — see below); unknown role → `[]` |
+| `permissionsFor(role) []string` | Exact sorted permission lists (admin 20, user 7; see below); unknown role → `[]` |
 | `userSummaryJSON(u) map[string]any` | One `GET /api/admin/users` element: id, username, role, permissions, created_at, device_count, has_password, password_enabled, passkey_enabled, `ai_shared_enabled`, `has_pending_invite`, plex_email, `child` always present; `plex_invited_at` only when set (`cpDecorateUserJSON`) |
 | `userAuthJSON(u) map[string]any` | TokenResponse `user` object: id, username, role, permissions, password_enabled, passkey_enabled, plex_email, created_at, `child` (+ plex_invited_at only when set; `content_limits` only for a child). `GET /api/auth/me` additionally carries an explicit `content_limits: null` for a non-child |
 | `deviceUpsert(userID, hardwareID, name, platform) *DemoDevice` | Reuse the user's device matching non-empty hardwareID, else new UUID device + fresh stable refresh token; empty name → `"Unknown Device"` |
@@ -226,11 +219,11 @@ type DemoInstance struct {
 | `instanceByID(string) *DemoInstance` | Lookup or nil |
 | `allInstances() []*DemoInstance` | Stable seed order (radarr, sonarr, chaptarr, sabnzbd, tautulli, then created) |
 | `withInstance(id, fn func(*DemoInstance)) bool` | Mutate instance fields under the state lock |
-| `visibleInstances(u) []*DemoInstance` | Admin: all. User: every access-granted instance PLUS their effective default, across `grantableServiceTypes()`, in registry order. Grants are additive, so a user's list can hold several instances of a type — renderers mark `is_default` with `effectiveInstanceIDFor`, never blanket-true |
-| `grantableServiceTypes() []string` | radarr, sonarr, chaptarr, lidarr, jellyfin, emby, plex |
-| `effectiveInstanceFor(u, serviceType) *DemoInstance` · `effectiveInstanceIDFor(u, st) string` | Per-user pin → for chaptarr, lidarr, AND every media-server type the first grant with **no** global fallback → otherwise global default → first of type. **A pin is never media-server eligibility** (mirrors the server's `grantedMediaServers`); chaptarr and lidarr are the opposite — their pin IS the grant |
-| `grantedInstanceIDs(u, st) []string` | Explicit grants, plus the pin for every type EXCEPT the media servers; registry order; never nil |
-| `visibleInstanceIDs(u, st) []string` | `grantedInstanceIDs` ∪ the effective default; never nil |
+| `visibleInstances(u) []*DemoInstance` | Admin navigation: all. Requester: explicit assignments. Config advertises `assigned` and `request_default` separately, including for administrators. |
+| `grantableServiceTypes() []string` | radarr, sonarr, chaptarr, lidarr, jellyfin, emby, plex, audiobookshelf |
+| `effectiveInstanceFor(u, serviceType) *DemoInstance` · `effectiveInstanceIDFor(u, st) string` | Among explicit grants: valid per-user pin, then the granted global default, then first grant. No grant means no personal destination. |
+| `grantedInstanceIDs(u, st) []string` | Live explicit grants of that service type; never nil. |
+| `visibleInstanceIDs(u, st) []string` | Same explicit assignment set; never nil. |
 | `userCanSeeInstance(u, id) bool` | Admin: any live instance. User: the instance is in their visible set for its type |
 | `userInstanceGrants(u) map[string][]string` | Copy of the grant map, empty types omitted; never nil |
 | `setUserInstanceGrants(userID, grants) bool` | Replaces exactly the listed service types; `[]` clears one |
@@ -261,6 +254,10 @@ state accessors from `init()` (cross-file init order is not guaranteed).
   revocation, puts the `*DemoUser` in the request context. Errors (all JSON):
   401 `missing authorization header` / `invalid authorization format` /
   `invalid or expired token`.
+- Public smoke can use the published demo credentials with Basic auth for
+  exactly four query-free GETs: `/api/auth/me`, `/api/config`, `/api/requests`,
+  and `/api/admin/requests/history` (admin only). No session, refresh token,
+  device, or last-seen write is involved. The app keeps its regular login.
 - `requireAdmin` — 403 `{"error":"permission denied"}` for non-admins. Mount
   after requireAuth: `r.With(requireAdmin).Get(...)` or a `r.Route` group with
   `r.Use(requireAdmin)`.
@@ -297,12 +294,19 @@ alias for both provider types), `registerMediaFiles` (public — see rule 1),
 `registerSSO`, `registerAdminSettings`, `registerMediaApps`,
 `registerRequestQuotas`, `registerDelivery`, `registerTVMatches`,
 `registerBookDiscovery`, `registerHardcover`, `registerMusicDiscovery`,
-`registerDownloadActivity`, `registerTdarr`, `registerSeerrAdmin`.
+`registerTdarr`, `registerSeerrAdmin`. `registerDownloads` mounts
+`registerDownloadActivity`; `main.go` mounts `POST /metadata/presentation`
+directly inside the authenticated group.
 Two more mount on the PUBLIC `/api` router beside `registerAuth`:
 `registerSSOPublic` (the unauthenticated OIDC/Plex flow halves) and
 `registerArrWebhooks` (`POST /webhooks/arr/{id}` — Basic auth from an arr,
 never a session), while `registerSeerrCompat` uses only its own `X-Api-Key`.
-Stage A provides `registerAuth` + `registerWS`. (`registerPlex` is gone: the
+`GET /health` is public. `PUT /devices/push-registration/subscription`,
+`POST /devices/push-registration/confirm`, and
+`DELETE /devices/push-registration/binding` use a device binding capability
+(`Authorization: Push …`); the authenticated app's transport choice is
+`GET|PUT|DELETE /devices/push-registration`.
+The public router also provides `registerAuth` and `registerWS`. (`registerPlex` is gone: the
 real server deleted the `/api/admin/plex/*` console when Plex became an
 instance, and `plex.go` is now only the shared PIN simulation.)
 `registerInstances` also owns the proxy dispatcher `/instances/{instanceID}/*`
@@ -316,6 +320,12 @@ define it.
 
 ### Playable coverage and metadata presentation
 
+- `/api/config` advertises `media_library_availability`,
+  `media_user_import_explicit_linking`, `media_account_management`,
+  `metadata_language_tags`, `instance_assignments`, `tv_library_navigation`,
+  and `radarr_request_destinations`/`sonarr_request_destinations` as supported.
+  Capabilities describe the surface; grants govern the current user's access.
+  `apple_tv_remote` and `initial_instance_setup` are false in the demo.
 - `media_server_config.availability_scan` contains `enabled` and an explicit
   list of video `library_ids`. `/api/admin/media-availability/{instanceID}/`
   serves `libraries`, `status`, and POST `scan`. Only selected libraries can
@@ -329,6 +339,14 @@ define it.
   separate. Only authorized, currently selected libraries may contribute a
   `household` or `linked_account` source. An eligible unscanned source is
   unknown. Scan, grant, and follow changes emit `media_availability_changed`.
+- `GET /api/media-servers/watch` returns a bare array of eligible Jellyfin
+  and Emby sources. A current instance grant, enabled linked account, and
+  public address are required. Each source reads its own accessible video
+  inventory independently of scan selection, other sources, and arr status.
+  A checked source gives `state: "missing"` or `state: "found"`; only `found`
+  has `url`. `[]` means there was no eligible lookup, including content
+  filtered by policy. Household grants add no login. Plex is not queried,
+  and Audiobookshelf remains on `GET /api/media-servers/listen`.
 - `POST /api/requests/preview` and create share movie/TV validation.
   `request_scope` records missing and initially satisfied catalog episodes
   for the approval queue and saved history. Approval rechecks the pinned
@@ -342,6 +360,19 @@ define it.
   native references. `metadata_language=fr` (including regional French tags)
   selects the seeded translation when available. Missing translations keep
   authorized source text; authorization failures return no batch metadata.
+
+### Other app-facing route shapes
+
+| Surface | Contract |
+|---|---|
+| `GET /api/requests`, `GET /api/admin/requests`, `GET /api/admin/requests/waiting` | Bare arrays. Waiting delivery is separate from the approval queue. |
+| `GET /api/admin/requests/history` | Object with `requests` and `requesters` arrays and optional `next_before`. Saved decisions and effective destinations, independent of live availability. |
+| `GET /api/requests/delivery-status`, `POST /api/requests/{id}/delivery`, `GET /api/requests/music-saved` | Saved delivery receipts, owner/admin actions, and the saved music collection. Subscribers have a format-scoped read only. |
+| `/api/admin/{discord,telegram,webhook}-notifications` | GET/PUT/DELETE settings, POST `/test`; successful test responses say simulated. Push relay and real destination delivery are unavailable. |
+| `/api/notifications/preferences` (GET and PUT) | Flat preference booleans plus read-only `server_policy` and the `plex_invite_sent` compatibility alias for `media_server_access`. PUT replaces legacy category values and preserves newer optional values omitted by older clients. |
+| `/api/ai/{codex,grok}/*` and `/api/admin/ai/{codex,grok}/*` | Local status and simulated device flows; `/api/ai/chat` returns SSE with local replies and model fallback fixtures. |
+| `/api/instances/{instanceID}/hardcover` and its `/device/*` and `/apply` routes | Admin per-Chaptarr connection settings, simulated device sign-in and sharing; requester trending and cover reads under `/api/discover/books`. Retired Open Library routes return `410` with `code: "catalog_retired"`. |
+| `/api/admin/issues/{id}/*` and Sonarr queue/command reads | Recovery uses tracked download, episode-file, and matching import-history evidence. Verified ordinary and reviewed imports close with `resolution_kind: "arr_state_cleared"`. Removing queue rows alone cannot verify the import. |
 
 `demoServerURL` (main.go) is the advertised base URL from `DEMO_SERVER_URL`
 (default `http://localhost:<listen port>`). `demoListenPort()` is `DEMO_PORT`
@@ -562,7 +593,7 @@ snake_case vs arr camelCase).
 - Middleware/handler errors all standardize on `application/json`.
 - Trakt lists endpoint serves FLAT list objects (what the app parses), not the
   nested relay shape.
-- Issue `media_type` only `movie|tv|book`; `AgentStep.kind` and run
+- Issue `media_type` is `movie|tv|book|music`; `AgentStep.kind` and run
   `stop_reason` use the server enums.
 - external-settings-changes detail returns the BARE change object.
 - media-files feature ENABLED (coverage always answers 200).
@@ -591,7 +622,9 @@ snake_case vs arr camelCase).
   no server (`server: ""`, `server_type: "plex"`), Tracearr names three.
 - Setup checklist: 15 items; the `tautulli` key is kept (stored skips survive)
   but reads "Monitoring (Tautulli or Tracearr)"; skips live in `cfgSkipped`.
-- Notification preferences are the real 13-key row; PUT is a full-row replace.
+- Library calendars with live fixtures use process-relative dates. For tests,
+  use a window around UTC today or read the seeded album's `releaseDate`.
+  Historical film releases and catalog seasons retain their catalog dates.
 - Kids accounts: see §7 D10. The kid's certifications for the real films are
   chosen for a visible split (7 of 18 films and 4 of 7 shows survive the
   seeded policy); GB values follow TMDB where TMDB has them.
@@ -610,6 +643,8 @@ snake_case vs arr camelCase).
   saved-only read. Admins may inspect it; non-admins need ownership or a
   subscribed book format and a current grant. A book waiter sees only their
   subscribed formats and has no delivery actions, by title or request ID.
+  The main server lets a non-owner subscriber leave their own subscription;
+  that action is not simulated here.
 - `POST /api/requests/{id}/delivery` lets owners and admins retry eligible
   pending delivery in the requester's pinned library, or cancel pending intent
   without contacting that library. On a shared book, an owner's withdrawal
@@ -639,7 +674,7 @@ emit trakt.tv-hosted URLs); timestamps are Go `time.Time` → RFC3339.
 
 ---
 
-## 12. Deliberate divergences from the real server (2026-09-15)
+## 10. Deliberate divergences from the real server
 
 These are choices, not gaps. Each one is the honest answer for a server that
 contacts nothing.
@@ -659,7 +694,7 @@ contacts nothing.
   rather than claiming a message somebody could go looking for.
 - **The Trakt image relay is absent on purpose.** The demo's Trakt rows carry
   TMDB-hosted image paths (`trakt.go`), so `/api/trakt/images/{host}/*` is
-  never called. It is the one real-server route with no demo counterpart.
+  needed by these fixtures.
 - **Trending book covers reach web clients only.** `image_url` names
   `assets.hardcover.app`, which the web client rewrites to the same-origin
   relay this server answers with generated PNGs — the layering the real relay

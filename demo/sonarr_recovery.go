@@ -226,7 +226,7 @@ func arrSResolveWaitingImport() {
 		return
 	}
 	now := time.Now().UTC()
-	issue.Status, issue.ResolutionKind = "resolved", "self_cleared"
+	issue.Status, issue.ResolutionKind = "resolved", "arr_state_cleared"
 	issue.UpdatedAt, issue.ClosedAt = now, &now
 	issue.Read = issSettings.MarkResolvedAsRead
 	issue.Resolution = "The simulated import pass added the episode file and recorded the import in Sonarr history."
@@ -247,7 +247,7 @@ func arrSUpdateReviewedIssue(verified int) {
 	issue.UpdatedAt = now
 	issue.Resolution = message
 	if verified == len(arrSReviewedEpisodes) {
-		issue.Status, issue.ResolutionKind, issue.ClosedAt = "resolved", "self_cleared", &now
+		issue.Status, issue.ResolutionKind, issue.ClosedAt = "resolved", "arr_state_cleared", &now
 		issue.Read = issSettings.MarkResolvedAsRead
 	} else {
 		message += " Review the remaining episode in Import Doctor."

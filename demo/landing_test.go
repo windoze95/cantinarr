@@ -26,6 +26,13 @@ func TestLandingPageConnectsToConfiguredDemo(t *testing.T) {
 		`>Open in Cantinarr</a>`,
 		`<dt>Household user</dt>`,
 		`<dt>Administrator</dt>`,
+		`These are separate sessions.`,
+		`<h2 id="capabilities-title">Try a walkthrough.</h2>`,
+		`Sonarr → Queue`,
+		`Manual import`,
+		`S01E04`,
+		`S01E13`,
+		`There is no playback`,
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("rendered landing page is missing %q", want)

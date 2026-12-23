@@ -13,7 +13,7 @@ import (
 
 // Run each walkthrough with fresh seeds and no listening sockets.
 func TestDemoAdminReview(t *testing.T) {
-	for _, name := range []string{"notifications", "binding", "ai", "recovery"} {
+	for _, name := range []string{"notifications", "binding", "ai", "recovery", "queue-removal", "watch", "read-only-smoke"} {
 		t.Run(name, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestDemoAdminReviewChild$")
 			cmd.Env = append(os.Environ(), "DEMO_ADMIN_REVIEW="+name)
@@ -246,11 +246,13 @@ func TestDemoAdminReviewChild(t *testing.T) {
 		commandPath := "/command/" + strconv.Itoa(command.ID)
 		mustContain(request("GET", sonarr+commandPath, admin, "", 200), `"status":"completed"`)
 		request("GET", anime+commandPath, admin, "", 404)
-		mustContain(request("GET", issue, admin, "", 200), `"status":"needs_admin"`, "1 of 2")
+		partial := request("GET", issue, admin, "", 200)
+		mustContain(partial, `"status":"needs_admin"`, "1 of 2")
+		mustHide(partial, "arr_state_cleared")
 		mustHide(request("GET", sonarr+queue, admin, "", 200), `"episodeId":90002104`)
 		submit(sonarr, admin, 400, first)
 		submit(sonarr, admin, 201, second)
-		mustContain(request("GET", issue, admin, "", 200), `"status":"resolved"`, "2 of 2")
+		mustContain(request("GET", issue, admin, "", 200), `"status":"resolved"`, `"resolution_kind":"arr_state_cleared"`, "2 of 2")
 		mustContain(request("GET", sonarr+history+"&page=1", admin, "", 200), `"totalRecords":2`, `"droppedPath":"`+rows[1].Path+`"`, `"episodeId":90002113`)
 		mustContain(request("GET", sonarr+history+"&page=2", admin, "", 200), `"totalRecords":2`, `"droppedPath":"`+rows[0].Path+`"`, `"episodeId":90002104`)
 		mustContain(request("GET", sonarr+"/episode?seriesId=2&includeEpisodeFile=true", admin, "", 200), `"episodeFileId":200000000`, `"episodeFileId":200000001`)
@@ -266,9 +268,96 @@ func TestDemoAdminReviewChild(t *testing.T) {
 		request("POST", anime+"/release", admin, asJSON(releases[0]), 400)
 		request("POST", sonarr+"/release", admin, asJSON(releases[0]), 200)
 		mustContain(request("GET", sonarr+queue, admin, "", 200), `"episodeId":90002104`, `"protocol":"torrent"`)
+		mustContain(request("GET", "/api/issues/3", admin, "", 200), `"status":"observing"`)
 		request("POST", sonarr+"/command", admin, `{"name":"ProcessMonitoredDownloads"}`, 201)
-		mustContain(request("GET", "/api/issues/3", admin, "", 200), `"status":"resolved"`)
+		mustContain(request("GET", "/api/issues/3", admin, "", 200), `"status":"resolved"`, `"resolution_kind":"arr_state_cleared"`)
 		mustHide(request("GET", sonarr+queue, admin, "", 200), `"episodeId":90002104`)
+	case "queue-removal":
+		const sonarr = "/api/instances/" + instSonarr + "/api/v3"
+		raw := request("GET", sonarr+"/queue/details?seriesId=2", admin, "", 200)
+		var rows []struct {
+			ID         int
+			DownloadID string
+		}
+		if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+			t.Fatal(err)
+		}
+		removed := 0
+		for _, row := range rows {
+			if row.DownloadID == arrSReviewedDownload {
+				request("DELETE", sonarr+"/queue/"+strconv.Itoa(row.ID), admin, "", 200)
+				removed++
+			}
+		}
+		if removed != 2 {
+			t.Fatalf("removed %d blocked episodes, want 2", removed)
+		}
+		mustHide(request("GET", sonarr+"/queue/details?seriesId=2", admin, "", 200), arrSReviewedDownload)
+		issue := request("GET", "/api/issues/7", admin, "", 200)
+		mustContain(issue, `"status":"needs_admin"`)
+		mustHide(issue, "arr_state_cleared")
+	case "watch":
+		const watch = "/api/media-servers/watch?"
+		check := func(title string, expected map[string]string) {
+			t.Helper()
+			var sources []struct {
+				InstanceID string `json:"instance_id"`
+				State      string
+				URL        string
+			}
+			raw := request("GET", watch+title, user, "", 200)
+			if err := json.Unmarshal([]byte(raw), &sources); err != nil || len(sources) != len(expected) {
+				t.Fatalf("bad Watch sources, wanted %v: %s", expected, raw)
+			}
+			for _, source := range sources {
+				if expected[source.InstanceID] != source.State || (source.State == "found") != (source.URL != "") {
+					t.Fatalf("bad Watch evidence, wanted %v: %s", expected, raw)
+				}
+				delete(expected, source.InstanceID)
+			}
+		}
+		const general = "media_type=movie&tmdb_id=961"
+		const tales = "media_type=tv&tvdb_id=390005"
+		check(general, map[string]string{instJellyfin: "found"})
+		check("media_type=tv&tmdb_id=90001", map[string]string{instJellyfin: "missing"}) // Available in Sonarr.
+		check(tales, map[string]string{instJellyfin: "missing"})                         // Household Emby availability grants no Watch login.
+		const grants = "/api/admin/users/2/instance-grants"
+		request("PUT", grants, admin, `{"emby":["`+instEmby+`"]}`, 200)
+		check(tales, map[string]string{instJellyfin: "missing"}) // Instance grant still needs an account.
+		request("POST", "/api/media-servers/"+instEmby+"/account/link", user, `{"username":"jules","password":"placeholder"}`, 201)
+		check(tales, map[string]string{instJellyfin: "missing", instEmby: "found"})
+		check(general, map[string]string{instJellyfin: "found", instEmby: "missing"})
+		request("PUT", grants, admin, `{"emby":[]}`, 200)
+		check(tales, map[string]string{instJellyfin: "missing"})
+		check(general, map[string]string{instJellyfin: "found"})
+		mustContain(request("GET", "/api/media-servers/listen?instance_id="+instChaptarr+"&foreign_book_id=1885", user, "", 200), instAudiobookshelf)
+	case "read-only-smoke":
+		// Change seed state before exercising the exact reads the public probe uses.
+		request("PUT", "/api/admin/downloads/settings", admin, `{"user_scope":"mine"}`, 200)
+		before := request("GET", "/api/admin/devices", admin, "", 200)
+		basic := func(method, path, account string, status int) {
+			t.Helper()
+			req := httptest.NewRequest(method, path, nil)
+			req.SetBasicAuth(account, "demo")
+			out := httptest.NewRecorder()
+			router.ServeHTTP(out, req)
+			if out.Code != status || (status == 200 && out.Header().Get("Cache-Control") != "no-store") {
+				t.Fatalf("%s %s as %s: %d %s", method, path, account, out.Code, out.Body)
+			}
+			mustHide(out.Body.String(), "access_token", "refresh_token")
+		}
+		basic("GET", "/api/auth/me", "admin", 200)
+		basic("GET", "/api/auth/me", "user", 200)
+		basic("GET", "/api/config", "user", 200)
+		basic("GET", "/api/requests", "user", 200)
+		basic("GET", "/api/admin/requests/history", "admin", 200)
+		basic("GET", "/api/admin/requests/history", "user", 403)
+		basic("GET", "/api/admin/requests/history?limit=1", "admin", 401)
+		basic("GET", "/api/admin/devices", "admin", 401)
+		basic("POST", "/api/requests", "user", 401)
+		if after := request("GET", "/api/admin/devices", admin, "", 200); after != before {
+			t.Fatal("read-only probes changed devices or last-seen")
+		}
 	default:
 		t.Fatalf("unknown walkthrough %q", name)
 	}
