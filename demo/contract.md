@@ -596,7 +596,26 @@ snake_case vs arr camelCase).
   chosen for a visible split (7 of 18 films and 4 of 7 shows survive the
   seeded policy); GB values follow TMDB where TMDB has them.
 - Music: see §7 D9. Seeded request rows: kids rows 8-9, music rows 10-14,
-  `reqNextID` starts at 15.
+  `reqNextID` starts at 15. Music row 14 is approved and needs delivery
+  attention (`metadata_unresolved` in its receipt). It is not in the
+  decision queue and carries no book-specific `add_failure_reason`.
+- `GET /api/requests/book-narrations` lists choices for the assigned library,
+  work and native source book; a zero source book reads saved choices only.
+  `POST` binds the opaque key to the same selection before saving one
+  audiobook receipt. Format-wide submission rejects exact-selection fields.
+  The exact receipt completes at search acceptance; live availability is
+  verified against the selected copy's own file and edition. Pending exact
+  selections never participate in format-wide deduplication or approval.
+- `GET /api/requests/delivery-status?request_id=…&include_live=false` is a
+  saved-only read. Admins may inspect it; non-admins need ownership or a
+  subscribed book format and a current grant. This does not grant mutation.
+  Row 6 reports `waiting_library` with the `author_import` code.
+- Normalized book series, book title and recent reads, and music library
+  artist, album status and recent reads use the selected library. The native
+  book/music fixtures belong to the seeded Chaptarr and Lidarr; a newly
+  added sibling has no copies of those records. Authorized Lidarr catalog
+  browsing remains independent of library ownership. Album artwork is
+  served as an authenticated raster response with `Cache-Control: no-store`.
 - Book provider ids: `chapLockedBookJSON` states `goodreadsBookId`,
   `goodreadsWorkId`, `openLibraryWorkId`, `hardcoverBookId` and `links` the way
   Chaptarr's BookResource does (prefixed `gr:`/`ol:`). Values come from

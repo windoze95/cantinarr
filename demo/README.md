@@ -37,7 +37,7 @@ Full parity with the current Cantinarr API surface:
 
 - **Auth & session** — JWT login, opaque `cnr1.` refresh tokens, connect-link redemption, per-user permissions, device management
 - **Discovery** — trending, popular, top-rated, upcoming, and now-playing rows for movies, Airing This Week / Top Rated / Coming Soon for TV, real paging, full-text search, browse by genre, year range, rating, language, streaming service (per region), keyword, and studio, movie/TV/person details with cast, crew, studios, countries, budget and revenue, release dates by region, and IMDb/TMDB/Trakt link ids, Trakt lists/anticipated/calendar, and the optional 4K cover badge setting
-- **Requests** — movie, TV (per-season), book (ebook/audiobook), and album requests with the full approval flow: pending → approve/deny → simulated download progress → available/partial, routed to a chosen library
+- **Requests** — movie, TV (per-season), book (ebook/audiobook or an exact narration), and album requests with approval, saved delivery progress, and simulated imports in the selected library
 - **Kids accounts** — one seeded requester is a kids account with a content policy (rating caps, unrated and genre blocks); every title surface hides what it may not see, a hidden title's page reads "not available to your account", and its requests are refused; admins see the Child tag on the Users screen and edit the policy from that user's request settings, with the real certification catalog (US and GB)
 - **Multiple libraries** — two Radarr and two Sonarr instances, reached through explicit per-user assignments; the Library chooser, per-library status chips, instance-scoped quality profiles, and assignment editor all have something to show
 - **Request destinations** — the household requester can pick a folder and an allowed quality profile on Radarr 4K or Sonarr Anime. Admins can change instance defaults and per-user restrictions, review the saved choice, and approve with an allowed replacement. Settings last until the demo restarts.
@@ -65,6 +65,16 @@ Full parity with the current Cantinarr API surface:
 3. Return to the title on Sonarr Anime. Season 2 moves from Pending to Requested, then downloads and becomes Available. Unrelated seasons stay unavailable. Use **The General** on **Radarr 4K** to try the movie picker. Use **Tales from the Public Domain** from the default Sonarr library to try the native numbering example (library Season 3 is catalog Season 2).
 
 **Request Defaults** exposes each library's default folder. The household account's **Request Settings** exposes that user's allowed folders and profiles. Requester options show folder labels; admin editors and approval/history views show paths.
+
+### Try exact narrations and album delivery
+
+1. As `user`, open **Discover → Books → Trending** and choose **Pride and Prejudice**, or find it in book search. Both original formats are already owned. Select **Choose a narration**, then **Request this recording** under **Mara Vale · Unabridged · 11h 42m**. Elias Rowan is a separate choice, and the uncredited recording cannot be requested separately. The work is `1885` (`hc:440001` in Trending), the narration source book is `2`, and Mara's edition is `2001`.
+2. As `admin`, open **Settings → Approvals → Needs Approval**. Approve the row that names **Mara Vale**; **Request History** retains that name. On the household detail, reopen **Choose a narration** to see the accepted search, then Available after about 31 seconds. The recording appears under **Recently Added** in Books (Chaptarr book `201`, edition `2001`); the original audiobook and the Elias Rowan choice are unchanged.
+3. To try format-wide requests, search for **Frankenstein** (`18490`) and select **Request both**. The owned ebook stays available and only the audiobook needs approval. **The Time Machine** (`2493`) has no audiobook edition. In the Books library, open **Series → Sherlock Holmes** to see books 1, 3, and 5 in reading order, including the gap at **The Hound of the Baskervilles** (`8921`). These views follow the selected Chaptarr.
+4. As `user`, search Discover Music for the artist **John Oestmann** and open **minimal_worlds** (Lidarr album `16`, release group `b0000000-d3a0-4000-8000-000000000016`). Request it, then approve it under **Settings → Approvals** as `admin`. The bundled cover stays on the same album as it moves from Requested to Downloading at about 10 seconds and to Available at about 31 seconds. It then leads **Recently Added** in Music. **minimal_worlds_ii** (`13`) is already owned.
+5. In **Settings → Approvals → Saved Requests**, **The Lighthouse at Wintermere** (`#6`) is waiting for its ebook's author import and **The Lantern Sessions** (`#14`, fictional Lidarr album `99`) needs an album metadata retry. As `user`, search Discover Music for **The Lantern Sessions**, open its album page and tap **Try again**. The exact album is now matchable in the fixture, so that receipt advances and the album imports through the same simulation.
+
+The narrators and recordings are fictional, and all imports are in memory. The smoke script checks the saved screens by default; `--mutate` adds the approval and import walkthrough on a disposable local demo.
 
 ### Try playable availability and episode requests
 
@@ -130,6 +140,7 @@ French metadata shows **Contes du domaine public** and **La Dame du vendredi** i
 | `hardcover.go` | Hardcover connections per Chaptarr instance, the trending books feed and its cover relay, and the retired Open Library routes |
 | `discovermusic.go` | Public music discovery: feeds, search, artists, genres, albums, artwork |
 | `delivery.go` | Saved request receipts and their delivery states, including saved music |
+| `book_narrations.go` | Exact recording choices, approval, copy selection, and simulated imports |
 | `seerr.go` | Administrator key management and the session-independent `/api/v1` Seerr-compatible surface |
 | `data_movies.go` | 18-film public-domain catalog with poster/backdrop maps |
 | `data_tv.go` | 7 fictional shows with seasons/episodes fixtures |

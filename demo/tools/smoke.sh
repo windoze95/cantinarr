@@ -211,18 +211,24 @@ chk "GET" "/api/requests/90001/status?media_type=tv" user 200 '.status=="availab
 chk "GET" "/api/requests/90001/status?media_type=tv&include_4k=true" user 200 '.status=="available" and (.seasons|type=="array")'
 chk "GET" "/api/requests/90001/status?media_type=tv&include_4k=maybe" user 400 '.error=="invalid include_4k"'
 chk POST /api/requests kid 404 '.error=="that title is not available for this account"' '{"media_type":"movie","tmdb_id":10331,"title":"Night of the Living Dead"}'
-chk GET /api/admin/requests admin 200 'type=="array" and ([.[]|select(.username=="kid")]|length)==1 and ([.[]|select(.media_type=="music")]|length)==1 and ([.[]|select(.media_type=="music")][0].add_failure_reason=="metadata_unresolved") and (all(.[]|select(.media_type!="book"); has("book_format")|not))'
-chk GET /api/admin/requests/waiting admin 200 'type=="array" and ([.[]|select(.id==6)][0]|.wait_reason=="author_import" and (.delivery|length)==1 and .delivery[0].state=="working")'
+chk GET /api/admin/requests admin 200 'type=="array" and ([.[]|select(.username=="kid")]|length)==1 and (all(.[]; .id!=6 and .id!=14)) and (all(.[]|select(.media_type!="book"); has("book_format")|not))'
+chk GET /api/admin/requests/waiting admin 200 'any(.[]; .id==6 and .wait_reason=="author_import" and .delivery[0].state=="waiting_library") and any(.[]; .id==14 and .media_type=="music" and (.add_failure_reason==null) and .delivery[0].state=="attention" and (.delivery[0].message|contains("album")))'
 chk GET /api/admin/requests/history admin 200 '(.requests|type=="array") and (.requesters|type=="array") and ([.requests[]|select(.id==3)][0]|.decision=="approved" and .requester_tagging.status=="failed" and .requester_tagging.can_retry==true) and ([.requests[]|select(.id==2)][0].requester_tagging.status=="applied") and (all(.requests[]; (.requesters|type=="array") and (.requested_at|type=="string")))'
 chk "GET" "/api/admin/requests/history?media_type=book&limit=1" admin 200 '(.requests|length)==1 and .requests[0].media_type=="book" and (.next_before|type=="number")'
 chk "GET" "/api/admin/requests/history?decision=bogus" admin 400 '.error=="invalid history filter"'
 chk GET /api/admin/requests/history user 403 ''
 chk GET /api/admin/request-settings admin 200 '.settings|has("require_approval")'
-# ── books (unchanged surfaces) ───────────────────────────
+# ── books ───────────────────────────────────────────────
 chk "GET" "/api/requests/book-library" user 200 '.titles|type=="array"'
 chk "GET" "/api/requests/book-recent" user 200 '.items|type=="array"'
 chk "GET" "/api/requests/book-authors" user 200 '(.authors|type=="array") and (.total|type=="number")'
 chk "GET" "/api/requests/book-series" user 200 '(.series|type=="array")'
+chk GET "/api/requests/book-series-detail?instance_id=chaptarr-9c0d1e2f&name=Sherlock%20Holmes" user 200 '([.titles[].position]==["1","3","5"])'
+chk GET "/api/requests/book-status?foreign_id=hc%3A440001&instance_id=chaptarr-9c0d1e2f" user 200 '.canonical_foreign_id=="1885" and .narration_book_id==2 and .book_formats.audiobook=="available"'
+NARRATIONS=/api/requests/book-narrations
+NARRATION_CHOICES="$NARRATIONS?instance_id=chaptarr-9c0d1e2f&foreign_id=hc%3A440001&book_id=2"
+chk GET "$NARRATION_CHOICES" user 200 '(.choices|length)==3 and all(.choices[]|select(.status=="requestable"); (.key|length)==64) and any(.choices[]; .status=="unsupported" and .key==null)'
+chk GET "$NARRATION_CHOICES" kid 403 ''
 chk "GET" "/api/requests/book-status?foreign_id=13023" user 200 '.status|type=="string"'
 chk "GET" "/api/requests/book-library" kid 200 '(.titles|length)==0'
 # ── music (Cantinarr-native) ─────────────────────────────
@@ -240,7 +246,8 @@ chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-0000000
 chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000009" user 200 '.status=="partial"'
 chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000012" user 200 '.status=="denied"'
 chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000108" user 200 '.status=="available" and .canonical_foreign_id=="b0000000-d3a0-4000-8000-000000000008"'
-chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000099" user 200 '.status=="pending"'
+chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000099" user 200 '.status=="requested"'
+chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000099&include_saved=false" user 200 '.status=="unavailable"'
 chk "GET" "/api/requests/music-status" user 400 '.error=="foreign_id required"'
 # ── instances / proxies ──────────────────────────────────
 chk GET /api/instances admin 200 'type=="array" and length==15 and ([.[]|select(.service_type=="qbittorrent")][0].has_api_key==true) and ([.[]|select(.service_type=="tdarr")][0].has_api_key==true) and (all(.[]|select(.service_type!="qbittorrent" and .service_type!="tdarr"); has("has_api_key")|not)) and (all(.[]; has("id") and has("service_type") and has("name") and has("url") and has("username") and has("is_default") and has("media_path_mappings") and (.tag_requests|type=="boolean")))'
@@ -481,8 +488,11 @@ chk GET /api/genres/music admin 200 '(.genres|length)==12'
 # ── delivery receipts ────────────────────────────────────
 chk GET "/api/requests/delivery-status?media_type=music&foreign_id=b0000000-d3a0-4000-8000-000000000003&instance_id=lidarr-4d5e6f7a&include_live=false" user 200 '(.delivery|type=="array") and (has("success"))'
 chk GET "/api/requests/delivery-status?media_type=book&foreign_id=1885&instance_id=chaptarr-9c0d1e2f&include_live=false" user 200 '(.delivery|type=="array")'
-chk GET "/api/requests/delivery-status?request_id=6&include_live=false" user 200 '.success==true and .request_id==6 and (.delivery|length)==1 and (.delivery[0]|.request_id==6 and .format=="ebook" and .state=="working" and .attempts>=1 and (.message|length)>0 and .can_manage==false and .can_cancel==true)'
-chk GET "/api/requests/delivery-status?request_id=7&include_live=false" user 200 '.success==true and .delivery[0].state=="attention" and .delivery[0].format=="both" and .delivery[0].can_manage==true and .delivery[0].can_cancel==true and (.delivery[0].code|length)>0'
+chk GET "/api/requests/delivery-status?request_id=6&include_live=false" user 200 '.success==true and .request_id==6 and .status_known==false and (.delivery|length)==1 and (.delivery[0]|.format=="ebook" and .state=="waiting_library" and .code=="author_import")'
+chk GET "/api/requests/delivery-status?request_id=6&include_live=false" admin 200 '.status_known==false and .delivery[0].state=="waiting_library"'
+chk GET "/api/requests/delivery-status?request_id=6&include_live=false" kid 403 ''
+chk GET "/api/requests/delivery-status?request_id=7&include_live=false" user 200 '.success==true and ([.delivery[].format]|sort)==["audiobook","ebook"] and all(.delivery[]; .state=="attention" and .can_manage and .can_cancel and (.code|length)>0)'
+chk GET "/api/requests/delivery-status?request_id=14&include_live=false" admin 200 '.delivery[0].state=="attention" and (.delivery[0].message|contains("album"))'
 chk GET "/api/requests/delivery-status?request_id=7&include_live=false" kid 403 ''
 chk GET "/api/requests/delivery-status?media_type=nope" user 400 ''
 chk GET "/api/requests/music-saved?instance_id=lidarr-4d5e6f7a" user 200 '(.requests|type=="array")'
@@ -583,23 +593,35 @@ if [ $MUTATE = 1 ]; then
   chk POST /api/downloads/qbittorrent-4b5c6d7e/pause admin 204 ''
   chk GET /api/downloads/qbittorrent-4b5c6d7e/queue admin 200 '.paused==true and (all(.items[]; .status=="pausedDL"))'
   chk POST /api/downloads/qbittorrent-4b5c6d7e/resume admin 204 ''
-  # music request loop (album 3, user requires approval)
-  chk POST /api/requests user 200 '.status=="pending"' '{"media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000003","title":"Vesti la giubba and Other Arias","instance_id":"lidarr-4d5e6f7a","search_term":"caruso"}'
-  RID=$(curl -sS -A "$UA" -H "Authorization: Bearer $ADMIN" "$BASE/api/admin/requests" | jq -r '[.[]|select(.media_type=="music" and .foreign_id=="b0000000-d3a0-4000-8000-000000000003")][0].id')
-  chk POST /api/admin/requests/$RID/approve admin 200 '.status=="requested"'
-  chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000003" user 200 '.status=="requested"'
+  # Exact narration: approve the edition selected from the Discover identity.
+  chk GET "$NARRATION_CHOICES" user 200 'any(.choices[]; .label|contains("Mara Vale"))'
+  narration_request=$(jq -c '{instance_id:"chaptarr-9c0d1e2f",foreign_id:"hc:440001",book_id:2,key:(.choices[]|select(.label|contains("Mara Vale")).key)}' "$SMOKE_BODY")
+  bad_narration=$(jq -c '.book_id=7' <<< "$narration_request")
+  chk POST "$NARRATIONS" user 409 '' "$bad_narration"
+  chk POST "$NARRATIONS" user 200 '.delivery[0].state=="approval" and (.title|contains("Mara Vale"))' "$narration_request"
+  narration_id=$(jq -r '.request_id' "$SMOKE_BODY")
+  chk GET /api/admin/requests admin 200 'any(.[]; .book_format=="audiobook" and (.title|contains("Mara Vale")))'
+  chk POST "/api/admin/requests/$narration_id/approve" admin 200 '.book_formats.audiobook=="requested" and .delivery[0].code=="narration_search_accepted"'
+  # Music request loop: the CC0 cover and the dynamic library share this identity.
+  album_id=b0000000-d3a0-4000-8000-000000000016
+  music_status="/api/requests/music-status?foreign_id=$album_id&instance_id=lidarr-4d5e6f7a"
+  chk GET "/api/discover/music/artwork/$album_id?instance_id=lidarr-4d5e6f7a" user 200 ''
+  chk POST /api/requests user 200 '.status=="pending" and .delivery[0].state=="approval"' '{"media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000016","title":"minimal_worlds","instance_id":"lidarr-4d5e6f7a"}'
+  RID=$(jq -r '.request_id' "$SMOKE_BODY")
+  chk POST "/api/admin/requests/$RID/approve" admin 200 '.status=="requested" and .delivery[0].state=="complete"'
+  chk GET "$music_status" user 200 '.status=="requested"'
   sleep 14
-  chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000003" user 200 '.status=="downloading"'
+  chk GET "$music_status" user 200 '.status=="downloading"'
   sleep 24
-  chk "GET" "/api/requests/music-status?foreign_id=b0000000-d3a0-4000-8000-000000000003" user 200 '.status=="available"'
-  chk "GET" "/api/requests/music-recent?limit=1" user 200 '.items[0].foreign_album_id=="b0000000-d3a0-4000-8000-000000000003"'
-  # unresolved park refuses approval; deny works
-  chk POST /api/admin/requests/14/approve admin 400 '.error|test("album not found for foreign id")'
-  chk POST /api/admin/requests/14/deny admin 200 '.success==true' '{"reason":"Not this one"}'
+  chk GET "$music_status" user 200 '.status=="available"'
+  chk GET "/api/requests/music-recent?limit=1" user 200 '.items[0].album_id==16'
+  chk GET "/api/requests/delivery-status?request_id=$narration_id" user 200 '.book_formats.audiobook=="available"'
+  chk GET "/api/instances/chaptarr-9c0d1e2f/api/v1/bookfile?bookId=201" user 200 '.[0].editionId==2001'
+  chk GET "/api/requests/book-recent?limit=1" user 200 '.items[0].book_id==201 and .items[0].edition_id==2001'
   # monitor in place (album 12, admin auto-approves)
   chk POST /api/requests admin 200 '.status=="requested"' '{"media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000012","title":"Stars and Stripes Forever: Rare Sides","instance_id":"lidarr-4d5e6f7a"}'
   chk GET $L/album/12 admin 200 '.monitored==true'
-  chk GET $L/album admin 200 'length==14'  # two CC0 albums were already owned; album 3 joined the library through the request loop above
+  chk GET $L/album admin 200 'length==14'  # album 16 joined the library through the request loop above
   # music validation strings
   chk POST /api/requests user 400 '.error=="foreign_id required for music requests"' '{"media_type":"music","title":"x"}'
   chk POST /api/requests user 400 '.error=="music requests carry no book_format"' '{"media_type":"music","foreign_id":"b0000000-d3a0-4000-8000-000000000003","title":"x","book_format":"ebook"}'
@@ -610,6 +632,8 @@ if [ $MUTATE = 1 ]; then
   chk POST $L/command admin 201 '.name=="ManualImport"' "{\"name\":\"ManualImport\",\"files\":$CANDS,\"importMode\":\"move\"}"
   chk GET $L/album/9 admin 200 '.statistics.trackFileCount==8 and .statistics.trackCount==8'
   chk "GET" "$L/queue?page=1&pageSize=50" admin 200 '(.records|length)==1'
+  chk POST /api/admin/requests/14/approve admin 400 '.error|contains("already saved for delivery")'
+  chk POST /api/requests/14/delivery user 200 '.request_id==14 and .status=="requested" and .delivery[0].state=="complete"' '{"action":"retry"}'
 fi
 
 echo

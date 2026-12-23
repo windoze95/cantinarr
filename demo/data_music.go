@@ -474,6 +474,12 @@ func init() {
 		"The Fairest of the Fair", "The Invincible Eagle", "Jack Tar", "The Bride Elect", "The Diplomat", "Powhatan's Daughter")
 
 	lidSeedPublicDomainAlbums()
+	harbor := lidSeedArtist(8, "Harbor Street Trio", "A fictional ensemble from the demo catalog.",
+		"Group", []string{"Jazz"}, 0)
+	harbor.InLibrary = false
+	lidSeedAlbum(harbor, 99, "The Lantern Sessions", "Three fictional late-night jazz sessions.",
+		"2025-10-03", "Album", nil, []string{"Jazz"}, lidAlbumSeed{},
+		"Lantern Walk", "Harbor Lights", "Last Ferry Home")
 
 	// The merged release-group id: MusicBrainz folded it into album 8, and
 	// the provider answers the old id with the surviving record.

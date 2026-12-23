@@ -222,7 +222,6 @@ func TestV1WaitingDeliveryReceipt(t *testing.T) {
 	router := buildRouter()
 	admin := demoTestLogin(t, router, "admin")
 	res := demoTestRequest(t, router, http.MethodGet, "/api/admin/requests/waiting", admin, nil)
-	res = demoTestRequest(t, router, http.MethodGet, "/api/admin/requests/waiting", admin, nil)
 	var waiting []struct {
 		ID       int64 `json:"id"`
 		Delivery []struct {
@@ -235,7 +234,7 @@ func TestV1WaitingDeliveryReceipt(t *testing.T) {
 	found := false
 	for _, row := range waiting {
 		if row.ID == 6 {
-			found = len(row.Delivery) == 1 && row.Delivery[0].State == "working"
+			found = len(row.Delivery) == 1 && row.Delivery[0].State == "waiting_library"
 		}
 	}
 	if !found {

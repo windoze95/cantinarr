@@ -95,18 +95,20 @@ func reqEffectivePolicy(u *DemoUser) reqPolicy {
 
 type reqCreateBody struct {
 	reqFolderSelection
-	TmdbID           int    `json:"tmdb_id"`
-	MediaType        string `json:"media_type"`
-	Title            string `json:"title"`
-	TvdbID           int    `json:"tvdb_id"`
-	ForeignID        string `json:"foreign_id"`
-	BookFormat       string `json:"book_format"`
-	SearchTerm       string `json:"search_term"`
-	InstanceID       string `json:"instance_id"`
-	SeasonScope      string `json:"season_scope"`
-	QualityProfileID int    `json:"quality_profile_id"`
-	Seasons          []int  `json:"seasons"`
-	RequestMode      string `json:"request_mode"`
+	TmdbID           int             `json:"tmdb_id"`
+	MediaType        string          `json:"media_type"`
+	Title            string          `json:"title"`
+	TvdbID           int             `json:"tvdb_id"`
+	ForeignID        string          `json:"foreign_id"`
+	BookFormat       string          `json:"book_format"`
+	BookEdition      json.RawMessage `json:"book_edition"`
+	ChoiceKey        json.RawMessage `json:"key"`
+	SearchTerm       string          `json:"search_term"`
+	InstanceID       string          `json:"instance_id"`
+	SeasonScope      string          `json:"season_scope"`
+	QualityProfileID int             `json:"quality_profile_id"`
+	Seasons          []int           `json:"seasons"`
+	RequestMode      string          `json:"request_mode"`
 	nativeSeriesID   int
 	nativePilot      bool
 	matchRevision    string
@@ -118,6 +120,10 @@ func reqCreateHandler(w http.ResponseWriter, r *http.Request) {
 	var body reqCreateBody
 	if !reqDecodeRouting(http.MaxBytesReader(w, r.Body, 64<<10), &body, "intake", false) {
 		reqInvalidFolder.write(w)
+		return
+	}
+	if body.MediaType == mediaTypeBook && (body.BookEdition != nil || body.ChoiceKey != nil) {
+		writeErr(w, http.StatusBadRequest, "Choose a recording through /api/requests/book-narrations.")
 		return
 	}
 	// Request allowances are charged before the request is accepted
@@ -396,9 +402,16 @@ func reqCreateBook(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
 		writeErr(w, http.StatusForbidden, "chaptarr instance is not available to you")
 		return
 	}
+	if inst.ID != instChaptarr {
+		writeErr(w, http.StatusBadRequest, "This demo library has no book catalog.")
+		return
+	}
 	requested := bookConcreteFormats(format)
 	pol := reqEffectivePolicy(u)
 	book, found := bookByForeignID(foreignID)
+	if found {
+		foreignID = book.ForeignID
+	}
 
 	if !found {
 		// Metadata record can't be found: PARK as pending for an admin. The
@@ -408,6 +421,14 @@ func reqCreateBook(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
 		return
 	}
 	if pol.RequireApproval {
+		hasEdition := false
+		for _, f := range requested {
+			hasEdition = hasEdition || book.Formats[f] != nil
+		}
+		if !hasEdition {
+			writeErr(w, http.StatusBadRequest, "No "+format+" edition is available for this book.")
+			return
+		}
 		reqBookPark(w, u, book, foreignID, book.Title, requested, inst.ID, searchTerm, "", "", "")
 		return
 	}
@@ -472,7 +493,9 @@ func reqCreateBook(w http.ResponseWriter, u *DemoUser, body *reqCreateBody) {
 func reqBookPark(w http.ResponseWriter, u *DemoUser, book *DemoBook, foreignID, title string, requested []string, instanceID, searchTerm, message, parkReason, addFailure string) {
 	requestedSet := map[string]bool{}
 	for _, f := range requested {
-		requestedSet[f] = true
+		if book == nil || (book.Formats[f] != nil && bookLiveFormatStatus(book, foreignID, f) == "") {
+			requestedSet[f] = true
+		}
 	}
 	var inserted *reqLogRow
 	insertedAt := time.Now().UTC().Truncate(time.Second)
@@ -480,7 +503,7 @@ func reqBookPark(w http.ResponseWriter, u *DemoUser, book *DemoBook, foreignID, 
 	reqMu.Lock()
 	covered := map[string]bool{}
 	for _, row := range reqLog {
-		if row.Status != statusPending || row.MediaType != mediaTypeBook {
+		if row.Status != statusPending || row.MediaType != mediaTypeBook || row.Narration != nil {
 			continue
 		}
 		if row.ForeignID != foreignID || row.InstanceID != instanceID {
@@ -503,7 +526,7 @@ func reqBookPark(w http.ResponseWriter, u *DemoUser, book *DemoBook, foreignID, 
 	}
 	newFormats := []string{}
 	for _, f := range requested {
-		if !covered[f] {
+		if requestedSet[f] && !covered[f] {
 			newFormats = append(newFormats, f)
 		}
 	}
@@ -543,8 +566,10 @@ func reqBookPark(w http.ResponseWriter, u *DemoUser, book *DemoBook, foreignID, 
 		}
 		if live != "" {
 			formats[f] = live
-		} else {
+		} else if requestedSet[f] {
 			formats[f] = statusPending
+		} else {
+			formats[f] = statusUnavailable
 		}
 	}
 	resp := map[string]any{
@@ -690,7 +715,7 @@ func reqUpsertBookRow(userID int, foreignID, instanceID, title, format, searchTe
 	defer reqMu.Unlock()
 	for i := len(reqLog) - 1; i >= 0; i-- {
 		row := reqLog[i]
-		if row.UserID == userID && row.MediaType == mediaTypeBook &&
+		if row.UserID == userID && row.MediaType == mediaTypeBook && row.Narration == nil &&
 			row.ForeignID == foreignID && row.InstanceID == instanceID &&
 			row.Status != statusPending {
 			row.Status = status
@@ -714,7 +739,7 @@ func reqUpsertBookRow(userID int, foreignID, instanceID, title, format, searchTe
 
 // reqUpsertMusicRow records a directly-executed music request (one row per
 // user and album, like reqUpsertBookRow without formats).
-func reqUpsertMusicRow(userID int, foreignID, instanceID, title, searchTerm, status string) {
+func reqUpsertMusicRow(userID int, foreignID, instanceID, title, searchTerm, status string) *reqLogRow {
 	now := time.Now()
 	reqMu.Lock()
 	defer reqMu.Unlock()
@@ -726,20 +751,25 @@ func reqUpsertMusicRow(userID int, foreignID, instanceID, title, searchTerm, sta
 			row.Status = status
 			row.DenyReason = ""
 			row.AddFailureReason = ""
+			row.DeliveryCode = ""
 			if searchTerm != "" {
 				row.SearchTerm = searchTerm
 			}
 			row.RequestedAt = now
-			return
+			copy := *row
+			return &copy
 		}
 	}
-	reqLog = append(reqLog, &reqLogRow{
+	row := reqLogRow{
 		ID: reqNextID, UserID: userID, ForeignID: foreignID,
 		InstanceID: instanceID, MediaType: mediaTypeMusic,
 		Title: title, Status: status, SearchTerm: searchTerm,
 		RequestedAt: now, Waiters: map[int]string{},
-	})
+	}
+	copy := row
+	reqLog = append(reqLog, &copy)
 	reqNextID++
+	return &row
 }
 
 // reqSeasonsForScope resolves a coarse scope to concrete season numbers
@@ -973,6 +1003,21 @@ func reqHistoryHandler(w http.ResponseWriter, r *http.Request) {
 // the row's format slice; denied preserved unless live truth is
 // non-unavailable.
 func reqOverlayRowStatus(row *reqLogRow, formatSlice string) string {
+	if row.Narration != nil {
+		if row.Status == statusPending && row.ParkReason == reqParkReasonDelivery {
+			return statusRequested
+		}
+		if row.Status != statusRequested {
+			return row.Status
+		}
+		if demoNarrationLive(row.Narration.Edition) == statusAvailable {
+			return statusAvailable
+		}
+		return statusRequested
+	}
+	if row.MediaType == mediaTypeMusic && row.ParkReason == reqParkReasonDelivery && row.Status == statusPending {
+		return statusRequested
+	}
 	if row.Status == statusPending {
 		return statusPending
 	}

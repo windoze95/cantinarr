@@ -62,7 +62,7 @@ func reqAdminScanPending(parked bool) []reqAdminPendingEntry {
 		if row.Status != statusPending {
 			continue
 		}
-		if (row.ParkReason == reqParkReasonAuthorImport) != parked {
+		if (row.ParkReason != "") != parked {
 			continue
 		}
 		entries = append(entries, reqAdminPendingEntry{row: *row, waiterCount: len(row.Waiters)})
@@ -140,7 +140,7 @@ func reqAdminPendingRowJSON(e reqAdminPendingEntry) map[string]any {
 	}
 	if row.ParkReason != "" {
 		m["wait_reason"] = row.ParkReason
-		if last := reqParkLastAttempt(row.RequestedAt); last != nil {
+		if last := reqParkLastAttempt(row.RequestedAt); row.ParkReason == reqParkReasonAuthorImport && last != nil {
 			m["last_attempt_at"] = *last
 		}
 		// Saved delivery progress is visible on the waiting card. The receipt
@@ -149,7 +149,7 @@ func reqAdminPendingRowJSON(e reqAdminPendingEntry) map[string]any {
 		m["delivery"] = []map[string]any{dlvStateView(&row)}
 		dlvMu.Unlock()
 	}
-	if row.AddFailureReason != "" {
+	if row.AddFailureReason != "" && row.MediaType != mediaTypeMusic {
 		m["add_failure_reason"] = row.AddFailureReason
 	}
 	return m
@@ -244,18 +244,28 @@ func reqAdminApproveHandler(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "request is not pending")
 		return
 	}
+	if snapshot.ParkReason == reqParkReasonDelivery {
+		writeErr(w, http.StatusBadRequest, "This request is already saved for delivery.")
+		return
+	}
 	if (snapshot.MediaType == mediaTypeBook || snapshot.MediaType == mediaTypeMusic) && override.reqFolderSelection != (reqFolderSelection{}) {
 		reqInvalidFolder.write(w)
 		return
 	}
 	if snapshot.MediaType == mediaTypeMusic {
-		reqAdminApproveMusic(w, target, &snapshot)
+		musicDispatch(snapshot)
+		writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(id), true))
 		return
 	}
 	if snapshot.MediaType == mediaTypeBook {
 		if override.BookFormat != "" &&
 			override.BookFormat != reqNormalizeBookFormat(snapshot.BookFormat) {
 			writeErr(w, http.StatusBadRequest, "book format cannot be changed during approval")
+			return
+		}
+		if snapshot.Narration != nil {
+			demoDispatchNarration(snapshot)
+			writeJSON(w, http.StatusOK, dlvReceipt(dlvRowByID(id), true))
 			return
 		}
 		reqAdminApproveBook(w, target, &snapshot)
@@ -504,6 +514,10 @@ func reqAdminApproveBook(w http.ResponseWriter, target *reqLogRow, snapshot *req
 		writeErr(w, http.StatusBadRequest, "pending book request has no pinned Chaptarr instance")
 		return
 	}
+	if snapshot.InstanceID != instChaptarr || !userAssignedInstance(userByID(snapshot.UserID), snapshot.InstanceID) {
+		writeErr(w, http.StatusForbidden, "chaptarr instance is not available to the requester")
+		return
+	}
 	book, found := bookByForeignID(snapshot.ForeignID)
 	if !found {
 		// Leaves the row pending for retry (or deny + re-request).
@@ -626,6 +640,10 @@ func reqAdminWaitHandler(w http.ResponseWriter, r *http.Request) {
 	reqMu.Unlock()
 	if target == nil {
 		writeErr(w, http.StatusBadRequest, "request not found")
+		return
+	}
+	if snapshot.MediaType == mediaTypeMusic {
+		writeErr(w, http.StatusBadRequest, "Use the album’s saved delivery receipt to retry.")
 		return
 	}
 	if snapshot.MediaType != mediaTypeBook || snapshot.Status != statusPending {

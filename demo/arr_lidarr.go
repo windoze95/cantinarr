@@ -34,8 +34,7 @@ import (
 func handleLidarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInstance, isAdmin bool, rest string) {
 	if !isAdmin {
 		u := userFrom(r)
-		eff := effectiveInstanceFor(u, serviceLidarr)
-		if eff == nil || eff.ID != inst.ID || !lidNonAdminAllowed(r.Method, rest) {
+		if !userAssignedInstance(u, inst.ID) || !lidNonAdminAllowed(r.Method, rest) {
 			writeErr(w, http.StatusForbidden, "permission denied")
 			return
 		}
@@ -46,6 +45,15 @@ func handleLidarrProxy(w http.ResponseWriter, r *http.Request, inst *DemoInstanc
 		return
 	}
 	method := r.Method
+	if inst.ID != instLidarr && (p == "album" || p == "album/lookup" || strings.HasPrefix(p, "album/") ||
+		p == "artist" || strings.HasPrefix(p, "artist/") || strings.HasPrefix(p, "mediacover/")) {
+		if method == http.MethodGet && (p == "album" || p == "album/lookup" || p == "artist" || p == "artist/lookup") {
+			writeJSON(w, http.StatusOK, []any{})
+		} else {
+			writeErr(w, http.StatusNotFound, "no matching record in this music library")
+		}
+		return
+	}
 	switch {
 	case p == "system/status" && method == http.MethodGet:
 		lidHandleSystemStatus(w)

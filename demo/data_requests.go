@@ -28,6 +28,8 @@ type reqLogRow struct {
 	TvdbID           int
 	ForeignID        string
 	BookFormat       string
+	Narration        *demoNarrationSelection
+	DeliveryCode     string
 	InstanceID       string
 	MediaType        string
 	Title            string
@@ -48,7 +50,7 @@ type reqLogRow struct {
 	RequestedAt      time.Time
 	Waiters          map[int]string // user id -> that waiter's format slice
 	// ParkReason marks a pending row the SERVER owns and retries itself
-	// (only reqParkReasonAuthorImport): hidden from the approval queue and
+	// hidden from the approval queue and
 	// badge, served on GET /api/admin/requests/waiting, and rendered to
 	// requesters as "requested" plus a book_format_wait(s) explanation.
 	ParkReason string
@@ -146,7 +148,7 @@ func reqTitleKey(mediaType string, tmdbID int, instanceID string) string {
 func reqLockedPendingCount() int {
 	n := 0
 	for _, row := range reqLog {
-		if row.Status == statusPending && row.ParkReason != reqParkReasonAuthorImport {
+		if row.Status == statusPending && row.ParkReason == "" {
 			n++
 		}
 	}
@@ -180,6 +182,7 @@ func reqNormalizeBookFormat(v string) string {
 
 const (
 	reqParkReasonAuthorImport = "author_import"
+	reqParkReasonDelivery     = "delivery"
 
 	reqAddFailureMetadataUnresolved = "metadata_unresolved"
 	reqAddFailureImportAbandoned    = "import_abandoned"
@@ -375,10 +378,11 @@ func init() {
 			ID: 14, UserID: 2, ForeignID: "b0000000-d3a0-4000-8000-000000000099",
 			InstanceID: instLidarr, MediaType: mediaTypeMusic,
 			Title: "The Lantern Sessions", Status: statusPending,
-			SearchTerm:       "lantern sessions harbor street",
-			AddFailureReason: reqAddFailureMetadataUnresolved,
-			RequestedAt:      time.Now().UTC().Add(-5 * time.Hour).Truncate(time.Second),
-			Waiters:          map[int]string{},
+			SearchTerm:   "lantern sessions harbor street",
+			ParkReason:   reqParkReasonDelivery,
+			DeliveryCode: reqAddFailureMetadataUnresolved,
+			RequestedAt:  time.Now().UTC().Add(-5 * time.Hour).Truncate(time.Second),
+			Waiters:      map[int]string{},
 		},
 	)
 
