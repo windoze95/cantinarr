@@ -33,6 +33,9 @@ const (
 	// Store reviewers can reuse the link. Referenced by docs/store-release.md.
 	demoConnectTokenStr = "demo0000000000000000000000000000000000000000000000000000connect1"
 
+	demoLandingAdminToken     = "demo-landing-administrator"
+	demoLandingHouseholdToken = "demo-landing-household"
+
 	accessTokenTTL  = 15 * time.Minute
 	connectTokenTTL = 7 * 24 * time.Hour
 	refreshPrefix   = "cnr1."
@@ -167,10 +170,11 @@ func (c *DemoMediaServerConfig) clone() *DemoMediaServerConfig {
 }
 
 type demoConnectTokenRec struct {
-	Token     string
-	UserID    int
-	ExpiresAt time.Time
-	Redeemed  bool
+	Token        string
+	UserID       int
+	ExpiresAt    time.Time
+	Redeemed     bool
+	ReusableRole string // fixed role for a seeded demo link; empty for single-use invites
 }
 
 // ─── Store state (guarded by stateMu) ───────────────────
@@ -282,12 +286,17 @@ func seedCoreState() {
 	demoDevices[seedDevice.ID] = seedDevice
 	lockedEnsureRefreshToken(seedDevice.ID)
 
-	// Connect tokens: the well-known multi-use reviewer token (user 2, never
-	// expires in practice) plus a pending single-use invite for riley (backs
-	// riley's has_pending_invite:true).
+	// The historical reviewer credential is separate from both landing links.
 	demoConnectTokens[demoConnectTokenStr] = &demoConnectTokenRec{
-		Token: demoConnectTokenStr, UserID: 2, ExpiresAt: now.AddDate(10, 0, 0),
+		Token: demoConnectTokenStr, UserID: 2, ExpiresAt: now.AddDate(10, 0, 0), ReusableRole: roleUser,
 	}
+	demoConnectTokens[demoLandingAdminToken] = &demoConnectTokenRec{
+		Token: demoLandingAdminToken, UserID: 1, ExpiresAt: now.AddDate(10, 0, 0), ReusableRole: roleAdmin,
+	}
+	demoConnectTokens[demoLandingHouseholdToken] = &demoConnectTokenRec{
+		Token: demoLandingHouseholdToken, UserID: 2, ExpiresAt: now.AddDate(10, 0, 0), ReusableRole: roleUser,
+	}
+	// Pending single-use invite for riley (backs has_pending_invite:true).
 	demoConnectTokens[randomHex(32)] = &demoConnectTokenRec{
 		Token: "", UserID: 3, ExpiresAt: now.Add(connectTokenTTL),
 	}
@@ -846,8 +855,11 @@ func mintConnectTokenFor(u *DemoUser, origin string) (link string, expiresAt tim
 	demoConnectTokens[token] = &demoConnectTokenRec{Token: token, UserID: u.ID, ExpiresAt: expiresAt}
 	u.HasPendingInvite = true
 	stateMu.Unlock()
-	link = fmt.Sprintf("cantinarr://connect?token=%s&server=%s", token, url.QueryEscape(origin))
-	return link, expiresAt
+	return demoConnectLink(token, origin), expiresAt
+}
+
+func demoConnectLink(token, origin string) string {
+	return fmt.Sprintf("cantinarr://connect?token=%s&server=%s", url.QueryEscape(token), url.QueryEscape(origin))
 }
 
 // grantInstanceToUser adds an access grant, no-op when the user already holds
@@ -871,9 +883,9 @@ func grantInstanceToUser(userID int, instanceID string) {
 	u.InstanceGrants[inst.ServiceType] = append(u.InstanceGrants[inst.ServiceType], instanceID)
 }
 
-// redeemConnectToken redeems a connect token for its user. Single-use, except
-// the well-known reviewer token which never burns. Error messages are shown
-// verbatim in the app: "connect token not found",
+// redeemConnectToken redeems a connect token for its user. Only the seeded
+// landing and reviewer links are reusable, and only for their expected role.
+// Errors are shown verbatim in the app: "connect token not found",
 // "this link has already been used", "this link has expired".
 func redeemConnectToken(token string) (*DemoUser, error) {
 	stateMu.Lock()
@@ -882,22 +894,22 @@ func redeemConnectToken(token string) (*DemoUser, error) {
 	if ct == nil {
 		return nil, errors.New("connect token not found")
 	}
-	isReviewerToken := token == demoConnectTokenStr
-	if !isReviewerToken && ct.Redeemed {
+	if ct.Redeemed {
 		return nil, errors.New("this link has already been used")
 	}
 	if time.Now().After(ct.ExpiresAt) {
 		return nil, errors.New("this link has expired")
 	}
 	u := demoUsers[ct.UserID]
-	if u == nil {
+	if u == nil || ct.ReusableRole != "" && u.Role != ct.ReusableRole {
 		return nil, errors.New("connect token not found")
 	}
-	if !isReviewerToken {
+	if ct.ReusableRole == "" {
 		ct.Redeemed = true
 		u.HasPendingInvite = false
 	}
-	return u, nil
+	snapshot := *u
+	return &snapshot, nil
 }
 
 // ─── Instances ──────────────────────────────────────────

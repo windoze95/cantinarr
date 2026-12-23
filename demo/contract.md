@@ -81,10 +81,9 @@ WS event name constants: `evtDownloadProgress` `evtRequestStatusChanged`
 `evtRequestQuotaChanged`. `media_availability_changed` refreshes the
 affected availability and follow views.
 
-Auth/session constants (state.go): `demoJWTSecret` = `"demo-jwt-secret-cantinarr"`,
-`demoConnectTokenStr` = `"demo0000000000000000000000000000000000000000000000000000connect1"`
-(the multi-use reviewer token, bound to user 2), `accessTokenTTL` 15 min,
-`connectTokenTTL` 7 days, `refreshPrefix` = `"cnr1."`.
+Auth/session constants (`state.go`): `accessTokenTTL` 15 min,
+`connectTokenTTL` 7 days, `refreshPrefix` = `"cnr1."`. See the seeded
+connect credentials below.
 
 ## 3. Frozen seed IDs
 
@@ -165,8 +164,10 @@ never expires, never rotates).
 
 ### Connect tokens
 
-- `demoConnectTokenStr` → user 2, expires ~10 years out, **exempt from
-  single-use** (reviewers reuse it). Never mark it redeemed.
+- **Open in Cantinarr** uses `demoLandingAdminToken` for the seeded administrator (user 1).
+- **Try as a household user** uses `demoLandingHouseholdToken` for the seeded household account (user 2).
+- `demoConnectTokenStr` is the unchanged credential in previously published reviewer links. It is separate from the landing credentials and remains bound to the seeded household account (user 2).
+- The three seeded role links are reusable and expire 10 years after seeding. Redemption uses the account bound to the credential and rejects it if the account no longer holds the expected role. No request input can override the account or role.
 - One random single-use token → riley (backs `has_pending_invite:true`).
 
 ## 4. State accessors (state.go)
@@ -215,7 +216,7 @@ type DemoInstance struct {
 | `mintAccessToken(u, deviceID) (string, error)` | 15-min HS256 JWT (claims: user_id, username, role, device_id, exp, iat) signed `demoJWTSecret` |
 | `parseAccessClaims(token) (*demoClaims, error)` | Validate an access JWT; `demoClaims{UserID int, Username, Role, DeviceID string}` |
 | `mintConnectToken(username) (link string, expiresAt time.Time)` | Find-or-create user, set `HasPendingInvite`, 7-day single-use token; link `cantinarr://connect?token=<64hex>&server=<urlencoded demoServerURL>` (the demo always advertises DEMO_SERVER_URL; the request's `server_url` is not echoed — deliberate simplification) |
-| `redeemConnectToken(token) (*DemoUser, error)` | Errors verbatim: `"connect token not found"` / `"this link has already been used"` / `"this link has expired"`; reviewer token never burns |
+| `redeemConnectToken(token) (*DemoUser, error)` | Errors verbatim: `"connect token not found"` (including a missing account or mismatched seeded role) / `"this link has already been used"` / `"this link has expired"`; seeded role credentials stay reusable, generated invites are single-use |
 | `instanceByID(string) *DemoInstance` | Lookup or nil |
 | `allInstances() []*DemoInstance` | Stable seed order (radarr, sonarr, chaptarr, sabnzbd, tautulli, then created) |
 | `withInstance(id, fn func(*DemoInstance)) bool` | Mutate instance fields under the state lock |

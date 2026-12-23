@@ -10,7 +10,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -58,9 +57,6 @@ var demoFont []byte
 //go:embed assets/fonts/SchibstedGrotesk-OFL.txt
 var demoFontLicense []byte
 
-// demoLandingRendered is the landing page with DEMO_SERVER_URL substituted.
-var demoLandingRendered string
-
 func main() {
 	addr := fmt.Sprintf(":%d", demoListenPort())
 	var listener net.Listener
@@ -78,11 +74,6 @@ func main() {
 	} else {
 		demoServerURL = fmt.Sprintf("http://localhost:%d", demoListenPort())
 	}
-	demoLandingRendered = strings.NewReplacer(
-		"__DEMO_SERVER_URL_QUERY__", url.QueryEscape(demoServerURL),
-		"__DEMO_SERVER_URL__", html.EscapeString(demoServerURL),
-	).Replace(demoLandingTemplate)
-
 	wsStartHub()
 	startSimulations()
 
@@ -93,10 +84,7 @@ func main() {
 		log.Fatal(http.Serve(listener, r))
 	}
 	log.Printf("Cantinarr Demo Server starting on %s", addr)
-	log.Printf("  Admin login: admin / demo")
-	log.Printf("  User login:  user / demo")
-	log.Printf("  Demo connect link: cantinarr://connect?token=%s&server=%s",
-		demoConnectTokenStr, url.QueryEscape(demoServerURL))
+	log.Print("  Open the landing page for demo sign-in options.")
 	if err := http.ListenAndServe(addr, r); err != nil {
 		log.Fatalf("Server failed: %v", err)
 	}
@@ -218,12 +206,17 @@ func buildRouter() chi.Router {
 		})
 	})
 
-	// Landing page: any unmatched non-API GET serves the reviewer HTML.
+	// Landing page: any unmatched non-API GET serves the demo HTML.
 	// Unmatched API paths (and non-GETs) get the standard JSON 404.
+	landing := strings.NewReplacer(
+		"__DEMO_ADMIN_LINK__", html.EscapeString(demoConnectLink(demoLandingAdminToken, demoServerURL)),
+		"__DEMO_HOUSEHOLD_LINK__", html.EscapeString(demoConnectLink(demoLandingHouseholdToken, demoServerURL)),
+		"__DEMO_SERVER_URL__", html.EscapeString(demoServerURL),
+	).Replace(demoLandingTemplate)
 	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodGet && !strings.HasPrefix(req.URL.Path, "/api") {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte(demoLandingRendered))
+			_, _ = w.Write([]byte(landing))
 			return
 		}
 		writeErr(w, http.StatusNotFound, "not found")

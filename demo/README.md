@@ -24,15 +24,13 @@ The server starts on **port 8484**.
 | user     | demo     | user  |
 | kid      | demo     | kids account with content limits |
 
-Use the landing page's **Open in Cantinarr** link on a phone with the app installed, or add the displayed server address manually. The link opens the `user` session. To switch roles on one device, choose **Settings → Sign out**, then sign in with the other credentials. Use separate devices or client sessions to keep both roles signed in.
+On a phone with Cantinarr installed, choose **Open in Cantinarr** to sign in as the demo administrator and explore approvals, downloads, and settings. Choose **Try as a household user** to browse and request media in a simpler view. If you are already signed in, open the link for the other role and confirm the switch in the app.
+
+To connect manually, add the server address shown on the landing page and sign in with the demo account for the role you want. To switch manually, choose **Settings → Sign out**, then sign in with the other account. Use separate devices or client sessions to keep both roles signed in.
 
 There is **no registration endpoint and no invite code**. Accounts come from the seeds or from admin-generated connect links. `riley` has a pending invite and signs in by link only.
 
-A **well-known multi-use connect token** is baked in for reviewers, bound to the `user` account and exempt from single-use redemption:
-
-```
-cantinarr://connect?token=demo0000000000000000000000000000000000000000000000000000connect1&server=<urlencoded DEMO_SERVER_URL>
-```
+Previously published reviewer links use a separate, reusable credential for the household account. They retain household access. Administrator-generated invitations are single-use.
 
 ## What's Simulated
 
@@ -204,7 +202,7 @@ Repeat this for every demo release:
    ```
 
 3. Run `(cd demo && go vet ./... && go test -race ./...)` and both [isolated smoke commands](#smoke-checks). Open a PR targeting `demo`. Keep branch protections in place: require review and the **Demo** check from **Demo CI**, keep the PR up to date with `demo`, and do not bypass checks or push directly to `demo`. Check the exact reviewed PR head and its tested merge result. Demo CI runs on every PR to `demo` and every push to `demo`, including main-only refreshes. A maintainer uses **Create a merge commit**, never squash, to preserve the imported `main` ancestry. Demo commits do not flow back into `main`.
-4. Wait for post-merge Demo CI on the exact landed `demo` SHA. In a clean detached worktree at that commit, repeat all four checks from step 2 using the same recorded pins, then build the client and simulator. For a local web client check, use the SDK in `app/.flutter-version`, run `flutter pub get --enforce-lockfile` and `flutter build web --release --no-pub` from `app/`, and verify the [landing and role walkthroughs](#try-admin-review-and-notifications) against a fresh isolated simulator. Verify the server address and mobile connect link on narrow and wide screens. The existing demo host serves the simulator and its embedded landing page; the web build verifies the matching app.
+4. Wait for post-merge Demo CI on the exact landed `demo` SHA. In a clean detached worktree at that commit, repeat all four checks from step 2 using the same recorded pins, then build the client and simulator. For a local web client check, use the SDK in `app/.flutter-version`, run `flutter pub get --enforce-lockfile` and `flutter build web --release --no-pub` from `app/`, and verify the [landing and role walkthroughs](#try-admin-review-and-notifications) against a fresh isolated simulator. Verify the server address and both role links on narrow and wide screens. The existing demo host serves the simulator and its embedded landing page; the web build verifies the matching app.
 5. Update the existing host using the [checksum and rollback procedure](#update-an-existing-demo). Record the landed SHA, toolchain versions, binary checksum, and both-role read-only verification result together.
 
 ## Cloud Deployment (DigitalOcean)
