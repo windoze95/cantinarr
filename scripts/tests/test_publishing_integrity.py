@@ -120,6 +120,62 @@ class BinaryEvidenceTests(unittest.TestCase):
         self.pre = {**self.stable, "version": "1.2.3-rc.1", "channel": "prerelease",
                     "ref": "refs/tags/v1.2.3-rc.1"}
 
+    def test_same_sha_prerelease_retry_cannot_replace_the_recoverable_image(self):
+        # Replay the publish job up to its first registry write. The same source
+        # can produce a different index on a rebuild (e.g. new attestations).
+        workflow = (ROOT / ".github/workflows/docker.yml").read_text()
+        publish = workflow.split("\n  publish:\n")[1].split("\n  promote:\n")[0]
+        before, push = publish.split("      - name: Build and push\n")
+        push = push.split("\n      - ", 1)[0]
+        self.assertIn("push: true", push)
+        tag = "v1.2.3-rc.1"
+        target = f"ghcr.io/{REPO}:{tag[1:]}"
+        registry = {target: DIGEST}
+        evidence = {"prerelease-release.json": self.pre}
+        with tempfile.TemporaryDirectory() as temp, patch.object(rc, "inspect_image", side_effect=registry.get), \
+                patch.object(rc, "read_binary_evidence", return_value=evidence) as read:
+            output = Path(temp) / "output"
+            if "if:" not in push:
+                write = True
+            else:
+                self.assertIn("if: startsWith(github.ref, 'refs/heads/') || steps.prerelease.outputs.publish == 'true'", push)
+                self.assertIn("id: prerelease", before)
+                self.assertIn("run: python3 scripts/release_control.py check-prerelease", before)
+                with patch.dict(os.environ, {"GITHUB_REF_NAME": tag, "GITHUB_SHA": SHA, "GITHUB_OUTPUT": str(output)}), \
+                        patch.object(sys, "argv", ["release_control.py", "check-prerelease"]):
+                    rc.main()
+                write = output.read_text().strip() == "publish=true"
+            if write:
+                registry[target] = "sha256:" + "d" * 64
+            self.assertEqual(registry[target], DIGEST)
+            read.assert_called_once_with(tag, SHA, minutes=0)
+            self.assertEqual(rc.binary_image(tag, SHA, minutes=0), f"ghcr.io/{REPO}@{DIGEST}")
+        self.assertIn("publish_prerelease: ${{ steps.prerelease.outputs.publish }}", publish)
+        self.assertIn("needs.publish.outputs.publish_prerelease == 'true'", workflow.split("\n  release:\n")[1])
+
+    def test_first_prerelease_requires_both_the_image_and_release_to_be_absent(self):
+        tag = "v1.2.3-rc.1"
+        with patch.object(rc, "inspect_image", return_value=None), patch.object(rc, "pages") as releases:
+            releases.return_value = [[{"tag_name": "v1.2.2"}]]
+            self.assertTrue(rc.check_prerelease(tag, SHA))
+            releases.return_value = [[{"tag_name": "v1.2.2"}], [{"tag_name": tag}]]
+            with self.assertRaisesRegex(rc.ReleaseError, "missing its numbered image"):
+                rc.check_prerelease(tag, SHA)
+            releases.side_effect = rc.ReleaseError("API unavailable")
+            with self.assertRaisesRegex(rc.ReleaseError, "API unavailable"):
+                rc.check_prerelease(tag, SHA)
+
+    def test_prerelease_retry_never_infers_proof_from_the_numbered_tag(self):
+        tag = "v1.2.3-rc.1"
+        with patch.object(rc, "inspect_image", return_value=DIGEST), patch.object(rc, "read_binary_evidence") as read:
+            for field, value in [("sha", MERGE), ("digest", "sha256:" + "d" * 64), ("ref", "refs/tags/v1.2.3")]:
+                read.return_value = {"prerelease-release.json": {**self.pre, field: value}}
+                with self.subTest(field=field), self.assertRaises(rc.ReleaseError):
+                    rc.check_prerelease(tag, SHA)
+            read.side_effect = rc.ArtifactMissing("No archived receipt")
+            with self.assertRaises(rc.ArtifactMissing):
+                rc.check_prerelease(tag, SHA)
+
     def test_a_matching_revision_cannot_substitute_another_digest(self):
         with patch.object(rc, "read_binary_evidence", return_value=self.archived), patch.object(
             rc, "inspect_image", return_value="sha256:" + "d" * 64):

@@ -244,6 +244,9 @@ to replace an existing numbered image, and refuses to move `latest` backward, in
 partial release. Only then does it create the GitHub Release and archive the server receipt
 and combined candidate record. A prerelease archives its own published image receipt and
 does not move `latest`. Verify the corresponding receipts appear with the release assets.
+Rerunning the Docker workflow for a prerelease verifies the existing image against that
+receipt and skips publication. If only the image or the release exists, or the receipt is
+missing or conflicts with the image, the retry stops before pushing.
 
 **Attach Release Binaries** requires green CI for the tag's exact commit and waits for the
 archived image evidence. For a stable release, the server receipt must match the server

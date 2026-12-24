@@ -477,6 +477,25 @@ def binary_image(tag, sha, *, minutes):
     return verify_published_binary_image(tag, record["digest"])
 
 
+def check_prerelease(tag, sha):
+    """Only a new prerelease may push. Tag workflows share a concurrency group."""
+    if not PRERELEASE.fullmatch(tag) or not SHA.fullmatch(sha):
+        raise ReleaseError("Invalid prerelease tag or commit")
+    image = "ghcr.io/" + os.environ["GITHUB_REPOSITORY"].lower()
+    existing = inspect_image(f"{image}:{tag[1:]}")
+    if existing is not None:
+        # Reuse the recovery checks, including the archived receipt's uploader,
+        # source and digest. Never mint evidence from a tag after a partial push.
+        if binary_image(tag, sha, minutes=0) != f"{image}@{existing}":
+            raise ReleaseError("Prerelease digest changed during verification")
+        print(f"Verified existing prerelease {tag}; skipping publication")
+        return False
+    # A missing image for an existing release is not a first publication.
+    if any(release["tag_name"] == tag for page in pages(repo_path("releases?per_page=100")) for release in page):
+        raise ReleaseError("Existing prerelease is missing its numbered image")
+    return True
+
+
 def record_prerelease():
     tag, sha = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_SHA"]
     digest = os.environ["IMAGE_DIGEST"]
@@ -491,7 +510,8 @@ def record_prerelease():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["prepare", "current", "record", "select", "ci", "server", "promote-server",
-                                           "manifest", "pr-preview", "preview-archive", "binary-image", "record-prerelease"])
+                                           "manifest", "pr-preview", "preview-archive", "binary-image",
+                                           "check-prerelease", "record-prerelease"])
     parser.add_argument("--platform", choices=list(WORKFLOWS))
     parser.add_argument("--run-id", type=int)
     parser.add_argument("--attempt", type=int)
@@ -534,6 +554,9 @@ def main():
             extract_preview_archive(args.archive, args.digest, args.payload)
         elif args.action == "binary-image":
             emit({"ref": binary_image(args.tag, args.sha, minutes=args.minutes)})
+        elif args.action == "check-prerelease":
+            publish = check_prerelease(os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_SHA"])
+            emit({"publish": "true" if publish else "false"})
         elif args.action == "record-prerelease":
             record_prerelease()
         else:

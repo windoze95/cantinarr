@@ -317,6 +317,7 @@ jobs:
       packages: write
     outputs:
       artifact_id: ${{ steps.prerelease_receipt.outputs.artifact-id }}
+      publish_prerelease: ${{ steps.prerelease.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -363,7 +364,15 @@ jobs:
           current(source, server=True)
           PYCODE
 
+      - name: Check prerelease identity before any registry write
+        id: prerelease
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_control.py check-prerelease
+
       - name: Build and push
+        if: startsWith(github.ref, 'refs/heads/') || steps.prerelease.outputs.publish == 'true'
         id: publish
         uses: docker/build-push-action@v6
         with:
@@ -396,14 +405,14 @@ jobs:
           retention-days: 90
 
       - name: Record published prerelease identity
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.prerelease.outputs.publish == 'true'
         env:
           IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
         run: python3 scripts/release_control.py record-prerelease
 
       - uses: actions/upload-artifact@v4
         id: prerelease_receipt
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.prerelease.outputs.publish == 'true'
         with:
           name: prerelease-release-record-${{ github.run_attempt }}
           path: prerelease-release.json
@@ -458,7 +467,10 @@ jobs:
   # gate already held everything until CI was green on this exact commit (a
   # v* tag reuses the CI verdict from the branch push of the same commit).
   release:
-    if: always() && github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/v') && (needs.publish.result == 'success' || needs.promote.result == 'success')
+    if: >-
+      always() && github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/v') &&
+      ((needs.publish.result == 'success' && needs.publish.outputs.publish_prerelease == 'true') ||
+       needs.promote.result == 'success')
     needs: [publish, promote]
     runs-on: ubuntu-latest
     permissions:
