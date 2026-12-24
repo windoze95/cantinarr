@@ -20,6 +20,21 @@ numbers guarantee compatibility.
 the next deliberate stable release replaces it. Existing catalog installs keep using `latest`
 and therefore follow stable releases too. Use `edge` to follow development.
 
+### PR Docker previews
+
+The Docker workflow builds and smoke-tests same-repository and fork PRs with
+read-only permissions. After a successful run, the default-branch **Publish PR
+preview image** workflow verifies the exact run attempt and its image artifact,
+then checks GitHub for one current open PR before publishing `pr-N`. The listener
+does not check out the PR or run its image. Missing, stale or ambiguous evidence
+stops the publish and leaves any existing preview tag in place.
+
+On rollout, the listener becomes active only after its workflow reaches `main`.
+The PR's Docker run also needs the updated workflow to upload the attempt-specific
+artifact. Update older PR branches from their base before rerunning the Docker
+workflow with **Re-run all jobs**; artifacts from previous attempts are not reused.
+Fork runs still require maintainer approval when GitHub marks them as awaiting approval.
+
 ### PR preview cleanup
 
 The **Cleanup PR Docker Image** workflow runs hourly from the default branch with
@@ -226,15 +241,27 @@ git push origin vX.Y.Z
 The Docker workflow requires a recorded candidate with this exact version and SHA, verifies
 CI again, and promotes its existing multi-arch digest. It verifies every resulting tag, refuses
 to replace an existing numbered image, and refuses to move `latest` backward, including after a
-partial release. Only then does it create the GitHub Release. Linux tarballs are extracted from
-the promoted image rather than rebuilt. The server receipt and combined candidate record are
-attached automatically; verify both appear with the release assets.
+partial release. Only then does it create the GitHub Release and archive the server receipt
+and combined candidate record. A prerelease archives its own published image receipt and
+does not move `latest`. Verify the corresponding receipts appear with the release assets.
+Rerunning the Docker workflow for a prerelease verifies the existing image against that
+receipt and skips publication. If only the image or the release exists, or the receipt is
+missing or conflicts with the image, the retry stops before pushing.
 
-Binary extraction resolves each architecture's child manifest from the pinned image index
-before pulling it, so classic Docker image stores never have to replace one platform under
-the same index digest. It checks both the source revision and platform before packaging.
-If packaging needs a workflow repair after publication, leave the tag and image immutable;
-dispatch the repaired **Attach Release Binaries** workflow from main with the existing tag.
+**Attach Release Binaries** requires green CI for the tag's exact commit and waits for the
+archived image evidence. For a stable release, the server receipt must match the server
+selected in the combined candidate record. The numbered registry tag must agree with the
+recorded digest, which is the only index used for extraction. The workflow pulls each
+architecture by its child digest and checks both the source revision and platform before
+packaging. It verifies identical existing assets on retry and refuses to replace different ones.
+
+If packaging needs a workflow repair after publication, dispatch the repaired **Attach Release
+Binaries** workflow from `main` with the existing tag. This also works for older stable releases
+with their original archived receipts and retained exact-commit CI evidence, even after
+`latest` advances. A release missing its original image evidence, including a prerelease
+published before receipts were archived, cannot use the numbered image tag as a substitute.
+Recover the original evidence from the trusted publisher before retrying; leave the tag
+and image immutable.
 
 **Order by compatibility.** Ship additive server support first if old clients continue working.
 If a server change raises the minimum app version, make the new app available in both stores
