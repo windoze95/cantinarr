@@ -17,8 +17,12 @@ on:
       - "server/**"
       - "Dockerfile"
       - ".github/workflows/docker.yml"
+      - ".github/workflows/pr-preview-publish.yml"
       - "scripts/release_control.py"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 # Keyed on the ref rather than the SHA for pushes: back-to-back merges must not
 # race to publish `edge`, and cancelling the older run is what keeps the
@@ -50,14 +54,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: read
-      packages: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      candidate: ${{ steps.version.outputs.candidate }}
+      app_build: ${{ steps.app_build.outputs.number }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           # Full history: the web bundle's build number is a commit count.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Derive web build number
         id: app_build
@@ -114,27 +121,6 @@ jobs:
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/windoze95/cantinarr
-          flavor: latest=false
-          tags: |
-            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=${{ steps.version.outputs.candidate }},enable=${{ startsWith(github.ref, 'refs/heads/release/') }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha
-            type=raw,value=pr-${{ github.event.pull_request.number }},enable=${{ github.event_name == 'pull_request' }}
-
       - name: Build published image for smoke test
         uses: docker/build-push-action@v6
         with:
@@ -146,8 +132,11 @@ jobs:
           load: true
           push: false
           tags: cantinarr-root-smoke:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
           cache-from: type=gha,scope=published
-          cache-to: type=gha,mode=max,scope=published
 
       - name: Verify published-image bundled runtimes and notices
         run: |
@@ -277,7 +266,7 @@ jobs:
           push: false
           tags: cantinarr-server-smoke:${{ github.sha }}
           cache-from: type=gha,scope=server-only
-          cache-to: type=gha,mode=max,scope=server-only
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=server-only' || '' }}
 
       - name: Verify server-only bundled runtimes and notices
         run: |
@@ -295,40 +284,20 @@ jobs:
           test "$(docker run --rm -e PUID=1234 -e PGID=4321 cantinarr-server-smoke:${{ github.sha }} id -u)" = 1234
           test "$(docker run --rm -e PUID=1234 -e PGID=4321 cantinarr-server-smoke:${{ github.sha }} id -g)" = 4321
 
-      # Fork PRs run with a read-only GITHUB_TOKEN, so pushing their pr-N tag
-      # from this job is denied. Instead the already-cached amd64 build is
-      # retagged with the labels the direct push would have applied and handed
-      # to pr-preview-publish.yml as a run artifact; that workflow pushes the
-      # tag from base-repo context, so fork PRs get the same pullable preview
-      # image as same-repo PRs, a couple of minutes after this run completes.
-      - name: Build preview image for the fork handoff
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          build-args: |
-            VERSION=${{ steps.version.outputs.version }}
-            APP_BUILD_NUMBER=${{ steps.app_build.outputs.number }}
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: ghcr.io/windoze95/cantinarr:pr-${{ github.event.pull_request.number }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=published
-          cache-to: type=gha,mode=max,scope=published
-
       - name: Save preview image for the publish workflow
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        if: github.event_name == 'pull_request'
         run: |
-          docker save ghcr.io/windoze95/cantinarr:pr-${{ github.event.pull_request.number }} \
+          set -euo pipefail
+          docker save "cantinarr-root-smoke:${GITHUB_SHA}" \
             | zstd -T0 -o "$RUNNER_TEMP/pr-preview-image.tar.zst"
 
       - name: Upload preview image artifact
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: pr-preview-image
+          name: pr-preview-image-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pr-preview-image.tar.zst
+          if-no-files-found: error
           # Only needs to survive the minutes until pr-preview-publish.yml
           # picks it up; days are headroom for manual re-runs.
           retention-days: 3
@@ -336,8 +305,52 @@ jobs:
           # spend minutes for nothing.
           compression-level: 0
 
+  publish:
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') ||
+       (startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')))
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      artifact_id: ${{ steps.prerelease_receipt.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-docker-action@v4
+        with:
+          daemon-config: |
+            {"registry-mirrors": ["https://mirror.gcr.io"]}
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["https://mirror.gcr.io"]
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/windoze95/cantinarr
+          flavor: latest=false
+          tags: |
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=${{ needs.build.outputs.candidate }},enable=${{ startsWith(github.ref, 'refs/heads/release/') }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+
       - name: Recheck branch before publishing
-        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/heads/')
+        if: startsWith(github.ref, 'refs/heads/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -352,17 +365,13 @@ jobs:
 
       - name: Build and push
         id: publish
-        # Fork PRs can't push from this run (read-only GITHUB_TOKEN); their
-        # preview is published by pr-preview-publish.yml from the artifact
-        # saved above.
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: docker/build-push-action@v6
         with:
           context: .
           build-args: |
-            VERSION=${{ steps.version.outputs.version }}
-            APP_BUILD_NUMBER=${{ steps.app_build.outputs.number }}
-          platforms: ${{ github.event_name != 'pull_request' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+            VERSION=${{ needs.build.outputs.version }}
+            APP_BUILD_NUMBER=${{ needs.build.outputs.app_build }}
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -386,8 +395,22 @@ jobs:
           path: release.json
           retention-days: 90
 
+      - name: Record published prerelease identity
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: python3 scripts/release_control.py record-prerelease
+
+      - uses: actions/upload-artifact@v4
+        id: prerelease_receipt
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: prerelease-release-record-${{ github.run_attempt }}
+          path: prerelease-release.json
+          if-no-files-found: error
+
   promote:
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     needs: [gate]
     runs-on: ubuntu-latest
     permissions:
@@ -426,6 +449,7 @@ jobs:
           path: |
             release.json
             release-candidate.json
+          if-no-files-found: error
           retention-days: 90
 
   # The GitHub Release is what the server's update checker polls
@@ -434,8 +458,8 @@ jobs:
   # gate already held everything until CI was green on this exact commit (a
   # v* tag reuses the CI verdict from the branch push of the same commit).
   release:
-    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build.result == 'success' || needs.promote.result == 'success')
-    needs: [build, promote]
+    if: always() && github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/v') && (needs.publish.result == 'success' || needs.promote.result == 'success')
+    needs: [publish, promote]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -444,6 +468,11 @@ jobs:
         if: needs.promote.result == 'success'
         with:
           artifact-ids: ${{ needs.promote.outputs.artifact_id }}
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: needs.publish.result == 'success'
+        with:
+          artifact-ids: ${{ needs.publish.outputs.artifact_id }}
           merge-multiple: true
       - name: Create GitHub Release for ${{ github.ref_name }}
         env:
@@ -472,6 +501,7 @@ jobs:
             if gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --title "$TAG" \
+              --verify-tag \
               --generate-notes \
               $prerelease_flag; then
               exit 0
@@ -489,9 +519,31 @@ jobs:
           echo "::error::Could not create the GitHub Release for ${TAG} after 6 attempts."
           exit 1
 
-      - name: Archive the stable build receipt with the release
-        if: needs.promote.result == 'success'
+      - name: Archive immutable image evidence with the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" release.json release-candidate.json --clobber --repo "$GITHUB_REPOSITORY"
+          STABLE: ${{ needs.promote.result == 'success' }}
+        run: |
+          set -euo pipefail
+          if [[ "$STABLE" == true ]]; then
+            files=(release-candidate.json release.json)
+          else
+            files=(prerelease-release.json)
+          fi
+          verify_dir=$(mktemp -d)
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.id')
+          assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" --jq '.[].name')
+          missing=()
+          for file in "${files[@]}"; do
+            test -s "$file"
+            if grep -Fxq "$file" <<< "$assets"; then
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir "$verify_dir"
+              cmp "$file" "$verify_dir/$file"
+            else
+              missing+=("$file")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            gh release upload "$TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
+          fi

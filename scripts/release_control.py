@@ -7,18 +7,23 @@ All GitHub reads fail closed; an unavailable API is never an empty release list.
 """
 
 import argparse
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
+from urllib.parse import urlencode
 import zipfile
 
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+PRERELEASE = re.compile(r"v" + VERSION.pattern.removesuffix(r"\Z") + r"-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*\Z")
 WORKFLOWS = {"server": "docker.yml", "ios": "testflight.yml", "android": "playstore.yml"}
 
 
@@ -51,6 +56,67 @@ def pages(path):
 
 def repo_path(suffix):
     return f"repos/{os.environ['GITHUB_REPOSITORY']}/{suffix}"
+
+
+def select_pr_preview(run_id, attempt):
+    workflow = api(repo_path("actions/workflows/docker.yml"))
+    run = api(repo_path(f"actions/runs/{run_id}"))
+    repository = os.environ["GITHUB_REPOSITORY"]
+    if (run["id"] != run_id or run["run_attempt"] != attempt or run["workflow_id"] != workflow["id"]
+            or run["path"].split("@", 1)[0] != ".github/workflows/docker.yml"
+            or run["repository"]["full_name"] != repository
+            or run["event"] != "pull_request" or run["status"] != "completed" or run["conclusion"] != "success"
+            or not SHA.fullmatch(run["head_sha"])):
+        raise ReleaseError("Preview needs the exact successful Docker PR run and attempt")
+    attempt_run = api(repo_path(f"actions/runs/{run_id}/attempts/{attempt}"))
+    if (attempt_run["id"] != run_id or attempt_run["run_attempt"] != attempt
+            or attempt_run["status"] != "completed" or attempt_run["conclusion"] != "success"
+            or attempt_run["head_sha"] != run["head_sha"]):
+        raise ReleaseError("Docker run attempt no longer matches the completed event")
+    head_repo, head_branch = run["head_repository"], run["head_branch"]
+    if not head_repo or not head_branch:
+        raise ReleaseError("Preview run has no head repository or branch")
+    query = urlencode({"state": "open", "head": f"{head_repo['owner']['login']}:{head_branch}", "per_page": 100})
+    matches = [pr for page in pages(repo_path(f"pulls?{query}")) for pr in page
+               if (pr["head"]["repo"] or {}).get("id") == head_repo["id"] and pr["head"]["ref"] == head_branch]
+    if len(matches) != 1:
+        raise ReleaseError("Preview run must match exactly one open PR")
+    pr = matches[0]
+    number, revision = pr["number"], pr["merge_commit_sha"]
+    if (type(number) is not int or number < 1 or pr["state"] != "open"
+            or pr["base"]["repo"]["full_name"] != repository
+            or not (pr["base"]["ref"] == "main" or pr["base"]["ref"].startswith("release/"))
+            or pr["head"]["sha"] != run["head_sha"] or not SHA.fullmatch(revision or "")
+            or pr["created_at"] > run["created_at"]
+            or (run.get("pull_requests") and {item["number"] for item in run["pull_requests"]} != {number})):
+        raise ReleaseError("Preview run does not match the current open PR revision")
+    query = urlencode({"event": "pull_request", "head_sha": run["head_sha"], "per_page": 100})
+    for page in pages(repo_path(f"actions/workflows/docker.yml/runs?{query}")):
+        if any(other["run_number"] > run["run_number"] and other["head_branch"] == head_branch
+               and (other["head_repository"] or {}).get("id") == head_repo["id"]
+               for other in page["workflow_runs"]):
+            raise ReleaseError("A newer Docker run superseded this preview")
+    name = f"pr-preview-image-{attempt}"
+    artifacts = [artifact for page in pages(repo_path(f"actions/runs/{run_id}/artifacts?per_page=100"))
+                 for artifact in page["artifacts"] if artifact["name"] == name]
+    if (len(artifacts) != 1 or artifacts[0]["expired"] is not False
+            or not DIGEST.fullmatch(artifacts[0].get("digest") or "")
+            or type(artifacts[0]["id"]) is not int or artifacts[0]["id"] < 1
+            or not attempt_run["run_started_at"] < artifacts[0]["created_at"] <= attempt_run["updated_at"]):
+        raise ReleaseError("Preview needs one retained, checksummed image artifact from this attempt")
+    return {"number": number, "revision": revision, "artifact_id": artifacts[0]["id"],
+            "artifact_digest": artifacts[0]["digest"]}
+
+
+def extract_preview_archive(archive, digest, payload):
+    with archive.open("rb") as stream:
+        if f"sha256:{hashlib.file_digest(stream, 'sha256').hexdigest()}" != digest:
+            raise ReleaseError("Preview artifact checksum mismatch")
+    with zipfile.ZipFile(archive) as zipped:
+        if zipped.namelist() != ["pr-preview-image.tar.zst"]:
+            raise ReleaseError("Preview artifact must contain only the compressed image")
+        with zipped.open("pr-preview-image.tar.zst") as source, payload.open("wb") as destination:
+            shutil.copyfileobj(source, destination)
 
 
 def branch_state():
@@ -195,7 +261,7 @@ def validate_record(record, run, platform):
     if platform == "server":
         if record["version"] != release_branch_version(run["head_branch"]):
             raise ReleaseError("Server version must match its release branch")
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", record.get("digest", "")):
+        if not DIGEST.fullmatch(record.get("digest", "")):
             raise ReleaseError("Invalid server image digest")
     elif not re.fullmatch(r"[1-9]\d*", record.get("build_number", "")):
         raise ReleaseError("Invalid mobile build number")
@@ -351,11 +417,88 @@ def promote_server(record):
     print(f"Promoted tested image {record['digest']} as {record['version']} and latest")
 
 
+def verify_published_binary_image(tag, digest):
+    image = "ghcr.io/" + os.environ["GITHUB_REPOSITORY"].lower()
+    if not DIGEST.fullmatch(digest or "") or inspect_image(f"{image}:{tag[1:]}") != digest:
+        raise ReleaseError("Published numbered image does not match the recorded digest")
+    return f"{image}@{digest}"
+
+
+def read_binary_evidence(tag, sha, *, minutes):
+    stable = tag.startswith("v") and VERSION.fullmatch(tag[1:]) is not None
+    prerelease = PRERELEASE.fullmatch(tag) is not None
+    if not (stable or prerelease) or not SHA.fullmatch(sha or ""):
+        raise ReleaseError("Binary extraction requires a supported release tag and full SHA")
+    names = {"release.json", "release-candidate.json"} if stable else {"prerelease-release.json"}
+    deadline = time.monotonic() + minutes * 60
+    while True:
+        try:
+            release = api(repo_path(f"releases/tags/{tag}"))
+        except ReleaseError as error:
+            if "HTTP 404" not in str(error):
+                raise
+        else:
+            if release["draft"] is not False or release["tag_name"] != tag or release["prerelease"] is not prerelease:
+                raise ReleaseError("GitHub Release does not match the requested tag and channel")
+            assets = {}
+            for page in pages(repo_path(f"releases/{release['id']}/assets?per_page=100")):
+                for asset in page:
+                    if asset["name"] in names:
+                        if asset["name"] in assets:
+                            raise ReleaseError("Ambiguous image evidence attached to the release")
+                        if asset["uploader"]["login"] != "github-actions[bot]":
+                            raise ReleaseError("Image evidence was not attached by GitHub Actions")
+                        assets[asset["name"]] = asset
+            if set(assets) == names and all(asset["state"] == "uploaded" for asset in assets.values()):
+                return {name: json.loads(command("gh", "api", "-H", "Accept: application/octet-stream",
+                                                repo_path(f"releases/assets/{asset['id']}")))
+                        for name, asset in assets.items()}
+        if time.monotonic() >= deadline:
+            raise ArtifactMissing("No complete image evidence attached to this published release")
+        time.sleep(20)
+
+
+def binary_image(tag, sha, *, minutes):
+    evidence = read_binary_evidence(tag, sha, minutes=minutes)
+    if "release.json" in evidence:
+        record = evidence["release.json"]
+        manifest = evidence["release-candidate.json"]
+        components = manifest["components"]
+        if (manifest != combine_records(components, manifest["verification"]) or components.get("server") != record
+                or record["channel"] != "candidate" or record["ref"] != f"refs/heads/release/{tag[1:]}"):
+            raise ReleaseError("Promoted server receipt does not match the combined candidate record")
+    else:
+        record = evidence["prerelease-release.json"]
+        if record["channel"] != "prerelease" or record["ref"] != f"refs/tags/{tag}":
+            raise ReleaseError("Published prerelease receipt does not match the requested tag")
+    if (record["schema"] != 1 or record["platform"] != "server" or record["sha"] != sha
+            or record["version"] != tag[1:] or record["repository"] != os.environ["GITHUB_REPOSITORY"]):
+        raise ReleaseError("Published image receipt does not match the requested version and commit")
+    return verify_published_binary_image(tag, record["digest"])
+
+
+def record_prerelease():
+    tag, sha = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_SHA"]
+    digest = os.environ["IMAGE_DIGEST"]
+    if not PRERELEASE.fullmatch(tag) or not SHA.fullmatch(sha):
+        raise ReleaseError("Invalid prerelease tag or commit")
+    verify_published_binary_image(tag, digest)
+    record = {"schema": 1, "platform": "server", "channel": "prerelease", "ref": f"refs/tags/{tag}",
+              "sha": sha, "version": tag[1:], "repository": os.environ["GITHUB_REPOSITORY"], "digest": digest}
+    Path("prerelease-release.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "current", "record", "select", "ci", "server", "promote-server", "manifest"])
+    parser.add_argument("action", choices=["prepare", "current", "record", "select", "ci", "server", "promote-server",
+                                           "manifest", "pr-preview", "preview-archive", "binary-image", "record-prerelease"])
     parser.add_argument("--platform", choices=list(WORKFLOWS))
     parser.add_argument("--run-id", type=int)
+    parser.add_argument("--attempt", type=int)
+    parser.add_argument("--tag")
+    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--digest")
+    parser.add_argument("--payload", type=Path)
     parser.add_argument("--sha")
     parser.add_argument("--ci-head")
     parser.add_argument("--minutes", type=int, default=45)
@@ -385,6 +528,14 @@ def main():
             wait_ci(args.sha, args.ci_head or args.sha, args.minutes)
         elif args.action == "promote-server":
             promote_server(json.loads(Path("release.json").read_text()))
+        elif args.action == "pr-preview":
+            print(json.dumps(select_pr_preview(args.run_id, args.attempt)))
+        elif args.action == "preview-archive":
+            extract_preview_archive(args.archive, args.digest, args.payload)
+        elif args.action == "binary-image":
+            emit({"ref": binary_image(args.tag, args.sha, minutes=args.minutes)})
+        elif args.action == "record-prerelease":
+            record_prerelease()
         else:
             if args.action == "server":
                 tag = os.environ["GITHUB_REF_NAME"]
@@ -399,7 +550,7 @@ def main():
             Path("release.json").write_text(json.dumps(record, indent=2) + "\n")
             emit({**{k: record[k] for k in ("sha", "version", "ref")},
                   "build_number": record.get("build_number", ""), "digest": record.get("digest", "")})
-    except (ReleaseError, KeyError, ValueError, zipfile.BadZipFile) as error:
+    except (ReleaseError, KeyError, ValueError, TypeError, OSError, zipfile.BadZipFile) as error:
         sys.exit(f"error: {error}")
 
 
