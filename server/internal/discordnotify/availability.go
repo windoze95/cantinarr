@@ -24,8 +24,13 @@ const downloadHold = 24 * time.Hour
 // Publish a completed sweep as a unit. A settings save can use its receipts
 // without waiting for provider I/O or inheriting a stale baseline after boot.
 type scanBaseline struct {
-	reads  map[int64]time.Time
+	reads  map[int64]availabilityRead
 	epochs map[string]int64
+}
+
+type availabilityRead struct {
+	at   time.Time
+	held []Unit
 }
 
 func (s *Service) lastBaseline() scanBaseline {
@@ -49,10 +54,14 @@ func (s *Service) startAvailability(tx *sql.Tx, c *configuration) error {
 	// mute, reset or target change its first read establishes a fresh baseline.
 	baseline := s.lastBaseline()
 	var recent []int64
+	held := make(map[int64][]Unit)
 	now := s.now()
-	for id, at := range baseline.reads {
-		if age := now.Sub(at); age >= 0 && age < availabilityRefreshInterval {
+	for id, read := range baseline.reads {
+		if age := now.Sub(read.at); age >= 0 && age < availabilityRefreshInterval {
 			recent = append(recent, id)
+			if len(read.held) > 0 {
+				held[id] = read.held
+			}
 		}
 	}
 	if len(recent) == 0 {
@@ -67,7 +76,14 @@ func (s *Service) startAvailability(tx *sql.Tx, c *configuration) error {
 		if other.destination != c.destination && observed && epoch == other.AvailabilityEpoch {
 			t := tables(other.destination)
 			ids, _ := json.Marshal(recent)
-			return c.storeReceipts(tx, `SELECT request_id,?,seen,observed_key FROM `+t.receipts+` WHERE `+t.owner+`=? AND epoch=? AND request_id IN (SELECT value FROM json_each(?))`, c.AvailabilityEpoch, other.destination, epoch, string(ids))
+			units, _ := json.Marshal(held)
+			// A download hold leaves the original destination's receipt
+			// empty. Seed the new destination without consuming the original
+			// batch or replacing any cumulative seen history.
+			return c.storeReceipts(tx, `SELECT request_id,?,
+	CASE WHEN json_array_length(seen)=0 THEN COALESCE(json_extract(?, '$."' || request_id || '"'),seen) ELSE seen END,
+	observed_key FROM `+t.receipts+` WHERE `+t.owner+`=? AND epoch=? AND request_id IN (SELECT value FROM json_each(?))`,
+				c.AvailabilityEpoch, string(units), other.destination, epoch, string(ids))
 		}
 	}
 	return nil
@@ -108,7 +124,7 @@ func (s *Service) scanAvailability(ctx context.Context) error {
 	s.observationMu.Lock()
 	defer s.observationMu.Unlock()
 	previous := s.lastBaseline()
-	next := scanBaseline{reads: make(map[int64]time.Time), epochs: make(map[string]int64)}
+	next := scanBaseline{reads: make(map[int64]availabilityRead), epochs: make(map[string]int64)}
 	defer func() {
 		s.baselineMu.Lock()
 		s.baseline = next
@@ -168,12 +184,12 @@ func (s *Service) scanAvailability(ctx context.Context) error {
 			continue
 		}
 		last := previous.reads[id]
-		age := s.now().Sub(last)
+		age := s.now().Sub(last.at)
 		unchanged := key != ""
 		for _, w := range due[id] {
 			unchanged = unchanged && key == w.key
 		}
-		if unchanged && !last.IsZero() && age >= 0 && age < availabilityRefreshInterval {
+		if unchanged && !last.at.IsZero() && age >= 0 && age < availabilityRefreshInterval {
 			next.reads[id] = last
 			continue
 		}
@@ -186,12 +202,16 @@ func (s *Service) scanAvailability(ctx context.Context) error {
 			lastErr = e
 			continue
 		}
-		next.reads[id] = s.now()
+		read := availabilityRead{at: s.now()}
 		watchers := make([]configuration, 0, len(due[id]))
 		for _, w := range due[id] {
 			watchers = append(watchers, w.config)
 		}
 		held := s.waitingForDownload(ctx, id, snapshot, watchers)
+		if held {
+			read.held = slices.Clone(snapshot.Units)
+		}
+		next.reads[id] = read
 		for _, w := range due[id] {
 			if err := s.recordAvailability(w.config, id, snapshot, key, held); err != nil {
 				lastErr = err
