@@ -197,13 +197,14 @@ func (s *Service) approveAction(actor approvalActor, actionID int64) (*AgentActi
 		`UPDATE agent_actions
 		 SET approved_params = ?, status = ?, decided_by = ?, auto_rule_id = ?, decided_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND status = ?
+		   AND (?=0 OR EXISTS(SELECT 1 FROM agent_approval_rules WHERE id=? AND status='active'))
 		   AND EXISTS (
 		     SELECT 1 FROM issues i JOIN agent_runs r ON r.id = agent_actions.run_id
 		     WHERE i.id = agent_actions.issue_id AND i.closed_at IS NULL
 		       AND i.status = ? AND r.status = 'waiting_approval'
 		   )`,
 		string(paramsToRun), ActionExecuting, sqlNullInt64(actor.adminID), sqlNullInt64(actor.ruleID),
-		actionID, ActionProposed, IssueAwaitingApproval,
+		actionID, ActionProposed, actor.ruleID, actor.ruleID, IssueAwaitingApproval,
 	)
 	if actor.auto() {
 		s.policyMu.Unlock()
@@ -984,14 +985,16 @@ func (s *Service) listActions(status string) ([]AgentAction, error) {
 		status = ""
 	}
 	query := `SELECT a.id, a.issue_id, a.run_id, a.kind, a.params, a.approved_params, a.rationale, a.risk, a.status,
-	                 a.decided_by, a.decided_at, a.deny_reason, a.executed_at, a.result_text, a.created_at,
+	                 COALESCE(a.decided_by,a.deleted_decided_by), COALESCE(u.username,h.username || ' (deleted)'),
+	                 a.decided_at, a.deny_reason, a.executed_at, a.result_text, a.created_at,
 	                 i.title, i.media_type, i.category, i.status, i.closed_at,
 	                 i.tmdb_id, i.season_number, i.episode_number, i.occurrences,
 	                 COALESCE(i.instance_id, ''), COALESCE(si.name, ''), COALESCE(si.service_type, ''),
 	                 a.auto_rule_id, i.source, COALESCE(i.problem_kind, ''),
 	                 EXISTS (SELECT 1 FROM agent_runs r WHERE r.id = a.run_id AND r.status = 'waiting_approval')
 	          FROM agent_actions a JOIN issues i ON i.id = a.issue_id
-	          LEFT JOIN service_instances si ON si.id = i.instance_id`
+	          LEFT JOIN service_instances si ON si.id = i.instance_id
+	          LEFT JOIN users u ON u.id=a.decided_by LEFT JOIN deleted_users h ON h.id=a.deleted_decided_by`
 	var (
 		rows *sql.Rows
 		err  error
@@ -1071,7 +1074,8 @@ func (s *Service) GetIssueActivity(issueID int64) (*IssueActivity, error) {
 		return nil, err
 	}
 	query := `SELECT a.id, a.issue_id, a.run_id, a.kind, a.params, a.approved_params, a.rationale, a.risk, a.status,
-	                 a.decided_by, a.decided_at, a.deny_reason, a.executed_at, a.result_text, a.created_at,
+	                 COALESCE(a.decided_by,a.deleted_decided_by), COALESCE(u.username,h.username || ' (deleted)'),
+	                 a.decided_at, a.deny_reason, a.executed_at, a.result_text, a.created_at,
 	                 i.title, i.media_type, i.category, i.status, i.closed_at,
 	                 i.tmdb_id, i.season_number, i.episode_number, i.occurrences,
 	                 COALESCE(i.instance_id, ''), COALESCE(si.name, ''), COALESCE(si.service_type, ''),
@@ -1079,6 +1083,7 @@ func (s *Service) GetIssueActivity(issueID int64) (*IssueActivity, error) {
 	                 EXISTS (SELECT 1 FROM agent_runs r WHERE r.id = a.run_id AND r.status = 'waiting_approval')
 	          FROM agent_actions a JOIN issues i ON i.id = a.issue_id
 	          LEFT JOIN service_instances si ON si.id = i.instance_id
+	          LEFT JOIN users u ON u.id=a.decided_by LEFT JOIN deleted_users h ON h.id=a.deleted_decided_by
 	          WHERE a.issue_id = ? ORDER BY a.id DESC`
 	rows, err := s.db.Query(query, issueID)
 	if err != nil {
@@ -1138,7 +1143,8 @@ func (s *Service) GetIssueActivity(issueID int64) (*IssueActivity, error) {
 func (s *Service) GetAction(actionID int64) (*AgentAction, error) {
 	row := s.db.QueryRow(
 		`SELECT a.id, a.issue_id, a.run_id, a.kind, a.params, a.approved_params, a.rationale, a.risk, a.status,
-		        a.decided_by, a.decided_at, a.deny_reason, a.executed_at, a.result_text, a.created_at,
+		        COALESCE(a.decided_by,a.deleted_decided_by), COALESCE(u.username,h.username || ' (deleted)'),
+		        a.decided_at, a.deny_reason, a.executed_at, a.result_text, a.created_at,
 		        i.title, i.media_type, i.category, i.status, i.closed_at,
 		        i.tmdb_id, i.season_number, i.episode_number, i.occurrences,
 		        COALESCE(i.instance_id, ''), COALESCE(si.name, ''), COALESCE(si.service_type, ''),
@@ -1146,6 +1152,7 @@ func (s *Service) GetAction(actionID int64) (*AgentAction, error) {
 		        EXISTS (SELECT 1 FROM agent_runs r WHERE r.id = a.run_id AND r.status = 'waiting_approval')
 		 FROM agent_actions a JOIN issues i ON i.id = a.issue_id
 		 LEFT JOIN service_instances si ON si.id = i.instance_id
+		 LEFT JOIN users u ON u.id=a.decided_by LEFT JOIN deleted_users h ON h.id=a.deleted_decided_by
 		 WHERE a.id = ?`,
 		actionID,
 	)
@@ -1184,6 +1191,7 @@ func scanAction(row rowScanner) (*AgentAction, error) {
 		params         string
 		approvedParams sql.NullString
 		decidedBy      sql.NullInt64
+		decidedByName  sql.NullString
 		decidedAt      sql.NullTime
 		denyReason     sql.NullString
 		executedAt     sql.NullTime
@@ -1194,7 +1202,7 @@ func scanAction(row rowScanner) (*AgentAction, error) {
 	)
 	if err := row.Scan(
 		&act.ID, &act.IssueID, &runID, &act.Kind, &params, &approvedParams, &act.Rationale, &act.Risk, &act.Status,
-		&decidedBy, &decidedAt, &denyReason, &executedAt, &resultText, &act.CreatedAt,
+		&decidedBy, &decidedByName, &decidedAt, &denyReason, &executedAt, &resultText, &act.CreatedAt,
 		&act.IssueTitle, &act.IssueMediaType, &category, &act.IssueStatus, &issueClosedAt,
 		&act.IssueTmdbID, &act.IssueSeason, &act.IssueEpisode, &act.IssueOccurrences,
 		&act.InstanceID, &act.InstanceName, &act.InstanceServiceType,
@@ -1219,6 +1227,9 @@ func scanAction(row rowScanner) (*AgentAction, error) {
 	if decidedBy.Valid {
 		v := decidedBy.Int64
 		act.DecidedBy = &v
+	}
+	if decidedByName.Valid {
+		act.DecidedByName = &decidedByName.String
 	}
 	if decidedAt.Valid {
 		v := decidedAt.Time

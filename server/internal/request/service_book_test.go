@@ -14,11 +14,62 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/chaptarr"
 	"github.com/windoze95/cantinarr-server/internal/db"
 	"github.com/windoze95/cantinarr-server/internal/instance"
 	"github.com/windoze95/cantinarr-server/internal/secrets"
 )
+
+func TestDeletedReviewerDoesNotInterruptAdmittedLegacyBookApproval(t *testing.T) {
+	var deleteReviewer func() error
+	var operations atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/book":
+			_, _ = w.Write([]byte(`[{"id":7,"foreignBookId":"fixture-key","mediaType":"ebook","title":"Fixture book"}]`))
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/book/monitor":
+			if err := deleteReviewer(); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			operations.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/command":
+			operations.Add(1)
+			_, _ = w.Write([]byte(`{"id":1}`))
+		default:
+			t.Errorf("unexpected fixture request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+	s, uid := newChaptarrBookTestService(t, upstream.URL)
+	adminID := createTestAdmin(t, s)
+	if _, err := s.db.Exec(`INSERT INTO users(id,username,password_hash,role) VALUES(800,'other-admin','','admin')`); err != nil {
+		t.Fatal(err)
+	}
+	deleteReviewer = func() error { return auth.NewService(s.db, "synthetic").DeleteUser(800, adminID) }
+	res, err := s.db.Exec(`INSERT INTO request_log(user_id,tmdb_id,foreign_id,media_type,title,status,book_format,instance_id)
+		SELECT ?,0,'fixture-key','book','Fixture book','pending','ebook',id FROM service_instances`, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := s.ApproveRequest(adminID, id, nil)
+	if err != nil || reply.Status != StatusRequested || operations.Load() != 2 {
+		t.Fatalf("in-flight legacy approval = %+v, %v, with %d writes", reply, err, operations.Load())
+	}
+	var attributed bool
+	if err := s.db.QueryRow(`SELECT approved_by IS NULL AND deleted_approved_by=? AND status='requested' FROM request_log WHERE id=?`,
+		adminID, id).Scan(&attributed); err != nil || !attributed {
+		t.Fatalf("completed legacy decision lost attribution: %v, %v", attributed, err)
+	}
+}
 
 // newBookTestService builds a Service backed by an in-memory DB with one user
 // row (so request_log's user_id FK is satisfied). The book request_log path

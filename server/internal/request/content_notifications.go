@@ -20,7 +20,7 @@ func (s *Service) RequestedContentRecipients(ctx context.Context, event contentn
 	if len(candidates) == 0 || event.InstanceID == "" || (event.MediaType == "tv" && len(event.EpisodeIDs) == 0) {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.user_id,COALESCE(r.book_format,'') FROM request_log r
+	rows, err := s.db.QueryContext(ctx, `SELECT r.id,COALESCE(r.user_id,0),COALESCE(r.book_format,'') FROM request_log r
  WHERE r.instance_id=? AND r.media_type=? AND r.status NOT IN ('pending','denied')
  AND (? NOT IN ('movie','tv') OR r.tmdb_id=?)
  AND (r.user_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)) OR EXISTS

@@ -7,3 +7,5 @@ Turn folder choice back on. Using the test account, submit a request with the no
 As a user whose requests need approval, request seasons 1 and 3 of a show with at least three seasons. Once season status loads, check that only seasons 1 and 3 show Pending. Season 2 should stay unchecked and unselectable while approval is pending.
 
 Report issues with your device, iOS version, and server version.
+
+In Settings > Users, try removing a test account with a pending request. Check that the message identifies what to resolve and the account stays listed. Close the request, retry removal, and check that Approvals > History still attributes it to the deleted user.

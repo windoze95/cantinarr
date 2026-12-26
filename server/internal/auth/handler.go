@@ -381,6 +381,7 @@ func (h *Handler) HandleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.service.DeleteUser(claims.UserID, userID); err != nil {
+		var conflict userDeletionConflict
 		switch {
 		case errors.Is(err, ErrUserNotFound):
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
@@ -388,6 +389,10 @@ func (h *Handler) HandleDeleteUser(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "you cannot delete your own account"})
 		case errors.Is(err, ErrLastAdmin):
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot delete the last admin"})
+		case errors.Is(err, errDeleteUserForbidden):
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		case errors.As(err, &conflict):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": conflict.Error()})
 		default:
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete user"})
 		}

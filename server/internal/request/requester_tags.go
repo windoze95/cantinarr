@@ -430,10 +430,10 @@ func (h *Handler) RetryRequesterTag(w http.ResponseWriter, r *http.Request) {
 // Load after paginating request rows, so shared subscribers cannot duplicate
 // history rows or consume a page's limit. Older clients keep the summary.
 func loadRequesterTagStatus(ctx context.Context, tx *sql.Tx, requestID int64) (*RequesterTagStatus, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT j.user_id,COALESCE(u.username,''),j.format,j.state,j.message,j.tag_label,j.applied_at,
+	rows, err := tx.QueryContext(ctx, `SELECT j.user_id,COALESCE(u.username,h.username || ' (deleted)',''),j.format,j.state,j.message,j.tag_label,j.applied_at,
  COALESCE(j.state IN ('failed','retrying') AND `+tagEligibleSQL+` AND `+tagDeliveredSQL+`,0)
  FROM request_tag_jobs j JOIN request_log r ON r.id=j.request_id LEFT JOIN service_instances i ON i.id=r.instance_id
- LEFT JOIN users u ON u.id=j.user_id WHERE j.request_id=? ORDER BY j.user_id,j.format`, requestID)
+ LEFT JOIN users u ON u.id=j.user_id LEFT JOIN deleted_users h ON h.id=j.user_id WHERE j.request_id=? ORDER BY j.user_id,j.format`, requestID)
 	if err != nil {
 		return nil, err
 	}

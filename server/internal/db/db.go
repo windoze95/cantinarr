@@ -130,6 +130,13 @@ CREATE TABLE IF NOT EXISTS users (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Historical attribution only. These IDs never identify an account, grant or
+-- notification recipient. Retain only the local display name.
+CREATE TABLE IF NOT EXISTS deleted_users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS request_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER REFERENCES users(id),
@@ -167,6 +174,13 @@ CREATE TABLE IF NOT EXISTS book_request_waiters (
     request_id INTEGER NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     book_format TEXT NOT NULL DEFAULT 'both',
+    PRIMARY KEY (request_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS deleted_book_request_waiters (
+    request_id INTEGER NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES deleted_users(id),
+    book_format TEXT NOT NULL,
     PRIMARY KEY (request_id, user_id)
 );
 
@@ -1223,6 +1237,13 @@ func Open(dbPath string) (*sql.DB, error) {
 	// are ignored). Backfill statements run only when the column is first added
 	// so they execute exactly once per database.
 	migrations := []schemaMigration{
+		{alter: "ALTER TABLE request_log ADD COLUMN deleted_user_id INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE request_log ADD COLUMN deleted_approved_by INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE issues ADD COLUMN deleted_reporter_id INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE issue_messages ADD COLUMN deleted_author_id INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE agent_actions ADD COLUMN deleted_decided_by INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE agent_approval_rules ADD COLUMN deleted_created_by INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE agent_approval_rules ADD COLUMN rearmed_by INTEGER REFERENCES users(id) ON DELETE SET NULL"},
 		{alter: "ALTER TABLE user_ai_settings ADD COLUMN model_fallback_enabled BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN auto_add_users BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN tag_requests BOOLEAN NOT NULL DEFAULT 0"},

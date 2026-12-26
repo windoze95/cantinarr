@@ -143,7 +143,7 @@ func (s *Service) deliveryResponse(userID int64, ids []int64, title, instanceID 
 		var native, stored, park, canonical, savedTitle, mediaType, subscribedFormat string
 		var ownerID int64
 		var requestedAt time.Time
-		if err = s.db.QueryRow(`SELECT COALESCE(foreign_id,''),status,COALESCE(park_reason,''),title,requested_at,user_id,media_type FROM request_log WHERE id=?`, id).Scan(&native, &stored, &park, &savedTitle, &requestedAt, &ownerID, &mediaType); err != nil {
+		if err = s.db.QueryRow(`SELECT COALESCE(foreign_id,''),status,COALESCE(park_reason,''),title,requested_at,COALESCE(user_id,0),media_type FROM request_log WHERE id=?`, id).Scan(&native, &stored, &park, &savedTitle, &requestedAt, &ownerID, &mediaType); err != nil {
 			return nil, err
 		}
 		// Older native music approvals predate dispatch rows. Reading their

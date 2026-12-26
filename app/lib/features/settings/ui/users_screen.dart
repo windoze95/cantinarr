@@ -2,6 +2,7 @@ import '../../media_availability/ui/library_access_only_dialog.dart';
 import '../../notifications/ui/notification_labels.dart';
 import '../../media_access/ui/media_access_labels.dart';
 import 'package:cantinarr/l10n/l10n.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -196,10 +197,14 @@ class _UsersScreenState extends ConsumerState<UsersScreen> {
       }
     } catch (e) {
       if (mounted) {
+        final body = e is DioException ? e.response?.data : null;
+        final message = body is Map ? body['error'] : null;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-              content: Text(
-                  _friendlyError(e, context.l10n.settingsFailedToRemoveUser))),
+            content: Text(message is String && message.isNotEmpty
+                ? message
+                : context.l10n.settingsFailedToRemoveUser),
+          ),
         );
       }
     }

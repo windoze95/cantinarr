@@ -15,6 +15,45 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  testWidgets('a blocked removal shows the server action and can be retried',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const conflict = 'Finish request 42 in Approvals, then try again.';
+    final auth = _FakeAuthNotifier()..deleteConflict = conflict;
+    final dio = Dio(BaseOptions(baseUrl: 'https://cantinarr.example'))
+      ..httpClientAdapter = _CredentialsAdapter(provider: 'codex');
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          authProvider.overrideWith(() => auth),
+          backendClientProvider.overrideWithValue(dio),
+        ],
+        child: MaterialApp(theme: AppTheme.dark, home: const UsersScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> remove() async {
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Remove'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Remove'));
+      await tester.pumpAndSettle();
+    }
+
+    await remove();
+    expect(find.text(conflict), findsOneWidget);
+    expect(find.text('living-room'), findsOneWidget);
+
+    auth.deleteConflict = null;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await remove();
+    expect(find.text('living-room'), findsNothing);
+  });
+
   testWidgets('a kids account carries a Child tag, others do not',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(1000, 800));
@@ -1036,6 +1075,7 @@ class _FakeAuthNotifier extends AuthNotifier {
   final aiAccessUpdates = <(int, bool)>[];
   final connectTokenNames = <String>[];
   int configRefreshes = 0;
+  String? deleteConflict;
 
   @override
   Future<AuthState> build() async => AuthState(
@@ -1053,6 +1093,24 @@ class _FakeAuthNotifier extends AuthNotifier {
 
   @override
   Future<List<UserSummary>> listUsers() async => _users;
+
+  @override
+  Future<void> deleteUser(int userId) async {
+    final conflict = deleteConflict;
+    if (conflict != null) {
+      final request = RequestOptions(path: '/api/admin/users/$userId');
+      throw DioException.badResponse(
+        statusCode: 409,
+        requestOptions: request,
+        response: Response(
+          requestOptions: request,
+          statusCode: 409,
+          data: {'error': conflict},
+        ),
+      );
+    }
+    _users = _users.where((user) => user.id != userId).toList();
+  }
 
   @override
   Future<ConnectTokenResponse> generateConnectToken(String name) async {

@@ -9,8 +9,79 @@ import (
 	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/arr"
+	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/db"
 )
+
+func TestDeletedRuleCreatorAndIssueAudit(t *testing.T) {
+	s, fx, _, _, proposed := autoApprovalFixture(t)
+	for _, q := range []string{
+		`INSERT INTO users(id,username,password_hash,role) VALUES(111,'other-admin','','admin'),(112,'regular','','user')`,
+		`INSERT INTO issues(id,source,status,reporter_id,tmdb_id,media_type,title,closed_at,instance_id,category)
+		 SELECT 900,'user','resolved',id,12,'movie','Reported title',CURRENT_TIMESTAMP,'fixture-library','other' FROM users WHERE username='admin'`,
+		`INSERT INTO issues(id,source,status,reporter_id,tmdb_id,media_type,title,instance_id,category)
+		 SELECT 901,'user','open',id,12,'movie','Reported title','fixture-library','other' FROM users WHERE username='admin'`,
+		`INSERT INTO issue_messages(issue_id,author_kind,author_id,body) SELECT 900,'admin',id,'Audit message' FROM users WHERE username='admin'`,
+		`INSERT INTO agent_actions(issue_id,kind,status,fingerprint,decided_by,decided_at,executed_at)
+		 SELECT 900,'rescan','executed','audit',id,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM users WHERE username='admin'`,
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ruleID, err := s.createOrReactivateApprovalRule(testAdminID, 0, "Waiting to import", ActionManualImport, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.NewService(s.db, "synthetic").DeleteUser(111, testAdminID); err != nil {
+		t.Fatal(err)
+	}
+	s.sweepAutoApprovals(time.Now().UTC())
+	act, err := s.GetAction(proposed)
+	if err != nil || act.Status != ActionProposed || fx.count() != 0 {
+		t.Fatalf("paused rule ran: %+v, %v", act, err)
+	}
+	rule, err := s.GetApprovalRule(ruleID)
+	if err != nil || rule.Status != ApprovalRulePaused || rule.CreatedByName == nil || *rule.CreatedByName != "admin (deleted)" {
+		t.Fatalf("deleted creator: %+v, %v", rule, err)
+	}
+	if _, err := s.ResumeApprovalRule(112, ruleID); !errors.Is(err, errRuleAdminRequired) {
+		t.Fatalf("non-admin resume: %v", err)
+	}
+	if _, err := s.createOrReactivateApprovalRule(testAdminID, 0, "Waiting to import", ActionManualImport, ""); !errors.Is(err, errRuleAdminRequired) {
+		t.Fatalf("deleted admin rearm: %v", err)
+	}
+	issue, err := s.GetIssue(900)
+	if err != nil || issue.ReporterID != nil || issue.ReporterName == nil || *issue.ReporterName != "admin (deleted)" ||
+		canAccessIssue(&auth.Claims{UserID: testAdminID, Role: auth.RoleUser}, issue) {
+		t.Fatalf("reporter attribution or access: %+v, %v", issue, err)
+	}
+	var duplicate *IssueReopenConflict
+	if _, err := s.ReopenIssueByAdmin(context.Background(), 111, 900); !errors.As(err, &duplicate) || duplicate.ExistingIssueID != 901 {
+		t.Fatalf("reopening lost same-reporter deduplication: %v", err)
+	}
+	thread, err := s.IssueThread(900)
+	if err != nil || len(thread) != 1 || thread[0].AuthorName == nil || *thread[0].AuthorName != "admin (deleted)" || thread[0].Body != "Audit message" {
+		t.Fatalf("thread audit: %+v, %v", thread, err)
+	}
+	activity, err := s.GetIssueActivity(900)
+	if err != nil || len(activity.Actions) != 1 {
+		t.Fatalf("action audit: %+v, %v", activity, err)
+	}
+	saved := activity.Actions[0]
+	if saved.AutoApproved || saved.DecidedBy == nil || *saved.DecidedBy != testAdminID ||
+		saved.DecidedByName == nil || *saved.DecidedByName != "admin (deleted)" {
+		t.Fatalf("historical human decision: %+v", saved)
+	}
+	rule, err = s.ResumeApprovalRule(111, ruleID)
+	if err != nil || rule.Status != ApprovalRuleActive || rule.CreatedByName == nil || *rule.CreatedByName != "admin (deleted)" {
+		t.Fatalf("deliberate rearm changed creation audit: %+v, %v", rule, err)
+	}
+	s.sweepAutoApprovals(time.Now().UTC())
+	if fx.count() != 1 {
+		t.Fatalf("after deliberate rearm, executor ran %d times", fx.count())
+	}
+}
 
 // autoApprovalFixture is approvalFixture's shape for the surface standing rules
 // act on: an AUTO-detected issue carrying an Import Doctor problem label, whose
@@ -467,7 +538,7 @@ func TestDurableRetryDoesNotRePauseResumedRule(t *testing.T) {
 	if rule := ruleRow(t, svc, ruleID); rule.Status != ApprovalRulePaused {
 		t.Fatalf("setup: rule not paused: %+v", rule)
 	}
-	if _, err := svc.ResumeApprovalRule(ruleID); err != nil {
+	if _, err := svc.ResumeApprovalRule(testAdminID, ruleID); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
 
@@ -676,7 +747,7 @@ func TestRulesCRUDLifecycle(t *testing.T) {
 	if err != nil || again.Status != ApprovalRulePaused || *again.PausedReason != *paused.PausedReason {
 		t.Fatalf("double pause = %+v (%v)", again, err)
 	}
-	resumed, err := svc.ResumeApprovalRule(ruleID)
+	resumed, err := svc.ResumeApprovalRule(testAdminID, ruleID)
 	if err != nil || resumed.Status != ApprovalRuleActive || resumed.PausedReason != nil || resumed.PausedAt != nil {
 		t.Fatalf("resume = %+v (%v)", resumed, err)
 	}

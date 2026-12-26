@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windoze95/cantinarr-server/internal/auth"
 	projectdb "github.com/windoze95/cantinarr-server/internal/db"
 )
 
@@ -95,6 +96,38 @@ func capture(s *Service) *[]map[string]any {
 		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"id":"123456789012345678"}`))}, nil
 	})
 	return &messages
+}
+
+func TestDeletedRequesterDoesNotDropSharedBookNotification(t *testing.T) {
+	s := fixture(t)
+	allEvents(t, s)
+	execSQL(t, s, `INSERT INTO users(id,username,password_hash,role) VALUES(2,'admin','','admin'),(3,'reader','','user'),(4,'reviewer','','admin')`)
+	optIn(t, s, 1, viewerDiscord)
+	optIn(t, s, 3, roleDiscord)
+	book, movie := seed(t, s, "book"), seed(t, s, "movie")
+	execSQL(t, s, `INSERT INTO book_request_waiters(request_id,user_id,book_format) VALUES(?,3,'ebook')`, book)
+	execSQL(t, s, `UPDATE request_log SET approved_by=4 WHERE id IN (?,?)`, book, movie)
+	s.NotifyUser(1, "request_decision", map[string]any{"request_id": movie, "decision": "approved"})
+	admin := auth.NewService(s.db, "synthetic")
+	for _, id := range []int64{1, 4} {
+		if err := admin.DeleteUser(2, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.NotifyUser(3, "request_decision", map[string]any{"request_id": book, "decision": "approved"})
+	messages := capture(s)
+	for range 2 {
+		if err := s.deliverOne(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*messages) != 1 {
+		t.Fatalf("sent %d messages; want only the shared book decision", len(*messages))
+	}
+	mentions := (*messages)[0]["allowed_mentions"].(map[string]any)["users"]
+	if !reflect.DeepEqual(mentions, []any{roleDiscord}) {
+		t.Fatalf("shared book mentions = %v", mentions)
+	}
 }
 
 func TestLifecycleEventsAreDistinctAndMentionsRecheckConsent(t *testing.T) {

@@ -44,6 +44,38 @@ type harness struct {
 	local    int64
 }
 
+func TestDeletedRequesterRemainsInSeerrLedgerOnly(t *testing.T) {
+	h := newHarness(t)
+	id := h.request(h.local, "movie", 550, "Fixture movie", "requested", "2026-01-10 09:00:00")
+	h.exec(`INSERT INTO users(id,username,password_hash,role) VALUES(900,'reviewer','','admin')`)
+	h.exec(`UPDATE request_log SET approved_by=900,decided_at=CURRENT_TIMESTAMP WHERE id=?`, id)
+	s := auth.NewService(h.db, "synthetic")
+	if err := s.DeleteUser(h.admin, h.local); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteUser(h.admin, 900); err != nil {
+		t.Fatal(err)
+	}
+	status, page := h.get(fmt.Sprintf("/api/v1/request?requestedBy=%d", h.local))
+	items := results(t, page)
+	if status != http.StatusOK || len(items) != 1 || items[0]["id"] != float64(id) {
+		t.Fatalf("historical ledger filter: %d %+v", status, page)
+	}
+	for key, wantID := range map[string]int64{"requestedBy": h.local, "modifiedBy": 900} {
+		actor, ok := items[0][key].(map[string]any)
+		if !ok || actor["id"] != float64(wantID) || actor["permissions"] != float64(0) ||
+			!strings.HasSuffix(fmt.Sprint(actor["displayName"]), " (deleted)") {
+			t.Fatalf("%s: %+v", key, actor)
+		}
+	}
+	if status, _ := h.get(fmt.Sprintf("/api/v1/user/%d", h.local)); status != http.StatusNotFound {
+		t.Fatalf("deleted requester in account endpoint: %d", status)
+	}
+	if status, _ := h.get("/api/v1/user"); status != http.StatusOK {
+		t.Fatalf("user index with detached request: %d", status)
+	}
+}
+
 type fakeRadarr struct {
 	movies string
 	fail   bool
