@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/windoze95/cantinarr-server/internal/auth"
@@ -64,6 +65,81 @@ func TestAdminHistoryDecisionsDoNotUseAvailability(t *testing.T) {
 			}
 			if tc.reason != item.DenyReason || item.Requesters[0].Username != "requester" {
 				t.Fatalf("record metadata lost: %+v", item)
+			}
+		})
+	}
+}
+
+func TestDeleteUserTVFollowHistory(t *testing.T) {
+	for _, decision := range []string{"denied", "cancelled", "active", "paused", "outstanding delivery"} {
+		t.Run(decision, func(t *testing.T) {
+			s, uid, admin := seedAdminHistory(t)
+			var enabled bool
+			if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&enabled); err != nil || !enabled {
+				t.Fatalf("foreign_keys = %v, %v", enabled, err)
+			}
+			id := historyInsert(t, s, uid, "tv", "Synthetic show", StatusPending, "", "", nil)
+			exec := func(query string) {
+				t.Helper()
+				if _, err := s.db.Exec(query, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`UPDATE request_log SET tmdb_id=200 WHERE id=?`)
+			exec(`INSERT INTO request_tv_targets(request_id,snapshot) VALUES(?, '{"source_seasons":[1],"target_seasons":[1],"explicit_missing":true}')`)
+			exec(`INSERT INTO request_tv_follows(request_id,created_at,updated_at) VALUES(?,1,1)`)
+			exec(`INSERT INTO request_dispatch(request_id,state) VALUES(?,'approval')`)
+			accounts := auth.NewService(s.db, "synthetic")
+			switch decision {
+			case "active", "paused":
+				exec(`UPDATE request_log SET status='requested' WHERE id=?`)
+				exec(`UPDATE request_dispatch SET state='complete' WHERE request_id=?`)
+				if decision == "paused" {
+					exec(`UPDATE request_tv_follows SET state='paused',pause_code='search_uncertain' WHERE request_id=?`)
+				}
+				if err := accounts.DeleteUser(admin, uid); err == nil || !strings.Contains(err.Error(), "Stop following") {
+					t.Fatalf("expected follow conflict, got %v", err)
+				}
+				return
+			case "cancelled":
+				if _, err := s.DeliveryAction(context.Background(), uid, id, "cancel", ""); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := s.DenyRequest(admin, id, "Declined"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			follows, err := s.tvFollowing(uid, 200, "")
+			if err != nil || len(follows) != 1 || follows[0].State != "stopped" || follows[0].CanStop {
+				t.Fatalf("effective following = %+v, %v", follows, err)
+			}
+			var raw string
+			if err := s.db.QueryRow(`SELECT state FROM request_tv_follows WHERE request_id=?`, id).Scan(&raw); err != nil || raw != "active" {
+				t.Fatalf("stored follow = %q, %v", raw, err)
+			}
+			if decision == "outstanding delivery" {
+				exec(`UPDATE request_dispatch SET state='retry' WHERE request_id=?`)
+				if err := accounts.DeleteUser(admin, uid); err == nil || !strings.Contains(err.Error(), "Finish or close") {
+					t.Fatalf("expected delivery conflict, got %v", err)
+				}
+				return
+			}
+			if err := accounts.DeleteUser(admin, uid); err != nil {
+				t.Fatalf("delete after %s: %v", decision, err)
+			}
+			page, err := s.adminHistory(context.Background(), adminHistoryFilter{UserID: uid, Limit: 10})
+			if err != nil || len(page.Requests) != 1 {
+				t.Fatalf("saved TV history = %+v, %v", page, err)
+			}
+			row := page.Requests[0]
+			if row.ID != id || row.Decision != decision || (row.DecidedBy == "reviewer") != (decision == "denied") ||
+				len(row.Requesters) != 1 || row.Requesters[0].UserID != uid || row.Requesters[0].Username != "requester (deleted)" {
+				t.Fatalf("wrong decision or attribution: %+v", row)
+			}
+			var violations int
+			if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&violations); err != nil || violations != 0 {
+				t.Fatalf("FK violations = %d, %v", violations, err)
 			}
 		})
 	}

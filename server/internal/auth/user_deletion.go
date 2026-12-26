@@ -29,8 +29,10 @@ func prepareUserDeletion(tx *sql.Tx, userID int64) error {
 		    AND EXISTS (SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id AND d.state NOT IN ('complete','cancelled'))
 		  ORDER BY r.id LIMIT 1`,
 			"Movie request %d still uses this administrator's approval for delivery. Finish or close it in Approvals, then try again."},
+		// Denial and cancellation both store 'denied' and stop scheduling
+		// without rewriting the follow. Outstanding dispatches are checked above.
 		{`SELECT f.request_id FROM request_tv_follows f JOIN request_log r ON r.id=f.request_id
-		  WHERE r.user_id=?1 AND f.state<>'stopped' ORDER BY f.request_id LIMIT 1`,
+		  WHERE r.user_id=?1 AND r.status<>'denied' AND f.state<>'stopped' ORDER BY f.request_id LIMIT 1`,
 			"Request %d still follows TV episodes. Stop following it, then try again."},
 		{`SELECT j.request_id FROM request_tag_jobs j JOIN request_log r ON r.id=j.request_id
 		  LEFT JOIN service_instances i ON i.id=r.instance_id
