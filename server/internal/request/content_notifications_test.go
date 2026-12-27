@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/contentnotify"
 )
 
@@ -111,7 +112,53 @@ func TestRequestedBookWaitersAndFormatSpecificRekey(t *testing.T) {
 	if err != nil || allowed {
 		t.Fatalf("owner waiter precedence: %v %v", allowed, err)
 	}
-
+	if _, err := s.db.Exec(`INSERT INTO users(id,username,password_hash,role) VALUES(993,'reviewer','','admin'),(994,'other admin','','admin')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE request_log SET approved_by=993 WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	admin := auth.NewService(s.db, "synthetic")
+	if err := admin.DeleteUser(993, owner); err != nil {
+		t.Fatal(err)
+	}
+	event := contentnotify.Import{MediaType: "book", InstanceID: instance, ForeignID: "audio-key", Format: "audiobook"}
+	got, err := s.RequestedContentRecipients(context.Background(), event, []int64{owner, 991, 992})
+	if fmt.Sprint(got) != "[992]" || err != nil {
+		t.Fatalf("after owner deletion, audio recipients: %v %v", got, err)
+	}
+	delivery, err := s.DeliveryByID(992, id, false)
+	if err != nil || len(delivery.Delivery) != 1 || delivery.Delivery[0].Format != "audiobook" || delivery.Delivery[0].CanManage {
+		t.Fatalf("waiter delivery = %+v, %v", delivery, err)
+	}
+	history, err := s.GetRequests(992)
+	if err != nil || len(history) != 1 || history[0].RequestID != id || history[0].BookFormat != "audiobook" {
+		t.Fatalf("waiter history = %+v, %v", history, err)
+	}
+	if err := admin.DeleteUser(993, 991); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeliveryByID(991, id, false); err == nil {
+		t.Fatal("historical subscription authorized delivery details")
+	}
+	event.ForeignID, event.Format = "ebook-key", "ebook"
+	if got, err := s.RequestedContentRecipients(context.Background(), event, []int64{owner, 991, 992}); len(got) != 0 || err != nil {
+		t.Fatalf("deleted readers still receive book: %v %v", got, err)
+	}
+	if err := admin.DeleteUser(994, 993); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.adminHistory(context.Background(), adminHistoryFilter{UserID: 991, Limit: 10})
+	if err != nil || len(page.Requests) != 1 {
+		t.Fatalf("deleted subscriber's admin history = %+v, %v", page, err)
+	}
+	row := page.Requests[0]
+	if row.ID != id || row.Decision != "approved" || row.DecidedBy != "reviewer (deleted)" ||
+		len(row.Requesters) != 3 || row.Requesters[0].UserID != owner ||
+		row.Requesters[0].BookFormat != "ebook" || row.Requesters[1].Username != "991 (deleted)" ||
+		row.Requesters[2].BookFormat != "audiobook" {
+		t.Fatalf("retained decision and participants: %+v", row)
+	}
 }
 
 func TestRequestedTVUsesImportedEpisodeAndSavedSeason(t *testing.T) {

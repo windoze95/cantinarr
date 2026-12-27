@@ -28,6 +28,8 @@ const (
 	ApprovalRulePaused = "paused"
 )
 
+var errRuleAdminRequired = errors.New("admin access required to arm an approval rule")
+
 // Server-authored automatic pause reasons (fixed copy; shown on the rules
 // surface and echoed in the issue-thread evidence message).
 const (
@@ -136,11 +138,13 @@ func approvalRuleLabel(problemKind string, kind ActionKind, facet string) string
 func (s *Service) ListApprovalRules() ([]AgentApprovalRule, error) {
 	rows, err := s.db.Query(
 		`SELECT r.id, r.problem_kind, r.action_kind, r.action_facet, r.status,
-		        r.paused_reason, r.paused_at, r.paused_by_issue_id, r.created_by, u.username, r.seed_action_id,
+		        r.paused_reason, r.paused_at, r.paused_by_issue_id, COALESCE(r.created_by,r.deleted_created_by),
+		        COALESCE(u.username,h.username || ' (deleted)'), r.seed_action_id,
 		        r.approved_count, r.resolved_count, r.last_approved_at, r.last_resolved_at,
 		        r.created_at, r.updated_at
 		 FROM agent_approval_rules r
 		 LEFT JOIN users u ON u.id = r.created_by
+		 LEFT JOIN deleted_users h ON h.id = r.deleted_created_by
 		 ORDER BY r.id DESC`,
 	)
 	if err != nil {
@@ -176,7 +180,7 @@ func (s *Service) manualApprovalsSince(rule *AgentApprovalRule) int64 {
 		 FROM agent_actions a
 		 JOIN issues i ON i.id = a.issue_id
 		 WHERE a.kind = ? AND i.problem_kind = ?
-		   AND a.decided_by IS NOT NULL AND a.executed_at IS NOT NULL
+		   AND COALESCE(a.decided_by,a.deleted_decided_by) IS NOT NULL AND a.executed_at IS NOT NULL
 		   AND a.decided_at >= ?`,
 		rule.ActionKind, rule.ProblemKind, rule.PausedAt.UTC(),
 	)
@@ -202,11 +206,13 @@ func (s *Service) manualApprovalsSince(rule *AgentApprovalRule) int64 {
 func (s *Service) GetApprovalRule(ruleID int64) (*AgentApprovalRule, error) {
 	row := s.db.QueryRow(
 		`SELECT r.id, r.problem_kind, r.action_kind, r.action_facet, r.status,
-		        r.paused_reason, r.paused_at, r.paused_by_issue_id, r.created_by, u.username, r.seed_action_id,
+		        r.paused_reason, r.paused_at, r.paused_by_issue_id, COALESCE(r.created_by,r.deleted_created_by),
+		        COALESCE(u.username,h.username || ' (deleted)'), r.seed_action_id,
 		        r.approved_count, r.resolved_count, r.last_approved_at, r.last_resolved_at,
 		        r.created_at, r.updated_at
 		 FROM agent_approval_rules r
 		 LEFT JOIN users u ON u.id = r.created_by
+		 LEFT JOIN deleted_users h ON h.id = r.deleted_created_by
 		 WHERE r.id = ?`,
 		ruleID,
 	)
@@ -281,23 +287,22 @@ func scanApprovalRule(row rowScanner) (*AgentApprovalRule, error) {
 // existing (possibly paused) triple only re-arms — creator, seed, and counters
 // are preserved so the audit trail survives pause/resume cycles.
 func (s *Service) createOrReactivateApprovalRule(adminID, seedActionID int64, problemKind string, kind ActionKind, facet string) (int64, error) {
-	if _, err := s.db.Exec(
+	var ruleID int64
+	err := s.db.QueryRow(
 		`INSERT INTO agent_approval_rules
 		   (problem_kind, action_kind, action_facet, status, created_by, seed_action_id)
-		 VALUES (?, ?, ?, ?, ?, ?)
+		 SELECT ?, ?, ?, 'active', id, ? FROM users WHERE id=? AND role='admin'
 		 ON CONFLICT(problem_kind, action_kind, action_facet) DO UPDATE SET
-		   status = ?, paused_reason = NULL, paused_at = NULL, updated_at = CURRENT_TIMESTAMP`,
-		problemKind, string(kind), facet, ApprovalRuleActive, sqlNullInt64(adminID), sqlNullInt64(seedActionID),
-		ApprovalRuleActive,
-	); err != nil {
-		return 0, fmt.Errorf("arm approval rule: %w", err)
+		   rearmed_by = CASE WHEN agent_approval_rules.status='paused' THEN excluded.created_by ELSE agent_approval_rules.rearmed_by END,
+		   status = 'active', paused_reason = NULL, paused_at = NULL, paused_by_issue_id=NULL, updated_at = CURRENT_TIMESTAMP
+		 RETURNING id`,
+		problemKind, string(kind), facet, sqlNullInt64(seedActionID), adminID,
+	).Scan(&ruleID)
+	if err == sql.ErrNoRows {
+		return 0, errRuleAdminRequired
 	}
-	var ruleID int64
-	if err := s.db.QueryRow(
-		"SELECT id FROM agent_approval_rules WHERE problem_kind = ? AND action_kind = ? AND action_facet = ?",
-		problemKind, string(kind), facet,
-	).Scan(&ruleID); err != nil {
-		return 0, fmt.Errorf("load armed approval rule: %w", err)
+	if err != nil {
+		return 0, fmt.Errorf("arm approval rule: %w", err)
 	}
 	return ruleID, nil
 }
@@ -318,14 +323,26 @@ func (s *Service) PauseApprovalRule(ruleID int64) (*AgentApprovalRule, error) {
 }
 
 // ResumeApprovalRule re-arms a paused rule. Idempotent on an active rule.
-func (s *Service) ResumeApprovalRule(ruleID int64) (*AgentApprovalRule, error) {
-	if _, err := s.db.Exec(
+func (s *Service) ResumeApprovalRule(adminID, ruleID int64) (*AgentApprovalRule, error) {
+	res, err := s.db.Exec(
 		`UPDATE agent_approval_rules
-		 SET status = ?, paused_reason = NULL, paused_at = NULL, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = ?`,
-		ApprovalRuleActive, ruleID, ApprovalRulePaused,
-	); err != nil {
+		 SET status = ?, paused_reason = NULL, paused_at = NULL, paused_by_issue_id=NULL, rearmed_by=?, updated_at = CURRENT_TIMESTAMP
+		 WHERE id = ? AND status = ? AND EXISTS(SELECT 1 FROM users WHERE id=? AND role='admin')`,
+		ApprovalRuleActive, adminID, ruleID, ApprovalRulePaused, adminID,
+	)
+	if err != nil {
 		return nil, fmt.Errorf("resume approval rule: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		var allowed bool
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND role='admin')`, adminID).Scan(&allowed); err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, errRuleAdminRequired
+		}
 	}
 	return s.GetApprovalRule(ruleID)
 }
@@ -734,7 +751,7 @@ func (s *Service) ListRuleCandidates() ([]RuleCandidate, error) {
 	rows, err := s.db.Query(
 		`SELECT i.problem_kind, a.kind, COALESCE(NULLIF(a.approved_params, ''), a.params), a.decided_at
 		 FROM agent_actions a JOIN issues i ON i.id = a.issue_id
-		 WHERE a.decided_by IS NOT NULL AND a.executed_at IS NOT NULL AND a.status = ?
+		 WHERE COALESCE(a.decided_by,a.deleted_decided_by) IS NOT NULL AND a.executed_at IS NOT NULL AND a.status = ?
 		   AND i.problem_kind IS NOT NULL AND i.problem_kind != ''`,
 		ActionExecuted,
 	)

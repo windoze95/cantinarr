@@ -145,7 +145,9 @@ func (s *Service) scanAvailability(ctx context.Context) error {
 		t := tables(c.destination)
 		rows, err := s.db.Query(`SELECT r.id,COALESCE(a.observed_key,'') FROM request_log r
 	LEFT JOIN `+t.receipts+` a ON a.request_id=r.id AND a.epoch=? AND `+t.owner+`=?
-	WHERE r.status!='denied' AND r.instance_id IS NOT NULL AND NOT (a.request_id IS NOT NULL AND (
+	WHERE r.status!='denied' AND r.instance_id IS NOT NULL
+	 AND (r.user_id IS NOT NULL OR (r.media_type='book' AND EXISTS(SELECT 1 FROM book_request_waiters w WHERE w.request_id=r.id)))
+	 AND NOT (a.request_id IS NOT NULL AND (
 	 (r.media_type IN ('movie','music') AND json_array_length(a.seen)>0) OR
 	 (r.media_type='book' AND json_array_length(a.seen)>=CASE WHEN r.book_format='both' OR COALESCE(r.book_format,'')='' THEN 2 ELSE 1 END)))`, c.AvailabilityEpoch, c.destination)
 		if err != nil {

@@ -284,6 +284,7 @@ type AgentAction struct {
 	Risk           string           `json:"risk"`      // compatibility/audit field; all current actions are mutating and gated
 	Status         string           `json:"status"`    // see Action* consts
 	DecidedBy      *int64           `json:"decided_by"`
+	DecidedByName  *string          `json:"decided_by_name,omitempty"`
 	DecidedAt      *time.Time       `json:"decided_at"`
 	DenyReason     *string          `json:"deny_reason"`
 	ExecutedAt     *time.Time       `json:"executed_at"`

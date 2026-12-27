@@ -330,12 +330,20 @@ func (h *Handler) requestFor(row request.LedgerRow, titles map[request.LedgerKey
 		Seasons:     []seerrSeasonRequest{},
 		RequestedBy: h.userFor(v, row.UserID),
 	}
+	if row.DeletedRequesterName != "" {
+		out.RequestedBy = unknownUser(row.UserID)
+		out.RequestedBy.DisplayName = row.DeletedRequesterName + " (deleted)"
+	}
 	if row.QualityProfileID != 0 {
 		profile := row.QualityProfileID
 		out.ProfileID = &profile
 	}
 	if row.ApprovedBy != 0 {
 		modifier := h.userFor(v, row.ApprovedBy)
+		if row.DeletedApproverName != "" {
+			modifier = unknownUser(row.ApprovedBy)
+			modifier.DisplayName = row.DeletedApproverName + " (deleted)"
+		}
 		out.ModifiedBy = &modifier
 	}
 	for _, n := range row.Seasons {

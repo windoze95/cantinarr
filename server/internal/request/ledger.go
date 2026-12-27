@@ -56,10 +56,12 @@ type LedgerRow struct {
 	// library (and so the media server) uses. Explicit selections and target
 	// snapshots resolve exactly; a coarse legacy scope resolves against the
 	// live series when the title is in a library and stays empty otherwise.
-	Seasons     []int
-	ApprovedBy  int64
-	RequestedAt time.Time
-	DecidedAt   *time.Time
+	Seasons              []int
+	ApprovedBy           int64
+	DeletedRequesterName string
+	DeletedApproverName  string
+	RequestedAt          time.Time
+	DecidedAt            *time.Time
 
 	seasonScope string
 }
@@ -145,13 +147,15 @@ type ledgerSnapshot struct {
 }
 
 func (s *Service) ledgerRows(f LedgerFilter) ([]LedgerRow, error) {
-	query := `SELECT r.id, COALESCE(r.user_id, 0), r.tmdb_id, COALESCE(r.tvdb_id, 0), r.media_type, r.title, r.status,
+	query := `SELECT r.id, COALESCE(r.user_id, r.deleted_user_id, 0), r.tmdb_id, COALESCE(r.tvdb_id, 0), r.media_type, r.title, r.status,
 	       COALESCE(r.add_failure_reason, ''), COALESCE(r.instance_id, ''), COALESCE(r.quality_profile_id, 0),
-	       COALESCE(r.season_scope, ''), COALESCE(r.approved_by, 0), r.requested_at, r.decided_at,
-	       COALESCE(t.snapshot, ''), COALESCE(c.tvdb_id, 0)
+	       COALESCE(r.season_scope, ''), COALESCE(r.approved_by, r.deleted_approved_by, 0), r.requested_at, r.decided_at,
+	       COALESCE(t.snapshot, ''), COALESCE(c.tvdb_id, 0), COALESCE(du.username,''), COALESCE(da.username,'')
 	FROM request_log r
 	LEFT JOIN request_tv_targets t ON t.request_id = r.id
 	LEFT JOIN tmdb_tvdb_cache c ON r.media_type = 'tv' AND c.tmdb_id = r.tmdb_id
+	LEFT JOIN deleted_users du ON du.id=r.deleted_user_id
+	LEFT JOIN deleted_users da ON da.id=r.deleted_approved_by
 	WHERE r.media_type IN ('movie', 'tv')`
 	var args []interface{}
 	if f.MediaType != "" {
@@ -163,7 +167,7 @@ func (s *Service) ledgerRows(f LedgerFilter) ([]LedgerRow, error) {
 		args = append(args, f.TmdbID)
 	}
 	if f.UserID != 0 {
-		query += " AND r.user_id = ?"
+		query += " AND COALESCE(r.user_id,r.deleted_user_id) = ?"
 		args = append(args, f.UserID)
 	}
 	if f.RequestID != 0 {
@@ -187,7 +191,7 @@ func (s *Service) ledgerRows(f LedgerFilter) ([]LedgerRow, error) {
 		)
 		if err := rows.Scan(&r.ID, &r.UserID, &r.TmdbID, &r.TVDBID, &r.MediaType, &r.Title, &r.Stored,
 			&addFailure, &r.InstanceID, &r.QualityProfileID, &r.seasonScope, &r.ApprovedBy, &r.RequestedAt, &decidedAt,
-			&snapshot, &cachedTVDB); err != nil {
+			&snapshot, &cachedTVDB, &r.DeletedRequesterName, &r.DeletedApproverName); err != nil {
 			return nil, fmt.Errorf("ledger scan: %w", err)
 		}
 		r.AddFailed = addFailure != ""

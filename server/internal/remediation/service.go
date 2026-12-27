@@ -640,7 +640,7 @@ func (s *Service) notifyIssueBatch(source string, count int) {
 // GetIssue loads one issue row (without its thread).
 func (s *Service) GetIssue(issueID int64) (*Issue, error) {
 	row := s.db.QueryRow(
-		`SELECT i.id, i.source, i.status, i.category, i.reporter_id, u.username,
+		`SELECT i.id, i.source, i.status, i.category, i.reporter_id, COALESCE(u.username,h.username || ' (deleted)'),
 		        i.tmdb_id, i.tvdb_id, i.media_type, i.title, i.season_number, i.episode_number,
 		        i.detail, i.occurrences, i.read, i.resolution, i.resolution_kind,
 		        i.created_at, i.updated_at, i.closed_at,
@@ -649,6 +649,7 @@ func (s *Service) GetIssue(issueID int64) (*Issue, error) {
                  CASE WHEN i.source = 'system' AND i.dedupe_key GLOB 'system:ai-model-fallback:shared:*' THEN '/settings/credentials'
                       WHEN i.source = 'system' AND i.dedupe_key GLOB 'system:ai-model-fallback:personal:*' THEN '/settings/ai' ELSE '' END
 		 FROM issues i LEFT JOIN users u ON u.id = i.reporter_id
+		 LEFT JOIN deleted_users h ON h.id=i.deleted_reporter_id
 		 WHERE i.id = ?`,
 		issueID,
 	)
@@ -668,8 +669,9 @@ func (s *Service) GetIssue(issueID int64) (*Issue, error) {
 // IssueThread returns an issue's append-only message thread, oldest first.
 func (s *Service) IssueThread(issueID int64) ([]IssueMessage, error) {
 	rows, err := s.db.Query(
-		`SELECT m.id, m.author_kind, u.username, m.body, m.created_at
+		`SELECT m.id, m.author_kind, COALESCE(u.username,h.username || ' (deleted)'), m.body, m.created_at
 		 FROM issue_messages m LEFT JOIN users u ON u.id = m.author_id
+		 LEFT JOIN deleted_users h ON h.id=m.deleted_author_id
 		 WHERE m.issue_id = ? ORDER BY m.id ASC`,
 		issueID,
 	)
@@ -1087,7 +1089,7 @@ func (s *Service) ListIssues(status string, closedLimit int) ([]Issue, int64, er
 	if closedLimit > maxClosedIssueHistory {
 		closedLimit = maxClosedIssueHistory
 	}
-	query := `SELECT i.id, i.source, i.status, i.category, i.reporter_id, u.username,
+	query := `SELECT i.id, i.source, i.status, i.category, i.reporter_id, COALESCE(u.username,h.username || ' (deleted)'),
 	                 i.tmdb_id, i.tvdb_id, i.media_type, i.title, i.season_number, i.episode_number,
 	                 i.detail, i.occurrences, i.read, i.resolution, i.resolution_kind,
 	                 i.created_at, i.updated_at, i.closed_at,
@@ -1095,7 +1097,8 @@ func (s *Service) ListIssues(status string, closedLimit int) ([]Issue, int64, er
 	                 COALESCE(i.dedupe_key, '') LIKE 'system:prevention:%',
                  CASE WHEN i.source = 'system' AND i.dedupe_key GLOB 'system:ai-model-fallback:shared:*' THEN '/settings/credentials'
                       WHEN i.source = 'system' AND i.dedupe_key GLOB 'system:ai-model-fallback:personal:*' THEN '/settings/ai' ELSE '' END
-	          FROM issues i LEFT JOIN users u ON u.id = i.reporter_id`
+	          FROM issues i LEFT JOIN users u ON u.id = i.reporter_id
+	          LEFT JOIN deleted_users h ON h.id=i.deleted_reporter_id`
 	const order = " ORDER BY i.updated_at DESC, i.id DESC"
 
 	collect := func(into []Issue, where string, args ...any) ([]Issue, error) {

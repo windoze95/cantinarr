@@ -105,7 +105,7 @@ func loadUsers(db *sql.DB) (map[int64]*userView, error) {
 		return nil, err
 	}
 
-	counts, err := db.Query(`SELECT user_id, COUNT(*) FROM request_log WHERE media_type IN ('movie', 'tv') GROUP BY user_id`)
+	counts, err := db.Query(`SELECT user_id, COUNT(*) FROM request_log WHERE media_type IN ('movie', 'tv') AND user_id IS NOT NULL GROUP BY user_id`)
 	if err != nil {
 		return nil, fmt.Errorf("count requests: %w", err)
 	}
