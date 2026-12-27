@@ -6,7 +6,7 @@ Use the [run template](../run-template.md) to record executions of these cases.
 
 ## Install, upgrade, persistence, and operations
 
-- [ ] `OPS-001` · P0 · UI/API — Start with an empty `/config`; complete first-run setup and verify one admin, a writable WAL database, and a generated encryption key are created.
+- [ ] `OPS-001` · P0 · UI/API — Start with an empty `/config`; read `setup-token` privately from the platform's data mount and enter it in the bundled web app. Verify one admin, a writable WAL database, and a generated encryption key are created, and the token file is removed. Keep the token and password out of evidence.
 - [ ] `OPS-005` · P0 · CHAOS — Rotate `CANTINARR_JWT_SECRET`; verify permanent device sessions refresh successfully and nobody is signed out solely because of rotation.
 - [ ] `OPS-006` · P0 · SEC — Remove or replace the encryption key while retaining the DB; verify encrypted values fail closed with actionable server diagnostics and are never exposed as ciphertext/plaintext to clients.
 - [ ] `OPS-007` · P0 · API — Upgrade a copy of the oldest supported populated database to the candidate; verify all in-code migrations run once and existing accounts, grants, requests, and notification defaults remain correct, and that a pre-instance Plex link (settings-table token, selected server, invited users) boots into a Plex instance with those users granted and their shares recorded, once.

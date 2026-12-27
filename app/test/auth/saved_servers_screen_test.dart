@@ -377,6 +377,7 @@ void main() {
     await tester.enterText(find.byType(TextField), _remote.url);
     await tap(tester, 'Connect');
     expect(find.text('Create your admin account'), findsOneWidget);
+    expect(find.widgetWithText(TextField, 'Setup token'), findsNothing);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.text('Connect to Cantinarr'), findsOneWidget);

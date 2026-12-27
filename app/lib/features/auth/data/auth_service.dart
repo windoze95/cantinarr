@@ -71,16 +71,22 @@ class AuthService {
     String username,
     String password,
     String deviceName,
-    String hardwareId,
-  ) async {
+    String hardwareId, {
+    String? setupToken,
+  }) async {
     final dio = _createDio(serverUrl);
-    final resp = await dio.post('/api/auth/setup', data: {
-      'username': username,
-      'password': password,
-      'device_name': deviceName,
-      if (hardwareId.isNotEmpty) 'hardware_id': hardwareId,
-    });
-    return AuthResponse.fromJson(resp.data as Map<String, dynamic>);
+    try {
+      final resp = await dio.post('/api/auth/setup', data: {
+        'username': username,
+        'password': password,
+        'device_name': deviceName,
+        if (hardwareId.isNotEmpty) 'hardware_id': hardwareId,
+        if (setupToken != null) 'setup_token': setupToken,
+      }, options: Options(followRedirects: false));
+      return AuthResponse.fromJson(resp.data as Map<String, dynamic>);
+    } finally {
+      dio.close();
+    }
   }
 
   /// Log in with username and password.

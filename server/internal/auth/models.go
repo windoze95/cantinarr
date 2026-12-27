@@ -159,6 +159,7 @@ type DeviceInfo struct {
 type SetupRequest struct {
 	Username   string `json:"username"`
 	Password   string `json:"password"`
+	SetupToken string `json:"setup_token"`
 	DeviceName string `json:"device_name"`
 	HardwareID string `json:"hardware_id"`
 }
@@ -175,15 +176,16 @@ type SetPlexEmailRequest struct {
 }
 
 type AuthStatusResponse struct {
-	PlexAvailable     bool                        `json:"plex_available,omitempty"`
-	SSOAvailable      bool                        `json:"sso_available,omitempty"`
-	SSOProvider       string                      `json:"sso_provider,omitempty"`
-	SSOOnly           bool                        `json:"sso_only,omitempty"`
-	SSOOrigin         string                      `json:"sso_origin,omitempty"`
-	SSOError          string                      `json:"sso_error,omitempty"`
-	NeedsSetup        bool                        `json:"needs_setup"`
-	WebAuthnAvailable bool                        `json:"webauthn_available"`
-	NativePasskeys    NativePasskeyStatusResponse `json:"native_passkeys"`
+	PlexAvailable      bool                        `json:"plex_available,omitempty"`
+	SSOAvailable       bool                        `json:"sso_available,omitempty"`
+	SSOProvider        string                      `json:"sso_provider,omitempty"`
+	SSOOnly            bool                        `json:"sso_only,omitempty"`
+	SSOOrigin          string                      `json:"sso_origin,omitempty"`
+	SSOError           string                      `json:"sso_error,omitempty"`
+	NeedsSetup         bool                        `json:"needs_setup"`
+	SetupTokenRequired bool                        `json:"setup_token_required,omitempty"`
+	WebAuthnAvailable  bool                        `json:"webauthn_available"`
+	NativePasskeys     NativePasskeyStatusResponse `json:"native_passkeys"`
 }
 
 type NativePasskeyStatusResponse struct {

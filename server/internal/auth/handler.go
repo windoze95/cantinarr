@@ -406,10 +406,12 @@ func (h *Handler) HandleDeleteUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) AuthStatus(w http.ResponseWriter, r *http.Request) {
+	needsSetup := !h.service.IsSetupComplete()
 	resp := AuthStatusResponse{
-		NeedsSetup:        !h.service.IsSetupComplete(),
-		WebAuthnAvailable: isSecureContext(r),
-		NativePasskeys:    h.service.nativePasskeyStatusFromRequest(r),
+		NeedsSetup:         needsSetup,
+		SetupTokenRequired: needsSetup,
+		WebAuthnAvailable:  isSecureContext(r),
+		NativePasskeys:     h.service.nativePasskeyStatusFromRequest(r),
 	}
 	plex, plexErr := h.service.plexConfiguration()
 	if plexErr == nil {
@@ -447,14 +449,17 @@ func (h *Handler) HandleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.service.Setup(req.Username, req.Password, req.DeviceName, req.HardwareID)
+	resp, err := h.service.Setup(req.Username, req.Password, req.DeviceName, req.HardwareID, req.SetupToken)
 	if err != nil {
 		if errors.Is(err, ErrSetupAlreadyComplete) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "setup has already been completed"})
 			return
 		}
-		if errors.Is(err, ErrUserExists) {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "username already taken"})
+		if errors.Is(err, ErrSetupProofRequired) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"code":  "setup_token_required",
+				"error": "Use the setup token from the server's configuration folder. If this app has no setup token field, open Cantinarr in your browser to finish setup.",
+			})
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})

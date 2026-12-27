@@ -24,6 +24,7 @@ String localizeAuthMessage(BuildContext context, String message) {
     'Passkey authentication failed. Try signing in with your password.' =>
       context.l10n.authErrorPasskeyLogin,
     'Setup has already been completed' => context.l10n.authErrorSetupCompleted,
+    'Setup token required or incorrect' => context.l10n.authErrorSetupToken,
     'Setup failed. Please try again.' => context.l10n.authErrorSetupFailed,
     'Connection failed. The link may be invalid or expired.' =>
       context.l10n.authErrorConnectionLink,

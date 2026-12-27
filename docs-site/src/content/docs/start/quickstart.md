@@ -50,7 +50,15 @@ The `config` folder holds your database and encryption key. Keep it when recreat
 
 ## Create your administrator account
 
-Follow the setup screen to create the first administrator. Choose credentials you can keep securely. Open **Settings** after signing in.
+1. On the server, open the `setup-token` file in the Cantinarr data folder. With the Compose example above it is `./config/setup-token` on the host and `/config/setup-token` inside the container. Read it as the service user or a host administrator in a private terminal. For other installations, see [Linux binaries](/install/linux/#create-your-administrator-account) or [Unraid and app catalogs](/install/platforms/#after-any-platform-installation).
+2. On **Create your admin account**, choose a username and password and paste the file's contents into **Setup token**. Choose **Create Account**. Use the web app served by Cantinarr if your installed app has no token field. Use HTTPS for setup over a remote connection.
+3. Open **Settings** after signing in. The token is used only for creating the first account. Existing accounts sign in as usual.
+
+### Retry or replace the setup token
+
+If the token is rejected, copy it again from the data folder of the server you are setting up. An unused token survives a restart. Keep it private: do not put it in a URL, Compose file, screenshot, or support message.
+
+If you need to replace an unused token, stop Cantinarr, remove only `setup-token` from its data folder, then start Cantinarr and read the new file. With Compose, run `docker compose stop cantinarr`, remove `./config/setup-token` from the example mount, then run `docker compose start cantinarr`. Use the same procedure if startup reports an unsafe or malformed token file; check that the service user can write the volume. Keep the database and encryption key. Deleting the token cannot reopen completed setup. If setup already completed, reconnect to the server and sign in.
 
 Discovery works with the built-in TMDB key. The setup checklist shows optional features you can configure or skip. Skipping a checklist item only removes its reminder; it does not grant access or disable a configured feature.
 

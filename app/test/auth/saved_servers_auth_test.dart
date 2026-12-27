@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:cantinarr/core/device/device_identity.dart';
 import 'package:cantinarr/core/models/backend_connection.dart';
@@ -8,9 +9,12 @@ import 'package:cantinarr/core/storage/secure_storage.dart';
 import 'package:cantinarr/features/auth/data/auth_service.dart';
 import 'package:cantinarr/features/auth/data/oidc_service.dart';
 import 'package:cantinarr/features/auth/data/plex_auth_service.dart';
+import 'package:cantinarr/features/auth/data/server_status.dart';
 import 'package:cantinarr/features/auth/logic/auth_provider.dart';
 import 'package:cantinarr/features/auth/logic/saved_servers_provider.dart';
+import 'package:cantinarr/features/auth/ui/auth_screen.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:passkeys_platform_interface/passkeys_platform_interface.dart';
@@ -42,6 +46,7 @@ void main() {
     final container = ProviderContainer(overrides: [
       storageServiceProvider.overrideWithValue(storage),
       authServiceProvider.overrideWithValue(auth),
+      authPageOriginProvider.overrideWithValue(null),
       deviceIdentityProvider.overrideWithValue(_Device(storage)),
       oidcServiceProvider.overrideWithValue(_OIDC(auth, storage)),
       plexAuthServiceProvider
@@ -53,6 +58,85 @@ void main() {
     addTearDown(container.dispose);
     await container.read(authProvider.future);
     return container;
+  }
+
+  Future<void> tap(WidgetTester tester, String label) async {
+    final button = find.text(label);
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> enter(WidgetTester tester, String label, String value) async {
+    final field = find.widgetWithText(TextField, label);
+    await tester.ensureVisible(field);
+    await tester.enterText(field, value);
+  }
+
+  for (final needsSetup in [true, false]) {
+    testWidgets(
+        needsSetup
+            ? 'first-admin form requires the proof and can retry a refusal'
+            : 'normal login has no setup proof field',
+        (tester) async {
+      final originalPlatform = PasskeysPlatform.instance;
+      PasskeysPlatform.instance = _Passkeys();
+      addTearDown(() => PasskeysPlatform.instance = originalPlatform);
+      final storage = MemoryStorage();
+      final random = Random.secure();
+      final token = List.generate(64, (_) => random.nextInt(16))
+          .map((digit) => digit.toRadixString(16))
+          .join();
+      final password =
+          List.generate(24, (_) => random.nextInt(16).toRadixString(16)).join();
+      final service = _Auth()..setupNeeded = needsSetup;
+      if (needsSetup) service.expectedSetupToken = token;
+      final container = await harness(storage: storage, auth: service);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(home: AuthScreen()),
+      ));
+      await tester.pumpAndSettle();
+      await enter(tester, 'Link or Cantinarr address', _new);
+      await tap(tester, 'Connect');
+      await enter(tester, 'Username', _response.user.username);
+      await enter(tester, 'Password', password);
+
+      if (needsSetup) {
+        final proof = find.widgetWithText(TextField, 'Setup token');
+        expect(tester.widget<TextField>(proof).obscureText, isTrue);
+        expect(find.textContaining('(/config in Docker)'), findsOneWidget);
+        await enter(tester, 'Confirm Password', password);
+        await tap(tester, 'Create Account');
+        expect(find.textContaining('Enter the setup token'), findsOneWidget);
+        expect(service.setupAttempts, 0);
+        await tester.pump(const Duration(seconds: 5));
+        await enter(tester, 'Setup token', 'invalid');
+        await tap(tester, 'Create Account');
+        expect(find.textContaining('setup token is missing or incorrect'),
+            findsOneWidget);
+        expect(service.setupAttempts, 1);
+        expect(container.read(authProvider).valueOrNull!.isAuthenticated,
+            isFalse);
+        await enter(tester, 'Setup token', ' $token\n');
+        await tap(tester, 'Create Account');
+        expect(service.setupAttempts, 2);
+        expect(service.loginAttempts, 0);
+      } else {
+        expect(find.widgetWithText(TextField, 'Setup token'), findsNothing);
+        await tap(tester, 'Sign In');
+        expect(service.loginAttempts, 1);
+        expect(service.setupAttempts, 0);
+      }
+      expect(container.read(authProvider).valueOrNull!.isAuthenticated, isTrue);
+      expect(storage.values.values.any((value) => value.contains(token)),
+          isFalse);
+      final preferences = await SharedPreferences.getInstance();
+      expect(
+          preferences.getKeys().any(
+              (key) => preferences.get(key).toString().contains(token)),
+          isFalse);
+    });
   }
 
   for (final method in [
@@ -183,21 +267,45 @@ void main() {
 
 class _Auth extends PlexAuthFake {
   bool failLogin = false, failConfig = false, revoked = false;
+  bool setupNeeded = false;
+  String? expectedSetupToken;
+  int setupAttempts = 0, loginAttempts = 0;
   _Auth() {
     approved = true;
   }
 
   @override
+  Future<ServerStatus> getServerStatus(String serverUrl) async => ServerStatus(
+        needsSetup: setupNeeded,
+        setupTokenRequired: setupNeeded && expectedSetupToken != null,
+        plexAvailable: available,
+      );
+
+  @override
   Future<AuthResponse> login(String serverUrl, String username, String password,
       String deviceName, String hardwareId) async {
+    loginAttempts++;
     if (failLogin) throw StateError('Sign-in refused');
     return _response;
   }
 
   @override
   Future<AuthResponse> setup(String serverUrl, String username, String password,
-          String deviceName, String hardwareId) async =>
-      _response;
+      String deviceName, String hardwareId, {String? setupToken}) async {
+    setupAttempts++;
+    if (setupToken != expectedSetupToken) {
+      final request = RequestOptions(path: '/api/auth/setup');
+      throw DioException(
+        requestOptions: request,
+        response: Response(
+          requestOptions: request,
+          statusCode: 403,
+          data: {'code': 'setup_token_required'},
+        ),
+      );
+    }
+    return _response;
+  }
 
   @override
   Future<AuthResponse> redeemConnectToken(String serverUrl, String token,

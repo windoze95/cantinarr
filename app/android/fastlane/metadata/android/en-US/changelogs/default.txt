@@ -1,7 +1,7 @@
-When enabled, pick a folder for a new movie or series. Admins can set a default per library.
+First admin setup needs a token from the server's data folder.
 
-If a folder is unavailable, an admin must pick another allowed folder in that library before approval.
+Pick an allowed folder for new movies or series when enabled. Admins can set a default and replace unavailable folders before approval.
 
-When season status is available, only requested TV seasons show Pending.
+Only requested TV seasons show Pending when season status is available.
 
-Admins can remove users with settled requests. History labels deleted users. If removal is blocked, the app explains what to do.
+Admins can remove users with settled requests. History labels deleted users. The app explains blocked removals.

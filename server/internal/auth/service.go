@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,7 @@ var (
 	ErrDeviceRevoked         = errors.New("device has been revoked")
 	ErrDeviceNotFound        = errors.New("device not found")
 	ErrSetupAlreadyComplete  = errors.New("setup has already been completed")
+	ErrSetupProofRequired    = errors.New("a valid setup token is required")
 	ErrUserNotFound          = errors.New("user not found")
 	ErrInvalidRole           = errors.New("invalid role")
 	ErrLastAdmin             = errors.New("cannot remove the last admin")
@@ -121,6 +123,7 @@ type Service struct {
 	plexDirectory           PlexDirectory
 	plexBaseURL             string
 	db                      *sql.DB
+	setupProof              *setupProof
 	jwtSecret               []byte
 	webauthnSessions        *SessionStore
 	webauthnOrigins         []string
@@ -189,17 +192,21 @@ func (s *Service) EnsureAdmin(adminPassword string) error {
 
 // IsSetupComplete checks whether initial setup has been completed.
 func (s *Service) IsSetupComplete() bool {
-	var val string
-	err := s.db.QueryRow("SELECT value FROM settings WHERE key = 'setup_completed'").Scan(&val)
-	return err == nil && val == "true"
+	complete, _ := s.setupComplete()
+	return complete
 }
 
 // Setup creates the initial admin account during first-run setup.
-// Returns JWT tokens so the user is automatically logged in.
-// The entire operation is wrapped in a transaction to prevent race conditions.
-func (s *Service) Setup(username, password, deviceName, hardwareID string) (*TokenResponse, error) {
-	if s.IsSetupComplete() {
+func (s *Service) Setup(username, password, deviceName, hardwareID, proof string) (*TokenResponse, error) {
+	complete, err := s.setupComplete()
+	if err != nil {
+		return nil, err
+	}
+	if complete {
 		return nil, ErrSetupAlreadyComplete
+	}
+	if !s.setupProof.matches(proof) {
+		return nil, ErrSetupProofRequired
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
@@ -213,26 +220,33 @@ func (s *Service) Setup(username, password, deviceName, hardwareID string) (*Tok
 	}
 	defer tx.Rollback()
 
-	// Re-check inside the transaction (SQLite serializes writes, so this is safe)
-	var setupVal string
-	if err := tx.QueryRow("SELECT value FROM settings WHERE key = 'setup_completed'").Scan(&setupVal); err == nil && setupVal == "true" {
-		return nil, ErrSetupAlreadyComplete
-	}
-
-	// Mark setup as complete FIRST to prevent concurrent setup attempts
-	_, err = tx.Exec("INSERT INTO settings (key, value) VALUES ('setup_completed', 'true')")
+	// Take the SQLite write lock with the first statement. The guard and all
+	// setup writes commit together, so a losing request cannot create a session.
+	result, err := tx.Exec(`INSERT INTO settings (key, value)
+		SELECT 'setup_completed', 'true' WHERE NOT EXISTS (SELECT 1 FROM users)
+		ON CONFLICT(key) DO UPDATE SET value = 'true' WHERE settings.value <> 'true'`)
 	if err != nil {
 		return nil, fmt.Errorf("mark setup complete: %w", err)
 	}
+	claimed, err := result.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("check setup claim: %w", err)
+	}
+	if claimed == 0 {
+		return nil, ErrSetupAlreadyComplete
+	}
 
-	result, err := tx.Exec(
+	result, err = tx.Exec(
 		"INSERT INTO users (username, password_hash, role, password_enabled, passkey_enabled, ai_shared_enabled) VALUES (?, ?, ?, 1, 1, 1)",
 		username, string(hash), "admin",
 	)
 	if err != nil {
-		return nil, ErrUserExists
+		return nil, fmt.Errorf("create initial administrator: %w", err)
 	}
-	userID, _ := result.LastInsertId()
+	userID, err := result.LastInsertId()
+	if err != nil {
+		return nil, fmt.Errorf("read initial administrator ID: %w", err)
+	}
 
 	if deviceName == "" {
 		deviceName = "Unknown Device"
@@ -246,19 +260,21 @@ func (s *Service) Setup(username, password, deviceName, hardwareID string) (*Tok
 		return nil, fmt.Errorf("create device: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit setup: %w", err)
-	}
-
 	user := &User{
 		ID:       userID,
 		Username: username,
 		Role:     "admin",
 	}
-	resp, err := s.generateTokens(user, deviceID)
+	resp, err := s.issueTokens(tx, user, deviceID)
 	if err != nil {
 		return nil, err
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit setup: %w", err)
+	}
+	// The committed marker prevents reuse even if the file cannot be removed.
+	_ = os.Remove(s.setupProof.path)
+	s.sweepLegacyRefreshTokens()
 	resp.DeviceID = deviceID
 	return resp, nil
 }
@@ -267,20 +283,20 @@ func (s *Service) Setup(username, password, deviceName, hardwareID string) (*Tok
 // If users exist but setup_completed is not set, it inserts it.
 // This handles existing deployments upgrading to the setup wizard.
 func (s *Service) MigrateSetupState() error {
-	if s.IsSetupComplete() {
-		return nil
-	}
-	var count int
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
-		return fmt.Errorf("check users: %w", err)
-	}
-	if count > 0 {
-		_, err := s.db.Exec("INSERT OR IGNORE INTO settings (key, value) VALUES ('setup_completed', 'true')")
-		if err != nil {
-			return fmt.Errorf("migrate setup state: %w", err)
-		}
+	_, err := s.db.Exec(`INSERT INTO settings (key, value)
+		SELECT 'setup_completed', 'true' WHERE EXISTS (SELECT 1 FROM users)
+		ON CONFLICT(key) DO UPDATE SET value = 'true' WHERE settings.value <> 'true'`)
+	if err != nil {
+		return fmt.Errorf("migrate setup state: %w", err)
 	}
 	return nil
+}
+
+func (s *Service) setupComplete() (bool, error) {
+	var complete bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'setup_completed' AND value = 'true')
+		OR EXISTS (SELECT 1 FROM users)`).Scan(&complete)
+	return complete, err
 }
 
 func (s *Service) Login(username, password, deviceName, hardwareID string) (*TokenResponse, error) {
@@ -1344,6 +1360,17 @@ func newOpaqueRefreshToken() (string, error) {
 }
 
 func (s *Service) generateTokens(user *User, deviceID string) (*TokenResponse, error) {
+	response, err := s.issueTokens(s.db, user, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	s.sweepLegacyRefreshTokens()
+	return response, nil
+}
+
+func (s *Service) issueTokens(writer interface {
+	Exec(string, ...any) (sql.Result, error)
+}, user *User, deviceID string) (*TokenResponse, error) {
 	accessToken, err := s.signAccessToken(user, deviceID)
 	if err != nil {
 		return nil, err
@@ -1356,24 +1383,24 @@ func (s *Service) generateTokens(user *User, deviceID string) (*TokenResponse, e
 
 	// The INSERT must succeed before the token is handed out: an unstored
 	// refresh token is a session that dies on its first refresh, silently.
-	if _, err := s.db.Exec(
+	if _, err := writer.Exec(
 		"INSERT INTO refresh_tokens (token_hash, device_id, user_id, expires_at) VALUES (?, ?, ?, ?)",
 		hashToken(refreshToken), deviceID, user.ID, refreshNeverExpires,
 	); err != nil {
 		return nil, fmt.Errorf("store refresh token: %w", err)
 	}
 
-	// Best-effort sweep of legacy rows: expired JWT-era tokens and rotation
-	// bookkeeping. Opaque rows carry the far-future sentinel and never match.
-	now := time.Now()
-	_, _ = s.db.Exec("DELETE FROM refresh_tokens WHERE expires_at < ?", now)
-	_, _ = s.db.Exec("DELETE FROM refresh_tokens WHERE superseded_at IS NOT NULL")
-
 	return &TokenResponse{
 		AccessToken:  accessToken,
 		RefreshToken: refreshToken,
 		User:         userWithPermissions(user),
 	}, nil
+}
+
+func (s *Service) sweepLegacyRefreshTokens() {
+	// Opaque rows carry the far-future sentinel and never match.
+	_, _ = s.db.Exec("DELETE FROM refresh_tokens WHERE expires_at < ?", time.Now())
+	_, _ = s.db.Exec("DELETE FROM refresh_tokens WHERE superseded_at IS NOT NULL")
 }
 
 func userWithPermissions(user *User) User {

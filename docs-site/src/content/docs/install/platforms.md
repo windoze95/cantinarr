@@ -12,7 +12,7 @@ App catalogs package the same Cantinarr server. Their forms and update schedules
 1. Open **Apps** and search for **Cantinarr**.
 2. Review the appdata location. The template normally uses `/mnt/user/appdata/cantinarr`.
 3. Review the published port and apply the template.
-4. Open the container's WebUI and create the administrator account.
+4. From a private terminal on the NAS, read `setup-token` in the selected appdata folder (normally `/mnt/user/appdata/cantinarr/setup-token`). Open the container's WebUI and enter it in **Setup token** while creating the administrator account.
 
 The template is maintained in [cantinarr-unraid](https://github.com/windoze95/cantinarr-unraid). If the listing is not available in your catalog, install its template manually:
 
@@ -51,5 +51,7 @@ A source entry or submitted PR does not guarantee that a platform already offers
 On platforms that run containers as a non-root user, make sure the configured user can write the data volume. Do not make the whole media library writable to solve a config-directory permission error.
 
 ## After any platform installation
+
+Find the data folder or dataset mounted at `/config` in your platform's app settings. Read `setup-token` there, or use your platform's private container console to read `/config/setup-token`. Do not loosen file permissions to access it; use a host administrator or the container's service user.
 
 Complete [first setup](/start/quickstart/#create-your-administrator-account), then [back up the data folder](/install/backups/). Platform installation does not configure Radarr, Sonarr, download clients, or playback accounts for you.

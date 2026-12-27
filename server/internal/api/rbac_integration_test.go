@@ -450,7 +450,15 @@ func newRBACRouterHarnessWithMetadata(t *testing.T, withCodex bool, metadata tmd
 	registry := credentials.NewRegistry(database, cipher)
 	authService := auth.NewService(database, "rbac-integration-jwt-secret")
 	authHandler := auth.NewHandler(authService)
-	admin, err := authService.Setup("admin", "correct-horse-battery-staple", "Admin Test", "admin-hardware")
+	configDir := t.TempDir()
+	if err := authService.PrepareSetupProof(configDir); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := os.ReadFile(filepath.Join(configDir, auth.SetupTokenFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := authService.Setup("admin", "correct-horse-battery-staple", "Admin Test", "admin-hardware", strings.TrimSpace(string(proof)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -35,7 +35,7 @@ docker compose ps
 docker compose logs --tail=100 cantinarr
 ```
 
-The service should stay running. Open `http://YOUR-SERVER-IP:8585`, then follow [first setup](/start/quickstart/#create-your-administrator-account).
+The service should stay running. For a new install, read `./config/setup-token` on the Docker host, or run `docker compose exec cantinarr cat /config/setup-token` in a private terminal. Open `http://YOUR-SERVER-IP:8585`, then follow [first setup](/start/quickstart/#create-your-administrator-account) and paste the token into the setup form.
 
 ## docker run
 
@@ -52,6 +52,8 @@ docker run -d \
 ```
 
 The push gateway option has the same behavior as in the Compose example. Omit the `-e CANTINARR_PUSH_GATEWAY_URL=...` line if you do not want push notifications.
+
+The setup token is in the host `config` folder for this example. For a named or alternate volume, read `/config/setup-token` inside the container from a private terminal.
 
 Keep a copy of your full command, including later mounts and environment variables. You will need the same settings when recreating the container.
 

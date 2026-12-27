@@ -24,6 +24,7 @@ PROBE = """
 import http.client
 import json
 from pathlib import Path
+import stat
 import sys
 import time
 
@@ -67,9 +68,22 @@ if mode == "ready":
     require(ids["Gid"].split() == [sys.argv[3]] * 4)
 else:
     payload = sys.stdin.read()
-    needs_setup = request("/api/auth/status", 200, read=json.load)["needs_setup"]
+    status = request("/api/auth/status", 200, read=json.load)
+    needs_setup = status["needs_setup"]
     if mode == "setup":
         require(needs_setup is True)
+        # Older pinned releases predate setup tokens. On newer builds read the
+        # proof in the container, never in the workflow or via a command arg.
+        if status.get("setup_token_required", False):
+            path = Path("/config/setup-token")
+            info = path.lstat()
+            config = path.parent.stat()
+            require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600)
+            require((info.st_uid, info.st_gid) == (config.st_uid, config.st_gid))
+            require(request("/api/auth/setup", 403, payload))
+            credentials = json.loads(payload)
+            credentials["setup_token"] = path.read_text().strip()
+            payload = json.dumps(credentials)
         require(request("/api/auth/setup", 201, payload))
     elif mode == "login":
         require(needs_setup is False)

@@ -155,6 +155,9 @@ func main() {
 	if err := authService.MigrateSetupState(); err != nil {
 		log.Fatalf("Failed to migrate setup state: %v", err)
 	}
+	if err := authService.PrepareSetupProof(dbDir); err != nil {
+		log.Fatalf("Failed to prepare first-admin setup: %v", err)
+	}
 	authHandler := auth.NewHandler(authService)
 
 	// Bridge (uses credentials registry for TMDB/Trakt clients)

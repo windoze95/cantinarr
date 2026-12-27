@@ -121,6 +121,6 @@ Then verify the feature you changed. Test a push on a phone, reconfigure instant
 
 Kubernetes may inject `CANTINARR_SERVICE_HOST`, `CANTINARR_SERVICE_PORT`, and a `tcp://...` value for `CANTINARR_PORT`. These are service-discovery values. Cantinarr recognizes that service-link form and keeps its normal 8585 listen port; supply a numeric port to change it deliberately.
 
-There is no supported `CANTINARR_DB_PATH` override, and current startup does not read `CANTINARR_ADMIN_PASSWORD`. Use the setup screen for the first administrator and preserve the `/config` data location.
+There is no supported `CANTINARR_DB_PATH` override, and current startup does not read `CANTINARR_ADMIN_PASSWORD`. Create the first administrator using the [setup screen and the token generated in `/config`](/start/quickstart/#create-your-administrator-account).
 
 Build arguments and test-only variables are covered under [development](/contributing/development/#build-and-test-variables). Putting a build argument in a running container's environment does not rebuild the app.

@@ -524,14 +524,16 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
   }
 
   /// Create admin account during first-run setup.
-  Future<void> setup(String serverUrl, String username, String password) async {
+  Future<void> setup(String serverUrl, String username, String password,
+      {String? setupToken}) async {
     state = const AsyncData(AuthState(isLoading: true));
 
     try {
       final normalizedUrl = normalizeServerUrl(serverUrl);
       final identity = await ref.read(deviceIdentityProvider).resolve();
       final authResp = await _authService.setup(normalizedUrl, username,
-          password, identity.displayName, identity.hardwareId);
+          password, identity.displayName, identity.hardwareId,
+          setupToken: setupToken);
       final config =
           await _authService.fetchConfig(normalizedUrl, authResp.accessToken);
 
@@ -1615,10 +1617,15 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
   }
 
   String _parseSetupError(Object e) {
-    debugPrint('Setup error: $e');
     if (e is DioException) {
       final statusCode = e.response?.statusCode;
       if (statusCode == 409) return 'Setup has already been completed';
+      final data = e.response?.data;
+      if (statusCode == 403 &&
+          data is Map<String, dynamic> &&
+          data['code'] == 'setup_token_required') {
+        return 'Setup token required or incorrect';
+      }
       if (statusCode == 429) {
         return 'Too many attempts. Please wait a moment and try again.';
       }
@@ -1629,12 +1636,6 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
       if (e.type == DioExceptionType.receiveTimeout ||
           e.type == DioExceptionType.sendTimeout) {
         return 'Server took too long to respond';
-      }
-      // Extract error message from server response
-      final data = e.response?.data;
-      if (data is Map<String, dynamic>) {
-        final error = data['error'] as String?;
-        if (error != null) return error;
       }
       if (statusCode != null) {
         return 'Server error ($statusCode). Check server logs for details.';

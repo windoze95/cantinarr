@@ -7,11 +7,13 @@ class ServerStatus {
   final String ssoOrigin;
   final String? ssoError;
   final bool needsSetup;
+  final bool setupTokenRequired;
   final bool webAuthnAvailable;
   final NativePasskeyStatus nativePasskeys;
 
   const ServerStatus({
     required this.needsSetup,
+    this.setupTokenRequired = false,
     this.plexAvailable = false,
     this.ssoAvailable = false,
     this.ssoOnly = false,
@@ -24,6 +26,7 @@ class ServerStatus {
 
   factory ServerStatus.fromJson(Map<String, dynamic> json) => ServerStatus(
         needsSetup: json['needs_setup'] as bool? ?? true,
+        setupTokenRequired: json['setup_token_required'] as bool? ?? false,
         plexAvailable: json['plex_available'] as bool? ?? false,
         ssoAvailable: json['sso_available'] as bool? ?? false,
         ssoOnly: json['sso_only'] as bool? ?? false,

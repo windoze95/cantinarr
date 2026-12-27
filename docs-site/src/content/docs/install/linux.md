@@ -67,7 +67,11 @@ sudo systemctl status cantinarr
 sudo journalctl -u cantinarr -n 100 --no-pager
 ```
 
-Open `http://YOUR-SERVER-IP:8585`, then complete [first setup](/start/quickstart/#create-your-administrator-account).
+## Create your administrator account
+
+Read `/config/setup-token` in a private terminal on the server, for example with `sudo -u cantinarr cat /config/setup-token`. Open `http://YOUR-SERVER-IP:8585` on your trusted local network (or use your HTTPS address) and paste the value into **Setup token** on the first-run screen.
+
+To replace an unused token, stop the service with `sudo systemctl stop cantinarr`, remove only `/config/setup-token`, and run `sudo systemctl start cantinarr`. Leave the database and encryption key in place. See [first setup and retry](/start/quickstart/#create-your-administrator-account).
 
 ## Optional helpers
 

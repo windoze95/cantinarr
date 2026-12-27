@@ -68,7 +68,7 @@ services:
 docker compose up -d
 ```
 
-Open `http://your-server:8585` -- the setup wizard creates your admin account. Then configure API credentials and service instances from the admin UI. The admin may configure an included AI profile and grant it per user; every user may instead bring a personal provider under **Settings > AI Access**.
+Open `http://your-server:8585` and create your admin account using **Setup token**. Read the token privately from `./config/setup-token` on the host for this Compose mount, or from `/config/setup-token` inside the container. See [first setup and token recovery](https://docs.cantinarr.com/start/quickstart/#create-your-administrator-account). Then configure API credentials and service instances from the admin UI. The admin may configure an included AI profile and grant it per user; every user may instead bring a personal provider under **Settings > AI Access**.
 
 ### From Source
 
@@ -127,9 +127,12 @@ Native app passkeys require a public HTTPS domain associated with the app: Apple
 Auth levels: **public**, **user** (any signed-in account), **admin**. Public auth endpoints are rate-limited to 10 requests/minute/IP. Internally, authorization is permission-based (`users:manage`, `requests:manage`, `remediation:manage`, `instances:manage`, `arr:browse`, ...) -- "admin" below means the admin role holds the required permission and the user role doesn't.
 
 ### Auth & account
+
+First-admin setup requires the locally generated `/config/setup-token` (mode `0600`). Send its contents only in the JSON request body. Missing or invalid proof returns `403` (`setup_token_required`); completed setup returns `409`. A successful setup consumes the proof and returns the normal session. Established servers and ordinary login do not use it.
+
 ```
-GET    /api/auth/status                    # public: is setup complete, login methods
-POST   /api/auth/setup                     # public: first-run admin account creation
+GET    /api/auth/status                    # public: needs_setup, setup_token_required (first run only), login methods
+POST   /api/auth/setup                     # public: JSON username, password, setup_token, optional device_name/hardware_id -> 201 session
 POST   /api/auth/login                     # public: { username, password } -> tokens
 POST   /api/auth/refresh                   # public: mint access token (refresh token is stable; legacy JWT refresh tokens migrate to the opaque scheme; 401 only on genuine revocation, 503 on transient faults)
 POST   /api/auth/connect                   # public: redeem a connect-link token -> session

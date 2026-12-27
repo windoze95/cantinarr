@@ -748,6 +748,7 @@ class _SetupViewState extends ConsumerState<_SetupView> {
   final _usernameController = TextEditingController();
   final _passwordController = TextEditingController();
   final _confirmPasswordController = TextEditingController();
+  final _setupTokenController = TextEditingController();
   bool _obscurePassword = true;
   bool _obscureConfirm = true;
 
@@ -756,13 +757,19 @@ class _SetupViewState extends ConsumerState<_SetupView> {
     _usernameController.dispose();
     _passwordController.dispose();
     _confirmPasswordController.dispose();
+    _setupTokenController.dispose();
     super.dispose();
   }
 
-  void _setup() {
+  Future<void> _setup() async {
+    final auth = ref.read(authProvider);
+    if (auth.valueOrNull?.isLoading == true) return;
     final username = _usernameController.text.trim();
     final password = _passwordController.text;
     final confirm = _confirmPasswordController.text;
+    final setupToken = widget.serverStatus.setupTokenRequired
+        ? _setupTokenController.text.trim()
+        : null;
 
     if (username.isEmpty || password.isEmpty) return;
     if (password != confirm) {
@@ -780,7 +787,18 @@ class _SetupViewState extends ConsumerState<_SetupView> {
       return;
     }
 
-    ref.read(authProvider.notifier).setup(widget.serverUrl, username, password);
+    if (setupToken != null && setupToken.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(context.l10n.authSetupTokenMissing)),
+      );
+      return;
+    }
+
+    await ref.read(authProvider.notifier).setup(
+          widget.serverUrl, username, password, setupToken: setupToken);
+    if (mounted && ref.read(authProvider).valueOrNull?.isAuthenticated == true) {
+      _setupTokenController.clear();
+    }
   }
 
   @override
@@ -859,9 +877,31 @@ class _SetupViewState extends ConsumerState<_SetupView> {
             ),
           ),
           obscureText: _obscureConfirm,
-          textInputAction: TextInputAction.done,
-          onSubmitted: (_) => _setup(),
+          textInputAction: widget.serverStatus.setupTokenRequired
+              ? TextInputAction.next
+              : TextInputAction.done,
+          onSubmitted:
+              widget.serverStatus.setupTokenRequired ? null : (_) => _setup(),
         ),
+        if (widget.serverStatus.setupTokenRequired) ...[
+          const SizedBox(height: 16),
+          Text(context.l10n.authSetupTokenHelp),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _setupTokenController,
+            enabled: !isLoading,
+            decoration: InputDecoration(
+              labelText: context.l10n.authSetupToken,
+              prefixIcon: const Icon(Icons.vpn_key_outlined),
+            ),
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            keyboardType: TextInputType.visiblePassword,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _setup(),
+          ),
+        ],
 
         if (error != null) ...[
           const SizedBox(height: 12),
