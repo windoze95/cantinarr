@@ -197,6 +197,10 @@ class BookRequestStatusDetail {
   final RequestStatus status;
   final Map<BookRequestFormat, RequestStatus> formats;
 
+  /// Explicit server proof that the record is monitored but this reader has
+  /// no request. Missing on older servers: retain the old fail-safe behavior.
+  final Set<BookRequestFormat> monitoredOnly;
+
   /// Per-format explanations for a [RequestStatus.requested] the library cannot
   /// back with a record yet. Empty on older servers, which is why a missing
   /// wait must never be read as "definitely not waiting" — only as "no reason
@@ -216,6 +220,7 @@ class BookRequestStatusDetail {
     this.narrationBookId,
     this.status = RequestStatus.unavailable,
     this.formats = const {},
+    this.monitoredOnly = const {},
     this.formatWaits = const {},
     this.ownership,
     this.isKnown = true,
@@ -260,6 +265,7 @@ class BookRequestStatusDetail {
                     entry.key: entry.value,
               }
             : formats,
+        monitoredOnly: identityAmbiguous ? const {} : monitoredOnly,
         formatWaits: formatWaits,
         ownership: identityAmbiguous ? null : ownership,
         isKnown: isKnown && ownershipStatusKnown && !identityAmbiguous,
@@ -285,6 +291,9 @@ class BookRequestStatusDetail {
     if (owned?.downloaded ?? false) return RequestStatus.available;
 
     final server = formats[format];
+    if (monitoredOnly.contains(format) && server == RequestStatus.requested) {
+      return isKnown ? RequestStatus.unavailable : null;
+    }
     if (server == RequestStatus.available ||
         server == RequestStatus.downloading ||
         server == RequestStatus.requested ||
@@ -1081,7 +1090,21 @@ class RequestService {
       final canonical = rawCanonical is String && rawCanonical.trim().isNotEmpty
           ? rawCanonical.trim()
           : null;
+      final monitoredOnly = <BookRequestFormat>{};
+      final monitoredRaw = data['book_monitored_only'];
+      if (monitoredRaw is Map) {
+        for (final format in [
+          BookRequestFormat.ebook,
+          BookRequestFormat.audiobook
+        ]) {
+          if (monitoredRaw[format.value] == true &&
+              formats[format] == RequestStatus.requested) {
+            monitoredOnly.add(format);
+          }
+        }
+      }
       return BookRequestStatusDetail(
+        monitoredOnly: monitoredOnly,
         narrationBookId: data['narration_book_id'] as int?,
         status: status ?? RequestStatus.unavailable,
         formats: formats,

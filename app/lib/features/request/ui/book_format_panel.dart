@@ -130,6 +130,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       identityAmbiguous: _sameLibrary && widget.identityAmbiguous,
     );
     final formats = {...detail.formats};
+    final monitoredOnly = {...detail.monitoredOnly};
     final waits = {...detail.formatWaits};
     for (final d in _delivery) {
       final format =
@@ -137,6 +138,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       if (format == null || format == BookRequestFormat.both) continue;
       final state = d['state'];
       if (state == 'complete') continue; // availability is read separately
+      monitoredOnly.remove(format);
       if ({RequestStatus.available, RequestStatus.downloading}
           .contains(detail.statusFor(format))) {
         continue;
@@ -157,13 +159,19 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     }
     for (final entry in _submitted.entries) {
       final status = formats[entry.key];
-      if (status != null && status != RequestStatus.unavailable) continue;
+      final wasMonitoredOnly = monitoredOnly.remove(entry.key);
+      if (!wasMonitoredOnly &&
+          status != null &&
+          status != RequestStatus.unavailable) {
+        continue;
+      }
       formats[entry.key] = entry.value.status;
       if (entry.value.wait != null) waits[entry.key] = entry.value.wait!;
     }
     return BookRequestStatusDetail(
       status: detail.status,
       formats: formats,
+      monitoredOnly: monitoredOnly,
       formatWaits: waits,
       ownership: detail.ownership,
       isKnown: detail.isKnown,
@@ -781,7 +789,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       rowKey: ValueKey('book-format-row:${format.value}'),
       icon: icon,
       label: browseLabel(context, format.label),
-      state: requestable && !denied
+      state: requestable && !denied && !detail.monitoredOnly.contains(format)
           ? null
           : _formatState(context, detail, format, !_loading),
       action: _inFlight.contains(format)
@@ -981,7 +989,11 @@ class _SubmittingIndicator extends StatelessWidget {
     return (label: context.l10n.browseAvailable, color: AppTheme.available);
   }
 
-  if (owned?.monitored ?? false) {
+  if (detail.monitoredOnly.contains(format) && detail.isRequestable(format)) {
+    return (label: context.l10n.adminMonitored, color: AppTheme.textSecondary);
+  }
+
+  if ((owned?.monitored ?? false) && !detail.monitoredOnly.contains(format)) {
     return (label: context.l10n.browseRequested, color: AppTheme.requested);
   }
 

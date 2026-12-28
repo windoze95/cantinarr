@@ -693,6 +693,10 @@ type StatusResponse struct {
 	// after one is requested. Only populated for book status; nil (omitted) for
 	// movies/TV. A stored "both" request covers both formats.
 	BookFormats map[string]string `json:"book_formats,omitempty"`
+	// BookMonitoredOnly marks monitored formats for which this reader has no
+	// recorded request or subscription. Keep legacy BookFormats unchanged for
+	// older clients; the marker lets newer clients register their own interest.
+	BookMonitoredOnly map[string]bool `json:"book_monitored_only,omitempty"`
 	// BookFormatWaits explains, per format, a book_formats entry that reads
 	// "requested" only because the server is finishing it unattended. It is
 	// populated strictly after the live overlay, so a format the library has
@@ -2928,6 +2932,7 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 		return nil, fmt.Errorf("read book request status: %w", err)
 	}
 	canonicalForeignID := ""
+	monitoredOnly := map[string]bool{}
 	narrationBookID := 0
 	if client != nil {
 		projection, lerr := s.liveBookProjectionCached(client, instanceID)
@@ -2974,6 +2979,15 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 			loggedStatus, logged := formats[format]
 			if exists && liveStatus != StatusUnavailable {
 				formats[format] = liveStatus
+				if liveStatus == StatusRequested {
+					hasRequest, err := s.bookFormatHasReaderRequest(userID, instanceID, requestedInstanceID, foreignID, canonicalForeignID, format, projection)
+					if err != nil {
+						return nil, err
+					}
+					if !hasRequest {
+						monitoredOnly[format] = true
+					}
+				}
 				continue
 			}
 			if !logged {
@@ -3007,9 +3021,52 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 	if len(formats) == 0 {
 		return &StatusResponse{Status: StatusUnavailable, NarrationBookID: narrationBookID}, nil
 	}
-	resp := &StatusResponse{BookFormats: formats, BookFormatWaits: waits, CanonicalForeignID: canonicalForeignID, NarrationBookID: narrationBookID}
+	resp := &StatusResponse{BookFormats: formats, BookMonitoredOnly: monitoredOnly, BookFormatWaits: waits, CanonicalForeignID: canonicalForeignID, NarrationBookID: narrationBookID}
 	resp.Status = collapseBookStatuses(formats, collapsed)
 	return resp, nil
+}
+
+// bookFormatHasReaderRequest checks only this reader's saved interest, not
+// the shared monitor or queue flags. The selected instance and concrete
+// format remain scoped; a persisted record ID can survive a provider re-key.
+func (s *Service) bookFormatHasReaderRequest(userID int64, instanceID, requestedInstanceID, foreignID, canonicalID, format string, projection *bookLiveProjection) (bool, error) {
+	query := `SELECT COALESCE(r.foreign_id,''), COALESCE(d.canonical_foreign_id,''), COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0)
+        FROM request_log r LEFT JOIN request_dispatch d ON d.request_id = r.id
+        WHERE r.media_type='book' AND COALESCE(d.format,r.book_format,'both') IN (?, 'both')
+          AND (r.user_id=? OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=? AND bw.book_format IN (?, 'both')))
+          AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)`
+	args := []any{format, userID, userID, format}
+	if instanceID != "" {
+		if requestedInstanceID != "" {
+			query += " AND r.instance_id=?"
+		} else {
+			query += " AND (r.instance_id=? OR r.instance_id IS NULL)"
+		}
+		args = append(args, instanceID)
+	} else if requestedInstanceID != "" {
+		query += " AND r.instance_id=?"
+		args = append(args, requestedInstanceID)
+	}
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return false, fmt.Errorf("query reader book interest: %w", err)
+	}
+	defer rows.Close()
+	matches := func(id string) bool { return id != "" && (id == foreignID || id == canonicalID) }
+	for rows.Next() {
+		var selected, canonical string
+		var recordID int
+		if err := rows.Scan(&selected, &canonical, &recordID); err != nil {
+			return false, err
+		}
+		if matches(selected) || matches(canonical) {
+			return true, nil
+		}
+		if rec, ok := projection.recordByID(recordID); ok && rec.Format == format && matches(rec.ForeignID) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 const bookLiveProjectionTTL = 15 * time.Second

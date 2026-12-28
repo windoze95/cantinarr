@@ -324,3 +324,97 @@ func TestGetUserBookStatusOverlaysOwnership(t *testing.T) {
 		}
 	}
 }
+
+// A monitored work is shared library state, not proof this reader requested it.
+func TestBookStatusMonitoredOnlyIsRequesterScoped(t *testing.T) {
+	srv := jsonServer(t, map[string]string{
+		"/api/v1/book": `[
+            {"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","monitored":true,"mediaType":"ebook","statistics":{"bookFileCount":0}},
+            {"id":72,"title":"Fixture Book","foreignBookId":"fixture-book","monitored":true,"mediaType":"audiobook","statistics":{"bookFileCount":1}}
+        ]`,
+		"/api/v1/queue": `{"totalRecords":0,"records":[]}`,
+	})
+	s, uid := newHistoryTestService(t, "", "", srv.URL)
+	verify := func(want bool) {
+		t.Helper()
+		st, err := s.GetUserBookStatus(uid, "fixture-book")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire struct {
+			BookMonitoredOnly map[string]bool `json:"book_monitored_only"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if wire.BookMonitoredOnly[BookFormatEbook] != want || wire.BookMonitoredOnly[BookFormatAudiobook] {
+			t.Fatalf("monitored-only = %v, want ebook=%v and no audiobook marker", wire.BookMonitoredOnly, want)
+		}
+		// Existing clients retain their historical wire states.
+		if st.BookFormats[BookFormatEbook] != StatusRequested || st.BookFormats[BookFormatAudiobook] != StatusAvailable {
+			t.Fatalf("legacy formats = %v", st.BookFormats)
+		}
+	}
+	verify(true)
+	other, err := s.db.Exec("INSERT INTO users(username,password_hash,role) VALUES('fixture-other','', 'user')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, _ := other.LastInsertId()
+	id, err := s.insertRequest(&resolvedRequest{userID: otherID, mediaType: "book", foreignID: "fixture-book", bookFormat: BookFormatEbook}, "Fixture Book", StatusRequested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify(true)
+	if _, err := s.db.Exec("INSERT INTO book_request_waiters(request_id,user_id,book_format) VALUES(?,?,?)", id, uid, BookFormatEbook); err != nil {
+		t.Fatal(err)
+	}
+	verify(false)
+}
+
+// The normal request entry point must save the reader's tag interest while
+// leaving the already monitored record intact. No acquisition call is needed.
+func TestMonitoredBookReaderRequestRegistersWithoutLibraryMutation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected write %s %s", r.Method, r.URL.Path)
+			http.Error(w, "write forbidden", 405)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/book":
+			_, _ = w.Write([]byte(`[{"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","monitored":true,"mediaType":"ebook","statistics":{"bookFileCount":0}}]`))
+		case "/api/v1/queue":
+			_, _ = w.Write([]byte(`{"totalRecords":0,"records":[]}`))
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	svc, uid := newChaptarrBookTestService(t, srv.URL)
+	if _, err := svc.db.Exec("UPDATE service_instances SET tag_requests=1 WHERE service_type='chaptarr'"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := svc.GetUserBookStatus(uid, "fixture-book")
+	if err != nil || !before.BookMonitoredOnly[BookFormatEbook] {
+		t.Fatalf("before = %+v err=%v", before, err)
+	}
+	resp, err := svc.createAndDispatchForTest(uid, &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook})
+	if err != nil || resp.Status != StatusRequested {
+		t.Fatalf("request=%+v err=%v", resp, err)
+	}
+	var count int
+	if err := svc.db.QueryRow("SELECT COUNT(*) FROM request_tag_jobs j JOIN request_log r ON r.id=j.request_id WHERE r.foreign_id=? AND j.user_id=? AND j.format=?", "fixture-book", uid, BookFormatEbook).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("tag jobs=%d err=%v", count, err)
+	}
+	after, err := svc.GetUserBookStatus(uid, "fixture-book")
+	if err != nil || after.BookMonitoredOnly[BookFormatEbook] {
+		t.Fatalf("after = %+v err=%v", after, err)
+	}
+}

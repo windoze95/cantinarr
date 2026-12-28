@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:cantinarr/features/request/data/request_service.dart'
     hide RequestOptions;
 import 'package:cantinarr/features/request/ui/book_format_panel.dart';
+import 'package:cantinarr/features/request/data/book_ownership.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -309,10 +310,12 @@ class _RequestFlowAdapter implements HttpClientAdapter {
 /// Accepts a request and then serves a status read that has not caught up (or
 /// has moved on), reproducing Chaptarr truth that lags a just-accepted add.
 class _LaggingStatusAdapter implements HttpClientAdapter {
-  _LaggingStatusAdapter({required this.postBody, required this.afterBody});
+  _LaggingStatusAdapter({required this.postBody, required this.afterBody,
+    this.beforeBody = const {'status': 'unavailable'}});
 
   final Map<String, dynamic> postBody;
   final Map<String, dynamic> afterBody;
+  final Map<String, dynamic> beforeBody;
   var posts = 0;
   var _submitted = false;
 
@@ -330,7 +333,7 @@ class _LaggingStatusAdapter implements HttpClientAdapter {
       _submitted = true;
       return _json(postBody);
     }
-    return _json(_submitted ? afterBody : {'status': 'unavailable'});
+    return _json(_submitted ? afterBody : beforeBody);
   }
 
   ResponseBody _json(Map<String, dynamic> body) => ResponseBody.fromString(
@@ -368,6 +371,51 @@ Future<void> _waitForRequest(
 }
 
 void main() {
+  testWidgets('monitored-only ebook can register reader interest exactly once',
+      (tester) async {
+    const monitored = {
+      'status': 'requested',
+      'book_formats': {'ebook': 'requested'},
+      'book_monitored_only': {'ebook': true},
+    };
+    final adapter = _LaggingStatusAdapter(
+      beforeBody: monitored,
+      afterBody: monitored, // stale read after the request was accepted
+      postBody: {
+        'status': 'requested',
+        'book_formats': {'ebook': 'requested'},
+      },
+    );
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+      ..httpClientAdapter = adapter;
+    await tester.pumpWidget(_panel(RequestService(backendDio: dio),
+      ownership: const BookOwnership(ebook: FormatOwnership(monitored: true))));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: _row('ebook'), matching: find.text('Monitored')), findsOneWidget);
+    expect(find.descendant(of: _row('ebook'), matching: find.text('Request')), findsOneWidget);
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNotNull);
+    await tester.tap(_row('ebook'));
+    await tester.pumpAndSettle();
+    expect(adapter.posts, 1);
+    expect(find.descendant(of: _row('ebook'), matching: find.text('Requested')), findsOneWidget);
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNull);
+    await tester.tap(_row('ebook'));
+    await tester.pumpAndSettle();
+    expect(adapter.posts, 1);
+  });
+
+  test('monitored-only proof does not reopen an unresolved or downloaded format', () async {
+    final service = _service({
+      'status': 'requested',
+      'book_formats': {'ebook': 'requested'},
+      'book_monitored_only': {'ebook': true},
+    });
+    final detail = await service.checkBookStatusDetail('fixture-book');
+    expect(detail.isRequestable(BookRequestFormat.ebook), isTrue);
+    expect(detail.withOwnership(const BookOwnership(ebook: FormatOwnership(downloaded: true))).isRequestable(BookRequestFormat.ebook), isFalse);
+    expect(detail.withOwnership(const BookOwnership(ebook: FormatOwnership(monitored: true)), ownershipStatusKnown: false).isRequestable(BookRequestFormat.ebook), isFalse);
+  });
+
   for (final audioStatus in ['available', 'requested', 'unavailable']) {
     testWidgets('listening requires available audio ($audioStatus)',
         (tester) async {
@@ -1307,6 +1355,7 @@ Widget _panel(
   RequestService service, {
   bool ownershipStatusKnown = true,
   String foreignId = 'fb',
+  BookOwnership? ownership,
 }) =>
     ProviderScope(overrides: [requestQuotasSupportedProvider.overrideWithValue(false)], child: MaterialApp(
       home: Scaffold(
@@ -1315,6 +1364,7 @@ Widget _panel(
           title: 'Flock',
           service: service,
           ownershipStatusKnown: ownershipStatusKnown,
+          ownership: ownership,
         ),
       ),
     ));
