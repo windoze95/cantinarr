@@ -141,6 +141,15 @@ class ChatBubble extends StatelessWidget {
                       key: ValueKey('configuration-change-${change.id}'),
                       change: change,
                     ),
+                if (!isUser)
+                  for (final id in message.pendingActionIds)
+                    OutlinedButton(
+                      key: ValueKey('review-ai-action-$id'),
+                      onPressed: () => context.push(
+                        '/settings/profile-approvals?proposal=$id',
+                      ),
+                      child: Text(context.l10n.opsReviewAIAction),
+                    ),
               ],
             ),
           ),

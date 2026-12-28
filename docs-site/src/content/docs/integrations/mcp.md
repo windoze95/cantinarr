@@ -58,6 +58,12 @@ The server also provides an operating-guide resource and prompt templates. See t
 
 External profile changes become proposals for review inside Cantinarr. The in-app-only apply tool is not exposed to external clients.
 
+## Review a proposed action
+
+An MCP client can prepare a consequential action, such as a profile change, release grab, queue removal, or import. Open **Settings > Profile approvals** in Cantinarr to review and decide. Confirming in the MCP client cannot start the action. Previews expire after ten minutes, and a changed target needs a new preview.
+
+The initiating account decides its proposals. External quality-profile proposals can also be reviewed by another authorized Cantinarr administrator while the proposing account and client still have access.
+
 ## Revoke a client
 
 Revoke its device in **Connected Devices**. This also invalidates its associated MCP access. Registered clients and token records survive normal server restarts, while revoked devices remain revoked.

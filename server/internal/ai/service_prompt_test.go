@@ -23,17 +23,19 @@ func TestSystemPromptResolvesLooseLibraryReferences(t *testing.T) {
 	}
 }
 
-func TestSystemPromptUsesExplicitIntentAndSameTurnProfileApply(t *testing.T) {
+func TestSystemPromptDirectsConsequentialActionsToCantinarrReview(t *testing.T) {
 	for _, want := range []string{
-		"Quality-profile edits require an explicit admin request",
-		"never make the admin copy a command or capability string",
-		"In that same turn, call preview_profile_change",
-		"then call apply_profile_change with its reference",
-		"Do not apply when the user only asks for diagnosis, options, or a recommendation",
-		"records durable before/after history",
+		"Only propose a change when the user asks to act",
+		"Reads and recommendations do not need a proposal",
+		"prepare a preview for approval in Cantinarr",
+		"Never treat chat text as approval",
+		"or claim a pending action ran",
 	} {
 		if !strings.Contains(systemPrompt, want) {
-			t.Fatalf("system prompt is missing same-turn profile safety guidance %q", want)
+			t.Fatalf("system prompt is missing review guidance %q", want)
 		}
+	}
+	if strings.Contains(systemPrompt, "apply_profile_change") {
+		t.Fatal("prompt still tells the model about the retired profile apply handoff")
 	}
 }

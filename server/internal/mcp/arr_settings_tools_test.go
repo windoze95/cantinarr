@@ -392,7 +392,7 @@ func TestUpsertCustomFormatTargetsExactInstanceAndTransformsTrash(t *testing.T) 
 				_, _ = w.Write([]byte(`[]`))
 			}
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/qualityprofile":
-			_, _ = w.Write([]byte(`[{"id":1,"formatItems":[{"format":13,"score":0}]}]`))
+			_, _ = w.Write([]byte(`[{"id":1,"name":"HD","formatItems":[{"format":13,"score":0}]}]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/customformat":
 			created.Store(true)
 			w.WriteHeader(http.StatusCreated)
@@ -412,18 +412,19 @@ func TestUpsertCustomFormatTargetsExactInstanceAndTransformsTrash(t *testing.T) 
 	defaultInst := &instance.Instance{ServiceType: "radarr", Name: "Default", URL: decoy.URL, APIKey: "decoy", IsDefault: true}
 	targetInst := &instance.Instance{ServiceType: "radarr", Name: "4K", URL: target.URL, APIKey: "target"}
 	server := newSettingsToolServer(t, []*instance.Instance{defaultInst, targetInst})
-	result, err := server.ExecuteTool(context.Background(), "upsert_custom_format", json.RawMessage(`{
+	installReviewTestActor(t, server, server.profileProposals.db)
+	result, err := previewAndApproveForTest(server, context.Background(), "upsert_custom_format", json.RawMessage(`{
 		"service":"radarr",
 		"instance_id":"`+targetInst.ID+`",
 		"custom_format":{
 			"id":999,"name":"Not English","trash_id":"abc",
 			"specifications":[{"name":"Not English","implementation":"LanguageSpecification","fields":{"value":1,"exceptLanguage":false}}]
 		}
-	}`), adminCallContext())
+	}`), interactiveActionTestCaller())
 	if err != nil {
 		t.Fatalf("upsert_custom_format: %v", err)
 	}
-	if !strings.Contains(result.Text, `Created custom format 13 ("Not English") on Radarr instance "4K"`) || !strings.Contains(result.Text, "score 0") {
+	if !strings.Contains(result.Text, `Create custom format "Not English"`) || !strings.Contains(result.Text, "score 0") {
 		t.Fatalf("result = %q", result.Text)
 	}
 	if calls := decoyCalls.all(); len(calls) != 0 {
@@ -463,10 +464,11 @@ func TestUpsertCustomFormatSurfacesOnlyTypedValidationDetails(t *testing.T) {
 	t.Cleanup(arr.Close)
 	inst := &instance.Instance{ServiceType: "sonarr", Name: "TV", URL: arr.URL, APIKey: "key", IsDefault: true}
 	server := newSettingsToolServer(t, []*instance.Instance{inst})
+	installReviewTestActor(t, server, server.profileProposals.db)
 
-	_, err := server.ExecuteTool(context.Background(), "upsert_custom_format", json.RawMessage(`{
+	_, err := previewAndApproveForTest(server, context.Background(), "upsert_custom_format", json.RawMessage(`{
 		"service":"sonarr","custom_format":{"name":"Broken","specifications":[]}
-	}`), adminCallContext())
+	}`), interactiveActionTestCaller())
 	if err == nil || !strings.Contains(err.Error(), "Specifications[0].Fields: A required field is missing") {
 		t.Fatalf("validation err = %v", err)
 	}
@@ -480,10 +482,11 @@ func TestUpsertCustomFormatRejectsUnknownOuterFieldsBeforeTraffic(t *testing.T) 
 	arr := settingsFakeArr(t, recorder, map[string]string{"/api/v3/customformat": `[]`})
 	inst := &instance.Instance{ServiceType: "radarr", Name: "Main", URL: arr.URL, APIKey: "key", IsDefault: true}
 	server := newSettingsToolServer(t, []*instance.Instance{inst})
+	installReviewTestActor(t, server, server.profileProposals.db)
 
-	_, err := server.ExecuteTool(context.Background(), "upsert_custom_format", json.RawMessage(`{
+	_, err := previewAndApproveForTest(server, context.Background(), "upsert_custom_format", json.RawMessage(`{
 		"service":"radarr","surprise":true,"custom_format":{"name":"x265","specifications":[]}
-	}`), adminCallContext())
+	}`), interactiveActionTestCaller())
 	if err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("unknown-field err = %v", err)
 	}
@@ -517,7 +520,7 @@ func TestUpsertCustomFormatSerializesSameInstance(t *testing.T) {
 				_, _ = w.Write([]byte(`[` + value + `]`))
 			}
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/qualityprofile":
-			_, _ = w.Write([]byte(`[{"id":1,"formatItems":[{"format":5,"score":0}]}]`))
+			_, _ = w.Write([]byte(`[{"id":1,"name":"HD","formatItems":[{"format":5,"score":0}]}]`))
 		case r.Method == http.MethodPost:
 			mu.Lock()
 			posts++
@@ -543,12 +546,13 @@ func TestUpsertCustomFormatSerializesSameInstance(t *testing.T) {
 	t.Cleanup(arr.Close)
 	inst := &instance.Instance{ServiceType: "radarr", Name: "Main", URL: arr.URL, APIKey: "key", IsDefault: true}
 	server := newSettingsToolServer(t, []*instance.Instance{inst})
+	installReviewTestActor(t, server, server.profileProposals.db)
 	input := json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`)
 	updatedInput := json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","includeCustomFormatWhenRenaming":true,"specifications":[]}}`)
 
 	results := make(chan error, 2)
 	go func() {
-		_, err := server.ExecuteTool(context.Background(), "upsert_custom_format", input, adminCallContext())
+		_, err := previewAndApproveForTest(server, context.Background(), "upsert_custom_format", input, interactiveActionTestCaller())
 		results <- err
 	}()
 	select {
@@ -559,7 +563,7 @@ func TestUpsertCustomFormatSerializesSameInstance(t *testing.T) {
 	secondStarted := make(chan struct{})
 	go func() {
 		close(secondStarted)
-		_, err := server.ExecuteTool(context.Background(), "upsert_custom_format", updatedInput, adminCallContext())
+		_, err := previewAndApproveForTest(server, context.Background(), "upsert_custom_format", updatedInput, interactiveActionTestCaller())
 		results <- err
 	}()
 	<-secondStarted
@@ -567,7 +571,7 @@ func TestUpsertCustomFormatSerializesSameInstance(t *testing.T) {
 	mu.Lock()
 	getsWhileBlocked := gets
 	mu.Unlock()
-	if getsWhileBlocked != 2 {
+	if getsWhileBlocked != 4 {
 		t.Fatalf("second upsert entered the GET→write critical section early; gets=%d", getsWhileBlocked)
 	}
 	close(releasePost)
@@ -578,8 +582,8 @@ func TestUpsertCustomFormatSerializesSameInstance(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if gets != 6 || posts != 1 || puts != 1 {
-		t.Fatalf("calls = GET %d POST %d PUT %d, want 6/1/1", gets, posts, puts)
+	if gets != 10 || posts != 1 || puts != 1 {
+		t.Fatalf("calls = GET %d POST %d PUT %d, want 10/1/1", gets, posts, puts)
 	}
 }
 
@@ -593,7 +597,7 @@ func TestUpsertCustomFormatCancellationWhileQueuedDoesNotPoisonLock(t *testing.T
 			if r.URL.Path == "/api/v3/customformat" && created.Load() {
 				_, _ = w.Write([]byte(`[{"id":5,"name":"x265","specifications":[]}]`))
 			} else if r.URL.Path == "/api/v3/qualityprofile" {
-				_, _ = w.Write([]byte(`[{"id":1,"formatItems":[{"format":5,"score":0}]}]`))
+				_, _ = w.Write([]byte(`[{"id":1,"name":"HD","formatItems":[{"format":5,"score":0}]}]`))
 			} else {
 				_, _ = w.Write([]byte(`[]`))
 			}
@@ -606,6 +610,7 @@ func TestUpsertCustomFormatCancellationWhileQueuedDoesNotPoisonLock(t *testing.T
 	t.Cleanup(arr.Close)
 	inst := &instance.Instance{ServiceType: "radarr", Name: "Main", URL: arr.URL, APIKey: "key", IsDefault: true}
 	server := newSettingsToolServer(t, []*instance.Instance{inst})
+	installReviewTestActor(t, server, server.profileProposals.db)
 
 	unlock, err := server.lockArrSettingsMutation(context.Background(), "radarr", inst.ID)
 	if err != nil {
@@ -614,7 +619,7 @@ func TestUpsertCustomFormatCancellationWhileQueuedDoesNotPoisonLock(t *testing.T
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, callErr := server.ExecuteTool(ctx, "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), adminCallContext())
+		_, callErr := previewAndApproveForTest(server, ctx, "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), interactiveActionTestCaller())
 		done <- callErr
 	}()
 	cancel()
@@ -632,8 +637,8 @@ func TestUpsertCustomFormatCancellationWhileQueuedDoesNotPoisonLock(t *testing.T
 	unlocksafely := unlock
 	unlocksafely()
 
-	result, err := server.ExecuteTool(context.Background(), "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), adminCallContext())
-	if err != nil || !strings.Contains(result.Text, "Created custom format 5") {
+	result, err := previewAndApproveForTest(server, context.Background(), "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), interactiveActionTestCaller())
+	if err != nil || !strings.Contains(result.Text, `Create custom format "x265"`) {
 		t.Fatalf("lock was poisoned after cancellation: result=%#v err=%v", result, err)
 	}
 }
@@ -643,6 +648,7 @@ func TestUpsertCustomFormatReauthorizesAfterQueueWait(t *testing.T) {
 	arr := settingsFakeArr(t, recorder, map[string]string{"/api/v3/customformat": `[]`})
 	inst := &instance.Instance{ServiceType: "radarr", Name: "Main", URL: arr.URL, APIKey: "key", IsDefault: true}
 	server := newSettingsToolServer(t, []*instance.Instance{inst})
+	installReviewTestActor(t, server, server.profileProposals.db)
 
 	unlock, err := server.lockArrSettingsMutation(context.Background(), "radarr", inst.ID)
 	if err != nil {
@@ -659,7 +665,7 @@ func TestUpsertCustomFormatReauthorizesAfterQueueWait(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() {
-		_, callErr := server.ExecuteTool(context.Background(), "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), CallContext{UserID: 7, Role: auth.RoleAdmin, DeviceID: "device-7"})
+		_, callErr := previewAndApproveForTest(server, context.Background(), "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), interactiveActionTestCaller())
 		done <- callErr
 	}()
 	<-initialAuthorization
@@ -675,148 +681,84 @@ func TestUpsertCustomFormatReauthorizesAfterQueueWait(t *testing.T) {
 	}
 }
 
-func TestUpsertCustomFormatReauthorizesImmediatelyBeforeWrite(t *testing.T) {
-	getStarted := make(chan struct{})
-	releaseGet := make(chan struct{})
-	var closeGet sync.Once
-	t.Cleanup(func() { closeGet.Do(func() { close(releaseGet) }) })
-	var posts atomic.Int32
-	arr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet {
-			close(getStarted)
-			<-releaseGet
-			_, _ = w.Write([]byte(`[]`))
-			return
-		}
-		posts.Add(1)
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"id":5,"name":"x265"}`))
-	}))
-	t.Cleanup(arr.Close)
-	inst := &instance.Instance{ServiceType: "radarr", Name: "Main", URL: arr.URL, APIKey: "key", IsDefault: true}
-	server := newSettingsToolServer(t, []*instance.Instance{inst})
-	var revoked atomic.Bool
-	server.SetCallAuthorizer(func(context.Context, CallContext) (string, error) {
-		if revoked.Load() {
-			return "", errors.New("device revoked")
-		}
-		return auth.RoleAdmin, nil
-	})
-	done := make(chan error, 1)
-	go func() {
-		_, callErr := server.ExecuteTool(context.Background(), "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), CallContext{UserID: 7, Role: auth.RoleAdmin, DeviceID: "device-7"})
-		done <- callErr
-	}()
-	<-getStarted
-	revoked.Store(true)
-	closeGet.Do(func() { close(releaseGet) })
-	if callErr := <-done; callErr != ErrToolAuthorization {
-		t.Fatalf("pre-dispatch revocation error = %T %v", callErr, callErr)
-	}
-	if posts.Load() != 0 {
-		t.Fatalf("revoked call dispatched %d writes", posts.Load())
-	}
-}
-
-func TestUpsertCustomFormatRechecksToolEnablementBeforeWrite(t *testing.T) {
-	getStarted := make(chan struct{})
-	releaseGet := make(chan struct{})
-	var closeGet sync.Once
-	t.Cleanup(func() { closeGet.Do(func() { close(releaseGet) }) })
-	var posts atomic.Int32
-	arr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet {
-			close(getStarted)
-			<-releaseGet
-			_, _ = w.Write([]byte(`[]`))
-			return
-		}
-		posts.Add(1)
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"id":5,"name":"x265"}`))
-	}))
-	t.Cleanup(arr.Close)
-	inst := &instance.Instance{ServiceType: "radarr", Name: "Main", URL: arr.URL, APIKey: "key", IsDefault: true}
-	server := newSettingsToolServer(t, []*instance.Instance{inst})
-	type callResult struct {
-		result *ToolResult
-		err    error
-	}
-	done := make(chan callResult, 1)
-	go func() {
-		result, callErr := server.ExecuteTool(context.Background(), "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), adminCallContext())
-		done <- callResult{result: result, err: callErr}
-	}()
-	<-getStarted
-	if err := server.SetToolEnabled("upsert_custom_format", false); err != nil {
-		t.Fatalf("disable tool: %v", err)
-	}
-	closeGet.Do(func() { close(releaseGet) })
-	got := <-done
-	if got.err != nil || got.result == nil || !strings.Contains(got.result.Text, "disabled") || !strings.Contains(got.result.Text, "No custom format was changed") {
-		t.Fatalf("disabled pre-dispatch result=%#v err=%v", got.result, got.err)
-	}
-	if posts.Load() != 0 {
-		t.Fatalf("disabled call dispatched %d writes", posts.Load())
-	}
-}
-
-func TestUpsertCustomFormatRefusesInstanceRepointBeforeWrite(t *testing.T) {
-	getStarted := make(chan struct{})
-	releaseGet := make(chan struct{})
-	var closeGet sync.Once
-	t.Cleanup(func() { closeGet.Do(func() { close(releaseGet) }) })
-	var oldWrites atomic.Int32
-	oldArr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet {
-			close(getStarted)
-			<-releaseGet
-			_, _ = w.Write([]byte(`[]`))
-			return
-		}
-		oldWrites.Add(1)
-		w.WriteHeader(http.StatusCreated)
-	}))
-	t.Cleanup(oldArr.Close)
-	var newWrites atomic.Int32
-	newArr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			newWrites.Add(1)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[]`))
-	}))
-	t.Cleanup(newArr.Close)
-
-	inst := &instance.Instance{ServiceType: "radarr", Name: "Main", URL: oldArr.URL, APIKey: "old-key", IsDefault: true}
-	server, store := newSettingsToolServerWithStore(t, []*instance.Instance{inst})
-	type callResult struct {
-		result *ToolResult
-		err    error
-	}
-	done := make(chan callResult, 1)
-	go func() {
-		result, callErr := server.ExecuteTool(context.Background(), "upsert_custom_format", json.RawMessage(`{"service":"radarr","instance_id":"`+inst.ID+`","custom_format":{"name":"x265","specifications":[]}}`), adminCallContext())
-		done <- callResult{result: result, err: callErr}
-	}()
-	<-getStarted
-	inst.URL = newArr.URL
-	inst.APIKey = "new-key"
-	if err := store.Update(inst); err != nil {
-		t.Fatalf("repoint instance: %v", err)
-	}
-	// Deliberately do not invalidate the registry cache: this pins the narrow
-	// Store.Update-before-InvalidateClient interval in the HTTP handler.
-	closeGet.Do(func() { close(releaseGet) })
-	got := <-done
-	if got.err != nil || got.result == nil || !strings.Contains(got.result.Text, "instance changed") || !strings.Contains(got.result.Text, "No custom format was changed") {
-		t.Fatalf("repoint result=%#v err=%v", got.result, got.err)
-	}
-	if oldWrites.Load() != 0 || newWrites.Load() != 0 {
-		t.Fatalf("repointed call wrote old=%d new=%d", oldWrites.Load(), newWrites.Load())
+func TestUpsertCustomFormatRevalidatesAtTheApprovedWrite(t *testing.T) {
+	for _, mode := range []string{"revoked", "disabled", "repointed", "stale format"} {
+		t.Run(mode, func(t *testing.T) {
+			var gets, writes atomic.Int32
+			var armGuard atomic.Bool
+			guardEntered := make(chan struct{})
+			resumeGuard := make(chan struct{})
+			var resume sync.Once
+			arr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v3/qualityprofile":
+					_, _ = io.WriteString(w, `[{"id":1,"name":"HD","formatItems":[]}]`)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v3/customformat":
+					if armGuard.Load() && gets.Add(1) == 3 {
+						close(guardEntered)
+						<-resumeGuard
+						if mode == "stale format" {
+							_, _ = io.WriteString(w, `[{"id":5,"name":"x265","specifications":[]}]`)
+							return
+						}
+					}
+					_, _ = io.WriteString(w, `[]`)
+				case r.Method == http.MethodPost:
+					writes.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(arr.Close)
+			t.Cleanup(func() { resume.Do(func() { close(resumeGuard) }) })
+			decoy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("repointed approval reached %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(decoy.Close)
+			inst := &instance.Instance{ServiceType: "radarr", Name: "Main", URL: arr.URL, APIKey: "key", IsDefault: true}
+			server, store := newSettingsToolServerWithStore(t, []*instance.Instance{inst})
+			installReviewTestActor(t, server, server.profileProposals.db)
+			preview, err := server.ExecuteTool(context.Background(), "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), interactiveActionTestCaller())
+			if err != nil || preview.PendingApproval < 1 || writes.Load() != 0 {
+				t.Fatalf("preview: %+v %v", preview, err)
+			}
+			armGuard.Store(true)
+			done := make(chan error, 1)
+			go func() {
+				_, err := server.approveProfileProposal(context.Background(), preview.PendingApproval, initiatingDecision())
+				done <- err
+			}()
+			select {
+			case <-guardEntered:
+			case err := <-done:
+				t.Fatalf("approval stopped before its final guard: %v", err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("approval did not reach its final guard")
+			}
+			want := errProfileProposalStale
+			switch mode {
+			case "revoked":
+				mustExecSQL(t, server.profileProposals.db, `UPDATE devices SET revoked_at=CURRENT_TIMESTAMP WHERE id='device-77'`)
+				want = ErrToolAuthorization
+			case "disabled":
+				if err := server.SetToolEnabled("upsert_custom_format", false); err != nil {
+					t.Fatal(err)
+				}
+				want = errProfileProposalToolDisabled
+			case "repointed":
+				inst.URL = decoy.URL
+				if err := store.Update(inst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			resume.Do(func() { close(resumeGuard) })
+			if err := <-done; !errors.Is(err, want) || writes.Load() != 0 {
+				t.Fatalf("guard: %v, want %v; writes %d", err, want, writes.Load())
+			}
+		})
 	}
 }
 
@@ -837,8 +779,12 @@ func TestUpsertCustomFormatPreservesPartialStateWhenVerificationIsCanceled(t *te
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":5,"name":"x265"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/qualityprofile":
-			close(profileStarted)
-			<-r.Context().Done()
+			if created.Load() {
+				close(profileStarted)
+				<-r.Context().Done()
+				return
+			}
+			_, _ = io.WriteString(w, `[{"id":1,"name":"HD","formatItems":[]}]`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -846,10 +792,11 @@ func TestUpsertCustomFormatPreservesPartialStateWhenVerificationIsCanceled(t *te
 	t.Cleanup(arr.Close)
 	inst := &instance.Instance{ServiceType: "radarr", Name: "Main", URL: arr.URL, APIKey: "key", IsDefault: true}
 	server := newSettingsToolServer(t, []*instance.Instance{inst})
+	installReviewTestActor(t, server, server.profileProposals.db)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, callErr := server.ExecuteTool(ctx, "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), adminCallContext())
+		_, callErr := previewAndApproveForTest(server, ctx, "upsert_custom_format", json.RawMessage(`{"service":"radarr","custom_format":{"name":"x265","specifications":[]}}`), interactiveActionTestCaller())
 		done <- callErr
 	}()
 	<-profileStarted

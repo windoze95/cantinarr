@@ -95,7 +95,9 @@ func newDefaultInstanceToolServer(t *testing.T, urls map[string]string) *ToolSer
 			t.Fatalf("create %s instance: %v", serviceType, err)
 		}
 	}
-	return NewToolServer(nil, nil, instance.NewRegistry(store), nil)
+	server := NewToolServer(nil, nil, instance.NewRegistry(store), nil)
+	installReviewTestActor(t, server, database)
+	return server
 }
 
 func adminCallContext() CallContext {
@@ -563,16 +565,17 @@ func TestArrReadToolsTargetNamedLibrary(t *testing.T) {
 	}
 
 	// The action-tool path shares the refusal: a typo'd id runs nothing.
+	installReviewTestActor(t, server, database)
 	result, err = server.ExecuteTool(
 		context.Background(),
 		"trigger_search",
 		json.RawMessage(`{"media_type":"movie","tmdb_id":100,"instance_id":"radarr-nope"}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	)
 	if err != nil {
 		t.Fatalf("trigger_search unknown id: %v", err)
 	}
-	if !strings.Contains(result.Text, `No Radarr, Sonarr, Chaptarr, or Lidarr instance with ID "radarr-nope"`) {
+	if !strings.Contains(result.Text, `No radarr instance with ID "radarr-nope"`) {
 		t.Fatalf("trigger_search refusal = %q", result.Text)
 	}
 	if got := deflt.mutations(); len(got) != 0 {
@@ -647,7 +650,9 @@ func TestArrToolsRefuseUnknownInstanceWithoutDefaultFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = server.ExecuteTool(context.Background(), "grab_release", json.RawMessage(grabInput), callCtx)
-	assertRejectedWith(t, err, "Radarr is not configured for the selected instance")
+	if !errors.Is(err, ErrToolAuthorization) {
+		t.Fatalf("runner bypass = %v", err)
+	}
 
 	if got := recorder.all(); len(got) != 0 {
 		t.Fatalf("default instance served %d request(s) for an inaccessible instance id: %+v", len(got), got)
@@ -671,22 +676,34 @@ func TestRemoveQueueItemDispatchesExactDeletePerService(t *testing.T) {
 		t.Run(tt.mediaType, func(t *testing.T) {
 			recorder := &callRecorder{}
 			arrServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					if strings.HasSuffix(r.URL.Path, "/config/downloadclient") {
+						_, _ = io.WriteString(w, `{"autoRedownloadFailed":true}`)
+					} else if strings.HasSuffix(r.URL.Path, "/episode") {
+						_, _ = io.WriteString(w, `[{"id":55,"seriesId":3,"seasonNumber":1,"episodeNumber":1,"airDateUtc":"2000-01-01T00:00:00Z"}]`)
+					} else if strings.HasSuffix(r.URL.Path, "/history") {
+						_, _ = io.WriteString(w, `{"totalRecords":0,"records":[]}`)
+					} else {
+						_, _ = io.WriteString(w, `{"totalRecords":1,"records":[{"id":42,"seriesId":3,"episodeId":55,"title":"Synthetic Release","downloadId":"dl-42"}]}`)
+					}
+					return
+				}
 				recorder.record(r)
 				w.WriteHeader(http.StatusOK)
 			}))
 			defer arrServer.Close()
 
 			server := newDefaultInstanceToolServer(t, map[string]string{tt.serviceType: arrServer.URL})
-			result, err := server.ExecuteTool(
+			result, err := previewAndApproveForTest(server,
 				context.Background(),
 				"remove_queue_item",
 				json.RawMessage(`{"queue_id":42,"media_type":"`+tt.mediaType+`","blocklist":true}`),
-				adminCallContext(),
+				interactiveActionTestCaller(),
 			)
 			if err != nil {
 				t.Fatalf("remove_queue_item: %v", err)
 			}
-			if !strings.Contains(result.Text, "Removed queue item 42") || !strings.Contains(result.Text, "blocklisted") {
+			if !strings.Contains(result.Text, "Queue item #42") || !strings.Contains(result.Text, "blocklist the release") {
 				t.Fatalf("result = %q", result.Text)
 			}
 			calls := recorder.all()
@@ -705,13 +722,13 @@ func TestRemoveQueueItemDispatchesExactDeletePerService(t *testing.T) {
 		defer arrServer.Close()
 
 		server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
-		_, err := server.ExecuteTool(
+		_, err := previewAndApproveForTest(server,
 			context.Background(),
 			"remove_queue_item",
 			json.RawMessage(`{"queue_id":42,"media_type":"album"}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		)
-		assertRejectedWith(t, err, `media_type must be "movie", "tv", "book", or "music"`)
+		assertRejectedWith(t, err, `media_type must be movie, tv, book, or music`)
 		if got := recorder.all(); len(got) != 0 {
 			t.Fatalf("rejected removal still reached the arr: %+v", got)
 		}
@@ -727,6 +744,10 @@ func newRemediationRadarr(t *testing.T, recorder *callRecorder, queueJSON string
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/queue":
 			_, _ = w.Write([]byte(queueJSON))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/config/downloadclient":
+			_, _ = io.WriteString(w, `{"autoRedownloadFailed":true}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/downloadclient":
+			_, _ = io.WriteString(w, `[{"name":"Example Client","enable":true,"fields":[{"name":"postImportCategory","value":"processed"}]}]`)
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v3/queue/"):
 			recorder.record(r)
 			w.WriteHeader(http.StatusOK)
@@ -743,7 +764,7 @@ func newRemediationRadarr(t *testing.T, recorder *callRecorder, queueJSON string
 	return server
 }
 
-const remediationMovieQueueJSON = `{"totalRecords":1,"records":[{"id":42,"movieId":7,"downloadId":"dl-1","protocol":"usenet","title":"Stuck.Release","movie":{"id":7,"title":"Scoped Movie","year":2026,"tmdbId":550}}]}`
+const remediationMovieQueueJSON = `{"totalRecords":1,"records":[{"id":42,"movieId":7,"downloadId":"dl-1","downloadClient":"Example Client","protocol":"usenet","title":"Stuck.Release","movie":{"id":7,"title":"Scoped Movie","year":2026,"tmdbId":550}}]}`
 
 // Blocklisting is what triggers the service's own failed-download handling, so
 // Cantinarr must add no search of its own — an agent that did would produce
@@ -754,17 +775,17 @@ func TestRemediateQueueItemBlocklistSearchLeavesReplacementToTheService(t *testi
 	arrServer := newRemediationRadarr(t, recorder, remediationMovieQueueJSON)
 
 	server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
-	result, err := server.ExecuteTool(
+	result, err := previewAndApproveForTest(server,
 		context.Background(),
 		"remediate_queue_item",
 		json.RawMessage(`{"queue_id":42,"media_type":"movie","action":"blocklist_search"}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	)
 	if err != nil {
 		t.Fatalf("remediate_queue_item: %v", err)
 	}
-	if !strings.Contains(result.Text, "Removed and blocklisted queue item 42") ||
-		!strings.Contains(result.Text, "failed-download handling") {
+	if !strings.Contains(result.Text, "blocklist the release") ||
+		!strings.Contains(result.Text, "configured to look for a replacement") {
 		t.Fatalf("result = %q", result.Text)
 	}
 
@@ -788,17 +809,16 @@ func TestRemediateQueueItemBlocklistOnlyBlocklistsWithoutSearching(t *testing.T)
 	arrServer := newRemediationRadarr(t, recorder, remediationMovieQueueJSON)
 
 	server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
-	result, err := server.ExecuteTool(
+	result, err := previewAndApproveForTest(server,
 		context.Background(),
 		"remediate_queue_item",
 		json.RawMessage(`{"queue_id":42,"media_type":"movie","action":"blocklist_only"}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	)
 	if err != nil {
 		t.Fatalf("remediate_queue_item: %v", err)
 	}
-	if !strings.Contains(result.Text, "Removed and blocklisted queue item 42") ||
-		!strings.Contains(result.Text, "without searching for a replacement") {
+	if !strings.Contains(result.Text, "blocklist the release without starting a replacement search") {
 		t.Fatalf("result = %q", result.Text)
 	}
 
@@ -817,11 +837,11 @@ func TestRemediateQueueItemChangeCategoryKeepsDownloadInClient(t *testing.T) {
 	arrServer := newRemediationRadarr(t, recorder, remediationMovieQueueJSON)
 
 	server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
-	result, err := server.ExecuteTool(
+	result, err := previewAndApproveForTest(server,
 		context.Background(),
 		"remediate_queue_item",
 		json.RawMessage(`{"queue_id":42,"media_type":"movie","action":"change_category"}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	)
 	if err != nil {
 		t.Fatalf("remediate_queue_item: %v", err)
@@ -844,7 +864,9 @@ func TestRemediateQueueItemTVBlocklistSearchLeavesReplacementToTheService(t *tes
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/queue":
-			_, _ = w.Write([]byte(`{"totalRecords":1,"records":[{"id":8,"seriesId":3,"episodeId":55,"downloadId":"dl-8","protocol":"torrent","series":{"id":3,"title":"Scoped Show","tmdbId":42},"episode":{"id":55,"seasonNumber":2,"episodeNumber":7}}]}`))
+			_, _ = w.Write([]byte(`{"totalRecords":1,"records":[{"id":8,"seriesId":3,"episodeId":55,"downloadId":"dl-8","title":"Scoped Show Release","protocol":"torrent","series":{"id":3,"title":"Scoped Show","tmdbId":42},"episode":{"id":55,"seasonNumber":2,"episodeNumber":7}}]}`))
+		case r.URL.Path == "/api/v3/config/downloadclient":
+			_, _ = io.WriteString(w, `{"autoRedownloadFailed":true}`)
 		case r.URL.Path == "/api/v3/history":
 			_, _ = w.Write([]byte(`{"totalRecords":0,"records":[]}`))
 		case r.URL.Path == "/api/v3/episode":
@@ -864,11 +886,11 @@ func TestRemediateQueueItemTVBlocklistSearchLeavesReplacementToTheService(t *tes
 	defer arrServer.Close()
 
 	server := newDefaultInstanceToolServer(t, map[string]string{"sonarr": arrServer.URL})
-	if _, err := server.ExecuteTool(
+	if _, err := previewAndApproveForTest(server,
 		context.Background(),
 		"remediate_queue_item",
 		json.RawMessage(`{"queue_id":8,"media_type":"tv","action":"blocklist_search"}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	); err != nil {
 		t.Fatalf("remediate_queue_item: %v", err)
 	}
@@ -888,23 +910,23 @@ func TestRemediateQueueItemRejectsUnknownTargetsBeforeMutating(t *testing.T) {
 	server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
 
 	t.Run("unknown action", func(t *testing.T) {
-		_, err := server.ExecuteTool(
+		_, err := previewAndApproveForTest(server,
 			context.Background(),
 			"remediate_queue_item",
 			json.RawMessage(`{"queue_id":42,"media_type":"movie","action":"nuke"}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		)
-		assertRejectedWith(t, err, `action must be "remove", "blocklist_search", "blocklist_only", or "change_category"`)
+		assertRejectedWith(t, err, "unknown queue action")
 	})
 
 	t.Run("missing queue item", func(t *testing.T) {
-		_, err := server.ExecuteTool(
+		_, err := previewAndApproveForTest(server,
 			context.Background(),
 			"remediate_queue_item",
 			json.RawMessage(`{"queue_id":99,"media_type":"movie","action":"remove"}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		)
-		assertRejectedWith(t, err, "no movie queue item with id 99")
+		assertRejectedWith(t, err, "could not find the reviewed movie download")
 	})
 
 	if got := recorder.mutations(); len(got) != 0 {
@@ -941,18 +963,18 @@ func TestExecuteManualImportImportsCleanCandidatesAndSkipsPermanentRejections(t 
 	defer arrServer.Close()
 
 	server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
-	result, err := server.ExecuteTool(
+	result, err := previewAndApproveForTest(server,
 		context.Background(),
 		"execute_manual_import",
 		json.RawMessage(`{"queue_id":42,"media_type":"movie"}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	)
 	if err != nil {
 		t.Fatalf("execute_manual_import: %v", err)
 	}
-	if !strings.Contains(result.Text, "Sent 1 file(s) to import (mode: copy)") ||
-		!strings.Contains(result.Text, "Skipped 1 file(s)") ||
-		!strings.Contains(result.Text, "sample.mkv") {
+	if !strings.Contains(result.Text, "mode: copy") ||
+		!strings.Contains(result.Text, "good.mkv") ||
+		strings.Contains(result.Text, "sample.mkv") {
 		t.Fatalf("result = %q", result.Text)
 	}
 
@@ -1004,16 +1026,16 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 		defer arrServer.Close()
 
 		server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
-		result, err := server.ExecuteTool(
+		result, err := previewAndApproveForTest(server,
 			context.Background(),
 			"trigger_search",
 			json.RawMessage(`{"media_type":"movie","tmdb_id":550}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		)
 		if err != nil {
 			t.Fatalf("trigger_search: %v", err)
 		}
-		if !strings.Contains(result.Text, "Search started for Scoped Movie (2026)") {
+		if !strings.Contains(result.Text, `automatic search for this movie ("Scoped Movie")`) {
 			t.Fatalf("result = %q", result.Text)
 		}
 		mutations := recorder.mutations()
@@ -1034,6 +1056,8 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/series":
 				_, _ = w.Write([]byte(`[{"id":3,"title":"Scoped Show","tmdbId":42,"tvdbId":4242}]`))
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v3/episode":
+				_, _ = io.WriteString(w, `[{"id":55,"seriesId":3,"seasonNumber":2,"episodeNumber":7}]`)
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/command":
 				recorder.record(r)
 				w.WriteHeader(http.StatusCreated)
@@ -1046,11 +1070,11 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 		defer arrServer.Close()
 
 		server := newDefaultInstanceToolServer(t, map[string]string{"sonarr": arrServer.URL})
-		if _, err := server.ExecuteTool(
+		if _, err := previewAndApproveForTest(server,
 			context.Background(),
 			"trigger_search",
 			json.RawMessage(`{"media_type":"tv","tmdb_id":42,"season_number":2}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		); err != nil {
 			t.Fatalf("trigger_search: %v", err)
 		}
@@ -1075,7 +1099,7 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 				if got := r.URL.RawQuery; got != "seriesId=3&seasonNumber=2" {
 					t.Errorf("episode query = %q", got)
 				}
-				_, _ = w.Write([]byte(`[{"id":54,"seasonNumber":2,"episodeNumber":6},{"id":55,"seasonNumber":2,"episodeNumber":7}]`))
+				_, _ = w.Write([]byte(`[{"id":54,"seriesId":3,"seasonNumber":2,"episodeNumber":6},{"id":55,"seriesId":3,"seasonNumber":2,"episodeNumber":7}]`))
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v3/command":
 				recorder.record(r)
 				w.WriteHeader(http.StatusCreated)
@@ -1088,11 +1112,11 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 		defer arrServer.Close()
 
 		server := newDefaultInstanceToolServer(t, map[string]string{"sonarr": arrServer.URL})
-		if _, err := server.ExecuteTool(
+		if _, err := previewAndApproveForTest(server,
 			context.Background(),
 			"trigger_search",
 			json.RawMessage(`{"media_type":"tv","tmdb_id":42,"season_number":2,"episode_number":7}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		); err != nil {
 			t.Fatalf("trigger_search: %v", err)
 		}
@@ -1111,6 +1135,20 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 		recorder := &callRecorder{}
 		arrServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				switch r.URL.Path {
+				case "/api/v1/book/9":
+					_, _ = io.WriteString(w, `{"id":9,"title":"Test Book","authorId":4}`)
+				case "/api/v1/book":
+					_, _ = io.WriteString(w, `[{"id":9,"title":"Test Book","authorId":4,"monitored":true}]`)
+				case "/api/v1/author/4":
+					_, _ = io.WriteString(w, `{"id":4,"authorName":"Test Author"}`)
+				default:
+					t.Errorf("unexpected book read %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+				return
+			}
 			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/command" {
 				recorder.record(r)
 				w.WriteHeader(http.StatusCreated)
@@ -1123,19 +1161,19 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 		defer arrServer.Close()
 
 		server := newDefaultInstanceToolServer(t, map[string]string{"chaptarr": arrServer.URL})
-		if _, err := server.ExecuteTool(
+		if _, err := previewAndApproveForTest(server,
 			context.Background(),
 			"trigger_search",
 			json.RawMessage(`{"media_type":"book","book_id":9}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		); err != nil {
 			t.Fatalf("trigger_search book_id: %v", err)
 		}
-		if _, err := server.ExecuteTool(
+		if _, err := previewAndApproveForTest(server,
 			context.Background(),
 			"trigger_search",
 			json.RawMessage(`{"media_type":"book","author_id":4}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		); err != nil {
 			t.Fatalf("trigger_search author_id: %v", err)
 		}
@@ -1163,13 +1201,13 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 		defer arrServer.Close()
 
 		server := newDefaultInstanceToolServer(t, map[string]string{"chaptarr": arrServer.URL})
-		_, err := server.ExecuteTool(
+		_, err := previewAndApproveForTest(server,
 			context.Background(),
 			"trigger_search",
 			json.RawMessage(`{"media_type":"book"}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		)
-		assertRejectedWith(t, err, "trigger_search for a book requires author_id or book_id")
+		assertRejectedWith(t, err, "select one book or author")
 		if got := recorder.all(); len(got) != 0 {
 			t.Fatalf("rejected search still reached the arr: %+v", got)
 		}
@@ -1189,13 +1227,13 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 		defer arrServer.Close()
 
 		server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
-		_, err := server.ExecuteTool(
+		_, err := previewAndApproveForTest(server,
 			context.Background(),
 			"trigger_search",
 			json.RawMessage(`{"media_type":"movie","tmdb_id":550}`),
-			adminCallContext(),
+			interactiveActionTestCaller(),
 		)
-		assertRejectedWith(t, err, "this movie is not in the library yet")
+		assertRejectedWith(t, err, "could not verify the movie in this library")
 		if got := recorder.all(); len(got) != 0 {
 			t.Fatalf("not-in-library search still dispatched: %+v", got)
 		}
@@ -1223,16 +1261,16 @@ func TestRescanMediaMovieRescansThenRunsImportPass(t *testing.T) {
 	defer arrServer.Close()
 
 	server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
-	result, err := server.ExecuteTool(
+	result, err := previewAndApproveForTest(server,
 		context.Background(),
 		"rescan_media",
 		json.RawMessage(`{"media_type":"movie","tmdb_id":550}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	)
 	if err != nil {
 		t.Fatalf("rescan_media: %v", err)
 	}
-	if !strings.Contains(result.Text, "Rescanning Scoped Movie (2026)") {
+	if !strings.Contains(result.Text, "process monitored downloads across this entire instance") {
 		t.Fatalf("result = %q", result.Text)
 	}
 	mutations := recorder.mutations()
@@ -1269,11 +1307,11 @@ func TestRescanMediaReportsPartialMutationWhenImportPassFails(t *testing.T) {
 	defer arrServer.Close()
 
 	server := newDefaultInstanceToolServer(t, map[string]string{"radarr": arrServer.URL})
-	_, err := server.ExecuteTool(
+	_, err := previewAndApproveForTest(server,
 		context.Background(),
 		"rescan_media",
 		json.RawMessage(`{"media_type":"movie","tmdb_id":550}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	)
 	if err == nil {
 		t.Fatal("half-completed rescan reported success")
@@ -1281,8 +1319,8 @@ func TestRescanMediaReportsPartialMutationWhenImportPassFails(t *testing.T) {
 	// The typed PartialMutationError is flattened by RedactError at the tool
 	// boundary; the message must still say the rescan happened and the import
 	// pass did not, so the model cannot describe this as a clean failure.
-	if !strings.Contains(err.Error(), "a rescan of movie 7 was started") ||
-		!strings.Contains(err.Error(), "starting the monitored-download import pass failed") {
+	if !strings.Contains(err.Error(), "the rescan was accepted") ||
+		!strings.Contains(err.Error(), "confirming monitored-download processing") {
 		t.Fatalf("partial-mutation message = %v", err)
 	}
 }
@@ -1296,13 +1334,13 @@ func TestRescanMediaBookRequiresAuthorID(t *testing.T) {
 	defer arrServer.Close()
 
 	server := newDefaultInstanceToolServer(t, map[string]string{"chaptarr": arrServer.URL})
-	_, err := server.ExecuteTool(
+	_, err := previewAndApproveForTest(server,
 		context.Background(),
 		"rescan_media",
 		json.RawMessage(`{"media_type":"book"}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	)
-	assertRejectedWith(t, err, "rescan for a book requires author_id")
+	assertRejectedWith(t, err, "rescan requires an author")
 	if got := recorder.all(); len(got) != 0 {
 		t.Fatalf("rejected rescan still reached the arr: %+v", got)
 	}
@@ -1345,22 +1383,22 @@ func TestGrabReleaseTVEpisodeFreshSearchDispatchesExactRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := server.ExecuteTool(context.Background(), "grab_release", json.RawMessage(input), adminCallContext())
+	result, err := previewAndApproveForTest(server, context.Background(), "grab_release", json.RawMessage(input), interactiveActionTestCaller())
 	if err != nil {
 		t.Fatalf("grab_release: %v", err)
 	}
-	if !strings.Contains(result.Text, "Release sent to the download client") {
+	if !strings.Contains(result.Text, "to the download client") {
 		t.Fatalf("result = %q", result.Text)
 	}
 
 	calls := recorder.all()
-	if len(calls) != 2 {
-		t.Fatalf("release traffic = %+v, want a fresh episode search then one grab", calls)
+	if len(calls) != 3 || calls[1].Method != http.MethodGet || calls[2].Method != http.MethodPost {
+		t.Fatalf("release traffic = %+v, want preview and fresh episode searches then one grab", calls)
 	}
 	if calls[0].Method != http.MethodGet || calls[0].URI != "/api/v3/release?episodeId=55" {
 		t.Fatalf("fresh search = %+v, want GET /api/v3/release?episodeId=55", calls[0])
 	}
-	grab := decodeBody(t, calls[1].Body)
+	grab := decodeBody(t, calls[2].Body)
 	if grab["guid"] != rawGUID || grab["indexerId"] != float64(9) {
 		t.Fatalf("grab body = %v, want the fresh raw capability for indexer 9", grab)
 	}
@@ -1416,7 +1454,7 @@ func TestGrabReleaseRejectsMismatchedScopeArguments(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = server.ExecuteTool(context.Background(), "grab_release", json.RawMessage(input), adminCallContext())
+			_, err = previewAndApproveForTest(server, context.Background(), "grab_release", json.RawMessage(input), interactiveActionTestCaller())
 			assertRejectedWith(t, err, tt.wantReject)
 		})
 	}
@@ -1721,6 +1759,20 @@ func TestTriggerSearchDispatchesMusicCommands(t *testing.T) {
 	recorder := &callRecorder{}
 	arrServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			switch r.URL.Path {
+			case "/api/v1/album/123":
+				_, _ = io.WriteString(w, `{"id":123,"title":"Test Album","artistId":456}`)
+			case "/api/v1/album":
+				_, _ = io.WriteString(w, `[{"id":123,"title":"Test Album","artistId":456,"monitored":true}]`)
+			case "/api/v1/artist/456":
+				_, _ = io.WriteString(w, `{"id":456,"artistName":"Test Artist"}`)
+			default:
+				t.Errorf("unexpected music read %s", r.URL.Path)
+				http.NotFound(w, r)
+			}
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/command" {
 			recorder.record(r)
 			w.WriteHeader(http.StatusCreated)
@@ -1733,19 +1785,19 @@ func TestTriggerSearchDispatchesMusicCommands(t *testing.T) {
 	defer arrServer.Close()
 
 	server := newDefaultInstanceToolServer(t, map[string]string{"lidarr": arrServer.URL})
-	if _, err := server.ExecuteTool(
+	if _, err := previewAndApproveForTest(server,
 		context.Background(),
 		"trigger_search",
 		json.RawMessage(`{"media_type":"music","album_id":123}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	); err != nil {
 		t.Fatalf("album trigger_search: %v", err)
 	}
-	if _, err := server.ExecuteTool(
+	if _, err := previewAndApproveForTest(server,
 		context.Background(),
 		"trigger_search",
 		json.RawMessage(`{"media_type":"music","artist_id":456}`),
-		adminCallContext(),
+		interactiveActionTestCaller(),
 	); err != nil {
 		t.Fatalf("artist trigger_search: %v", err)
 	}

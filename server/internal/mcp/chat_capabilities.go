@@ -87,7 +87,7 @@ func (s *ToolServer) ChatCapabilities(ctx context.Context, callCtx CallContext) 
 	caps.CheckDownloads = hasLibrary && tools["get_queue"]
 	caps.ManageDownloads = caps.CheckDownloads && (tools["remove_queue_item"] || tools["remediate_queue_item"])
 	caps.Troubleshoot = hasLibrary && (tools["diagnose_queue"] || tools["get_arr_health"])
-	caps.ConfigureServices = hasLibrary && ((tools["get_quality_profiles"] && tools["preview_profile_change"] && tools["apply_profile_change"]) ||
+	caps.ConfigureServices = hasLibrary && ((tools["get_quality_profiles"] && tools["preview_profile_change"] && s.IsToolEnabled("apply_profile_change")) ||
 		(tools["get_custom_formats"] && tools["upsert_custom_format"]))
 	return caps, nil
 }

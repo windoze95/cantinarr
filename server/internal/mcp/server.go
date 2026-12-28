@@ -41,13 +41,17 @@ type Tool struct {
 	// provenance out of external MCP discovery. Direct external calls still
 	// fail closed in the handler.
 	InAppChatOnly bool `json:"-"`
+	// DecisionOnly retains an existing AI Tools switch without offering model execution.
+	DecisionOnly     bool `json:"-"`
+	RequiresApproval bool `json:"-"`
 }
 
 type CallOrigin string
 
 const (
-	OriginInteractiveChat CallOrigin = "interactive_chat"
-	OriginExternalMCP     CallOrigin = "external_mcp"
+	OriginInteractiveChat   CallOrigin = "interactive_chat"
+	OriginExternalMCP       CallOrigin = "external_mcp"
+	originCantinarrDecision CallOrigin = "cantinarr_decision"
 )
 
 // CallContext carries per-call user identity into tool execution.
@@ -100,7 +104,6 @@ type ToolServer struct {
 
 	settingsMutationMu    sync.Mutex
 	settingsMutationLocks map[string]chan struct{}
-	profileChanges        *profileChangeStore
 	settingsChanges       *settingChangeStore
 	profileProposals      *profileProposalStore
 
@@ -127,10 +130,11 @@ type ToolServer struct {
 // SetContentPolicy wires the kids-account service.
 func (s *ToolServer) SetContentPolicy(svc *contentpolicy.Service) { s.contentPolicy = svc }
 
-// AdminNotifier pushes an admin-scoped event. *push.Notifier satisfies it;
+// AdminNotifier delivers review events to admins or the initiating account;
 // declared here so the mcp package stays decoupled from push.
 type AdminNotifier interface {
 	NotifyAdmins(eventType string, data map[string]interface{})
+	NotifyUser(userID int64, eventType string, data map[string]interface{})
 }
 
 // SetCallAuthorizer wires the live account/device authorization check used by
@@ -163,7 +167,6 @@ func NewToolServer(creds *credentials.Registry, requestSvc *request.Service, reg
 		registry:              registry,
 		bridge:                bridge,
 		settingsMutationLocks: make(map[string]chan struct{}),
-		profileChanges:        newProfileChangeStore(),
 		browseCatalog:         newBrowseCatalog(),
 	}
 }
@@ -308,7 +311,7 @@ func (s *ToolServer) GetTools() []Tool {
 func (s *ToolServer) GetToolsForRole(role string) []Tool {
 	tools := make([]Tool, 0, len(toolDefinitions))
 	for _, t := range toolDefinitions {
-		if s.IsToolEnabled(t.Name) && t.AllowedForRole(role) {
+		if !t.DecisionOnly && s.IsToolEnabled(t.Name) && t.AllowedForRole(role) {
 			tools = append(tools, t)
 		}
 	}
@@ -403,6 +406,9 @@ func (s *ToolServer) ExecuteTool(ctx context.Context, name string, input json.Ra
 	if err != nil {
 		return nil, fmt.Errorf("content limits: %w", err)
 	}
+	if def.RequiresApproval {
+		return s.proposeAIAction(ctx, name, input, callCtx)
+	}
 
 	switch name {
 	case "search_movies":
@@ -443,14 +449,8 @@ func (s *ToolServer) ExecuteTool(ctx context.Context, name string, input json.Ra
 		return s.getLibrary(input, callCtx.InstanceID)
 	case "get_history":
 		return s.getHistory(input, callCtx.InstanceID)
-	case "trigger_search":
-		return s.triggerSearch(input, callCtx.InstanceID)
 	case "search_releases":
 		return s.searchReleases(input, callCtx.InstanceID)
-	case "grab_release":
-		return s.grabRelease(input, callCtx.InstanceID)
-	case "remove_queue_item":
-		return s.removeQueueItem(input, callCtx.InstanceID)
 	case "get_disk_space":
 		return s.getDiskSpace(input, callCtx.InstanceID)
 	case "get_arr_health":
@@ -469,24 +469,16 @@ func (s *ToolServer) ExecuteTool(ctx context.Context, name string, input json.Ra
 		return s.getAlbumTimeline(input, callCtx.InstanceID)
 	case "get_manual_import_candidates":
 		return s.getManualImportCandidates(input, callCtx.InstanceID)
-	case "execute_manual_import":
-		return s.executeManualImport(input, callCtx.InstanceID)
-	case "remediate_queue_item":
-		return s.remediateQueueItem(input, callCtx.InstanceID)
-	case "rescan_media":
-		return s.rescanMedia(input, callCtx.InstanceID)
 	case "list_arr_instances":
 		return s.listArrInstances(input)
 	case "get_quality_profiles":
 		return s.getQualityProfiles(ctx, input)
 	case "get_custom_formats":
 		return s.getCustomFormats(input)
-	case "upsert_custom_format":
-		return s.upsertCustomFormat(ctx, input, callCtx)
 	case "preview_profile_change":
 		return s.previewProfileChange(ctx, input, callCtx)
 	case "apply_profile_change":
-		return s.applyProfileChange(ctx, input, callCtx)
+		return &ToolResult{Text: "Only an authenticated decision in Cantinarr can apply a profile proposal. Open Settings > Profile approvals."}, nil
 	default:
 		return nil, fmt.Errorf("unknown tool")
 	}

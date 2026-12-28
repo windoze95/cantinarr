@@ -844,6 +844,14 @@ func (c *Client) GetFailedDownloadPolicy() (autoRedownloadFailed bool, err error
 	return config.AutoRedownloadFailed, nil
 }
 
+func (c *Client) GetPostImportCategory(name string) (string, error) {
+	var clients []json.RawMessage
+	if err := c.do("GET", "/api/v3/downloadclient", nil, &clients); err != nil {
+		return "", err
+	}
+	return arrcommon.PostImportCategory(clients, name)
+}
+
 type CalendarItem struct {
 	ID              int        `json:"id"`
 	Title           string     `json:"title"`

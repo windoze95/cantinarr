@@ -2,8 +2,10 @@ import 'package:cantinarr/l10n/operations_labels.dart';
 import 'package:cantinarr/l10n/l10n.dart';
 import 'dart:async';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../core/layout/adaptive.dart';
 import '../../../core/theme/app_theme.dart';
@@ -13,12 +15,11 @@ import '../data/profile_proposal_models.dart';
 import '../data/profile_proposals_service.dart';
 import '../logic/profile_proposals_provider.dart';
 
-/// Admin approval queue for quality-profile changes parked by external MCP
-/// agents. The server holds the plan and re-validates live settings on
-/// approval; this screen only shows the server-rendered diff and sends the
-/// decision.
+/// Review queue for server-authored AI action previews.
 class ProfileProposalsScreen extends ConsumerStatefulWidget {
-  const ProfileProposalsScreen({super.key});
+  final int? proposalId;
+
+  const ProfileProposalsScreen({super.key, this.proposalId});
 
   @override
   ConsumerState<ProfileProposalsScreen> createState() =>
@@ -59,9 +60,11 @@ class _ProfileProposalsScreenState extends ConsumerState<ProfileProposalsScreen>
   Future<void> _load() async {
     final epoch = ++_loadEpoch;
     try {
-      final proposals = await ref
-          .read(profileProposalsServiceProvider)
-          .listProposals(status: 'all');
+      final service = ref.read(profileProposalsServiceProvider);
+      final id = widget.proposalId;
+      final proposals = id == null
+          ? await service.listProposals(status: 'all')
+          : [await service.getProposal(id)];
       if (!mounted || epoch != _loadEpoch) return;
       setState(() {
         _proposals = proposals;
@@ -70,9 +73,11 @@ class _ProfileProposalsScreenState extends ConsumerState<ProfileProposalsScreen>
       });
       // Seed the attention-menu badge from the list this screen already
       // holds, so a decision made here drains the drawer immediately.
-      ref
-          .read(pendingProfileProposalsProvider.notifier)
-          .setCount(proposals.where((p) => p.isPending).length);
+      if (id == null) {
+        ref
+            .read(pendingProfileProposalsProvider.notifier)
+            .setCount(proposals.where((p) => p.isPending).length);
+      }
     } catch (e) {
       if (!mounted || epoch != _loadEpoch) return;
       setState(() {
@@ -83,8 +88,21 @@ class _ProfileProposalsScreenState extends ConsumerState<ProfileProposalsScreen>
   }
 
   String _friendlyError(Object error) {
-    final match = RegExp(r'"error":"([^"]+)"').firstMatch(error.toString());
-    return match?.group(1) ?? context.l10n.opsSomethingWentWrong;
+    final data = error is DioException ? error.response?.data : null;
+    if (data is Map) {
+      switch (data['code']) {
+        case 'proposal_stale':
+          return context.l10n.opsAIActionStale;
+        case 'proposal_not_pending':
+          return context.l10n.opsAIActionExpired;
+        case 'proposal_disabled':
+          return context.l10n.opsAIActionDisabled;
+      }
+      if (data['error'] case final String message when message.isNotEmpty) {
+        return message;
+      }
+    }
+    return context.l10n.opsSomethingWentWrong;
   }
 
   Future<void> _decide(
@@ -96,10 +114,8 @@ class _ProfileProposalsScreenState extends ConsumerState<ProfileProposalsScreen>
     if (!approve) {
       note = await _askRejectNote();
       if (note == null || !mounted) return; // dialog dismissed
-    } else {
-      final confirmed = await _confirmApproval(proposal);
-      if (confirmed != true || !mounted) return;
     }
+    if (_busyIds.contains(proposal.id)) return;
     setState(() => _busyIds.add(proposal.id));
     final service = ref.read(profileProposalsServiceProvider);
     String? message;
@@ -108,9 +124,13 @@ class _ProfileProposalsScreenState extends ConsumerState<ProfileProposalsScreen>
         final updated = await service.approveProposal(proposal.id);
         if (!mounted) return;
         message = updated.status == 'applied'
-            ? context.l10n.opsAppliedVerified(proposal.instanceName.isEmpty
-                ? proposal.service
-                : proposal.instanceName)
+            ? updated.submitsCommand
+                ? context.l10n.opsAIActionAccepted
+                : context.l10n.opsAppliedVerified(
+                    proposal.instanceName.isEmpty
+                        ? proposal.service
+                        : proposal.instanceName,
+                  )
             : localizeOperationsLabel(context, updated.statusLabel);
       } else {
         await service.rejectProposal(proposal.id, note: note);
@@ -119,35 +139,15 @@ class _ProfileProposalsScreenState extends ConsumerState<ProfileProposalsScreen>
       }
     } catch (e) {
       if (!mounted) return;
-      message = _friendlyError(e);
+      message = approve && e is DioException && e.response == null
+          ? context.l10n.opsCouldNotConfirmWhetherTheFixRan
+          : _friendlyError(e);
     }
     if (!mounted) return;
     setState(() => _busyIds.remove(proposal.id));
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text(message)));
     await _load();
-  }
-
-  Future<bool?> _confirmApproval(ProfileChangeProposal proposal) {
-    return showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(context.l10n.opsApplyThisProfileChange),
-        content: Text(
-          context.l10n.opsApproveProfileDescription(proposal.profileName),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: Text(context.l10n.opsCancel),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: Text(context.l10n.opsApprove),
-          ),
-        ],
-      ),
-    );
   }
 
   Future<String?> _askRejectNote() async {
@@ -195,7 +195,13 @@ class _ProfileProposalsScreenState extends ConsumerState<ProfileProposalsScreen>
     // the loading, error, and empty states — a hidden drawer entry's only
     // in-place recovery is this control (Settings has the other copy).
     return Scaffold(
-      appBar: AppBar(title: Text(context.l10n.opsProfileChangeApprovals)),
+      appBar: AppBar(
+        title: Text(
+          widget.proposalId == null
+              ? context.l10n.opsProfileChangeApprovals
+              : context.l10n.opsReviewAIAction,
+        ),
+      ),
       body: Column(
         children: [
           Expanded(child: _buildBody(proposals, pending, decided)),
@@ -293,7 +299,7 @@ class _EmptyState extends StatelessWidget {
           ),
           SizedBox(height: 6),
           Text(
-            context.l10n.opsWhenAnExternalAssistantProposesAQuality,
+            context.l10n.opsNoAIActionAwaitingReview,
             textAlign: TextAlign.center,
             style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5),
           ),
@@ -321,8 +327,11 @@ class _ProposalCard extends StatelessWidget {
     final instance = proposal.instanceName.isEmpty
         ? proposal.service
         : proposal.instanceName;
-    return context.l10n
-        .opsProfileTarget(instance, proposal.profileId.toString());
+    if (proposal.actionKind.isNotEmpty) return instance;
+    return context.l10n.opsProfileTarget(
+      instance,
+      proposal.profileId.toString(),
+    );
   }
 
   String _meta(BuildContext context) {
@@ -356,9 +365,14 @@ class _ProposalCard extends StatelessWidget {
           const SizedBox(height: 2),
           Text(
             _target(context),
-            style:
-                const TextStyle(color: AppTheme.textSecondary, fontSize: 12.5),
+            style: const TextStyle(
+              color: AppTheme.textSecondary,
+              fontSize: 12.5,
+            ),
           ),
+          if (proposal.currentStatus == 'stale')
+            Text(context.l10n.opsAIActionStale),
+          if (!proposal.supported) Text(context.l10n.opsAIActionUnknownKind),
           if (_meta(context).isNotEmpty) ...[
             const SizedBox(height: 2),
             Text(
@@ -402,7 +416,11 @@ class _ProposalCard extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               ElevatedButton.icon(
-                onPressed: busy ? null : onApprove,
+                onPressed: busy ||
+                        !proposal.supported ||
+                        proposal.currentStatus == 'stale'
+                    ? null
+                    : onApprove,
                 icon: busy
                     ? const SizedBox(
                         width: 14,
@@ -427,8 +445,12 @@ class _DecidedTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final historyId = proposal.settingChangeId;
     final detail = [
-      localizeOperationsLabel(context, proposal.statusLabel),
+      if (proposal.status == 'applied' && proposal.submitsCommand)
+        context.l10n.opsAIActionAccepted
+      else
+        localizeOperationsLabel(context, proposal.statusLabel),
       if (proposal.decidedByName.isNotEmpty)
         context.l10n.opsDecidedBy(proposal.decidedByName),
       if (proposal.rejectNote.isNotEmpty) '— ${proposal.rejectNote}',
@@ -455,6 +477,12 @@ class _DecidedTile extends StatelessWidget {
             detail,
             style: const TextStyle(color: AppTheme.textMuted, fontSize: 12),
           ),
+          if (historyId != null)
+            TextButton(
+              onPressed: () =>
+                  context.push('/settings/change-history/$historyId'),
+              child: Text(context.l10n.opsConfigurationHistory),
+            ),
         ],
       ),
     );

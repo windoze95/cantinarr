@@ -1,7 +1,5 @@
-When enabled, pick a folder for a new movie or series. Admins can set a default per library.
+Review AI actions in Cantinarr before they change downloads, imports, or service settings.
 
-If a folder is unavailable, an admin must pick another allowed folder in that library before approval.
+When enabled, pick a folder for a movie or series request. If that folder becomes unavailable, an admin can choose another allowed folder.
 
-When season status is available, only requested TV seasons show Pending.
-
-Admins can remove users with settled requests. History labels deleted users. If removal is blocked, the app explains what to do.
+Only requested TV seasons show Pending when season status is available. History labels deleted users.

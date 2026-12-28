@@ -145,28 +145,29 @@ func lidarrReleaseCapabilities(releases []lidarr.Release) []releaseCapability {
 	return out
 }
 
-// grabFreshScopedRelease performs the mandatory fresh search and immediate
-// dispatch for the ordinary admin MCP tool. Scope is supplied by the caller,
-// not recovered from prior chat state, and every mismatch fails before POST.
-func grabFreshScopedRelease(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.Client, lc *lidarr.Client, params scopedReleaseGrabParams) (string, error) {
+// resolveScopedRelease passes the exact live candidate to the action planner.
+// The raw GUID is held only by the in-memory dispatch, never by the queue.
+func resolveScopedRelease(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.Client, lc *lidarr.Client, params scopedReleaseGrabParams,
+	resolved func(target string, identity any, candidate ReleaseCandidate, guid string) error,
+) error {
 	if !isReleaseGUIDReference(params.GUID) {
-		return mutationNotStarted("guid must be the exact one-way release reference returned by search_releases")
+		return &MutationNotStartedError{Detail: "guid must be the exact one-way release reference returned by search_releases"}
 	}
 	if params.IndexerID <= 0 {
-		return mutationNotStarted("indexer_id must be a positive id returned by search_releases")
+		return &MutationNotStartedError{Detail: "indexer_id must be a positive id returned by search_releases"}
 	}
 
 	switch params.MediaType {
 	case "movie":
-		if params.TmdbID <= 0 || params.SeasonNumber != nil || params.EpisodeNumber != nil || params.BookID != 0 {
-			return mutationNotStarted("movie grab_release requires only a positive tmdb_id as its media scope")
+		if params.TmdbID <= 0 || params.SeasonNumber != nil || params.EpisodeNumber != nil || params.BookID != 0 || params.AlbumID != 0 {
+			return &MutationNotStartedError{Detail: "movie grab_release requires only a positive tmdb_id as its media scope"}
 		}
 		if rc == nil {
-			return mutationNotStarted("Radarr is not configured for the selected instance")
+			return &MutationNotStartedError{Detail: "Radarr is not configured for the selected instance"}
 		}
 		movies, err := rc.GetMovies()
 		if err != nil {
-			return "", fmt.Errorf("resolve scoped movie before release grab: %w", err)
+			return fmt.Errorf("resolve scoped movie before release grab: %w", err)
 		}
 		matchingMovies := make([]radarr.Movie, 0, 1)
 		for _, movie := range movies {
@@ -175,29 +176,32 @@ func grabFreshScopedRelease(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.C
 			}
 		}
 		if len(matchingMovies) != 1 {
-			return mutationNotStarted("tmdb_id did not resolve to exactly one matching movie in the selected Radarr instance")
+			return &MutationNotStartedError{Detail: "tmdb_id did not resolve to exactly one matching movie in the selected Radarr instance"}
 		}
 		releases, err := rc.SearchReleases(matchingMovies[0].ID)
 		if err != nil {
-			return "", fmt.Errorf("refresh scoped movie releases before grab: %w", err)
+			return fmt.Errorf("refresh scoped movie releases before grab: %w", err)
 		}
-		guid, err := resolveFreshReleaseGUID(params.GUID, params.IndexerID, radarrReleaseCapabilities(releases))
+		capabilities := radarrReleaseCapabilities(releases)
+		guid, err := resolveFreshReleaseGUID(params.GUID, params.IndexerID, capabilities)
 		if err != nil {
-			return "", err
+			return err
 		}
-		return GrabReleaseHelper(rc, nil, nil, nil, params.MediaType, guid, params.IndexerID, 0)
+		movie := matchingMovies[0]
+		return resolved(safeReleaseText(movie.Title, capabilities), movie,
+			exactReleaseCandidate(releases, capabilities, guid, params.IndexerID, radarrReleaseCandidates), guid)
 
 	case "tv":
-		if params.TmdbID <= 0 || params.SeasonNumber == nil || *params.SeasonNumber < 0 || params.BookID != 0 ||
+		if params.TmdbID <= 0 || params.SeasonNumber == nil || *params.SeasonNumber < 0 || params.BookID != 0 || params.AlbumID != 0 ||
 			(params.EpisodeNumber != nil && *params.EpisodeNumber <= 0) {
-			return mutationNotStarted("TV grab_release requires a positive tmdb_id, a non-negative season_number, and optionally a positive episode_number")
+			return &MutationNotStartedError{Detail: "TV grab_release requires a positive tmdb_id, a non-negative season_number, and optionally a positive episode_number"}
 		}
 		if sc == nil {
-			return mutationNotStarted("Sonarr is not configured for the selected instance")
+			return &MutationNotStartedError{Detail: "Sonarr is not configured for the selected instance"}
 		}
 		allSeries, err := sc.GetAllSeries()
 		if err != nil {
-			return "", fmt.Errorf("resolve scoped series before release grab: %w", err)
+			return fmt.Errorf("resolve scoped series before release grab: %w", err)
 		}
 		matchingSeries := make([]sonarr.Series, 0, 1)
 		for _, series := range allSeries {
@@ -206,14 +210,16 @@ func grabFreshScopedRelease(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.C
 			}
 		}
 		if len(matchingSeries) != 1 {
-			return mutationNotStarted("tmdb_id did not resolve to exactly one matching series in the selected Sonarr instance")
+			return &MutationNotStartedError{Detail: "tmdb_id did not resolve to exactly one matching series in the selected Sonarr instance"}
 		}
 
+		series := matchingSeries[0]
+		var episodeID int
 		var releases []sonarr.Release
 		if params.EpisodeNumber != nil {
 			episodes, err := sc.GetEpisodes(matchingSeries[0].ID, *params.SeasonNumber)
 			if err != nil {
-				return "", fmt.Errorf("resolve scoped episode before release grab: %w", err)
+				return fmt.Errorf("resolve scoped episode before release grab: %w", err)
 			}
 			matchingEpisodes := make([]sonarr.Episode, 0, 1)
 			for _, episode := range episodes {
@@ -222,56 +228,91 @@ func grabFreshScopedRelease(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.C
 				}
 			}
 			if len(matchingEpisodes) != 1 {
-				return mutationNotStarted("season_number and episode_number did not resolve to exactly one matching episode in the selected Sonarr instance")
+				return &MutationNotStartedError{Detail: "season_number and episode_number did not resolve to exactly one matching episode in the selected Sonarr instance"}
 			}
-			releases, err = sc.SearchEpisodeReleases(matchingEpisodes[0].ID)
+			episodeID = matchingEpisodes[0].ID
+			releases, err = sc.SearchEpisodeReleases(episodeID)
 		} else {
 			releases, err = sc.SearchReleases(matchingSeries[0].ID, *params.SeasonNumber)
 		}
 		if err != nil {
-			return "", fmt.Errorf("refresh scoped TV releases before grab: %w", err)
+			return fmt.Errorf("refresh scoped TV releases before grab: %w", err)
 		}
-		guid, err := resolveFreshReleaseGUID(params.GUID, params.IndexerID, sonarrReleaseCapabilities(releases))
+		capabilities := sonarrReleaseCapabilities(releases)
+		guid, err := resolveFreshReleaseGUID(params.GUID, params.IndexerID, capabilities)
 		if err != nil {
-			return "", err
+			return err
 		}
-		return GrabReleaseHelper(nil, sc, nil, nil, params.MediaType, guid, params.IndexerID, 0)
+		target := fmt.Sprintf("%s, season %d", series.Title, *params.SeasonNumber)
+		if params.EpisodeNumber != nil {
+			target += fmt.Sprintf(", episode %d", *params.EpisodeNumber)
+		}
+		return resolved(safeReleaseText(target, capabilities),
+			[]any{series.ID, series.TmdbID, series.TvdbID, series.QualityProfileID, episodeID},
+			exactReleaseCandidate(releases, capabilities, guid, params.IndexerID, sonarrReleaseCandidates), guid)
 
 	case "book":
-		if params.BookID <= 0 || params.TmdbID != 0 || params.SeasonNumber != nil || params.EpisodeNumber != nil {
-			return mutationNotStarted("book grab_release requires only a positive book_id as its media scope")
+		if params.BookID <= 0 || params.AlbumID != 0 || params.TmdbID != 0 || params.SeasonNumber != nil || params.EpisodeNumber != nil {
+			return &MutationNotStartedError{Detail: "book grab_release requires only a positive book_id as its media scope"}
 		}
 		if cc == nil {
-			return mutationNotStarted("Chaptarr is not configured for the selected instance")
+			return &MutationNotStartedError{Detail: "Chaptarr is not configured for the selected instance"}
+		}
+		book, err := cc.GetBook(params.BookID)
+		if err != nil || book == nil || book.ID != params.BookID {
+			return &MutationNotStartedError{Detail: "Could not verify the book in the selected library."}
 		}
 		releases, err := cc.SearchReleases(params.BookID)
 		if err != nil {
-			return "", fmt.Errorf("refresh scoped book releases before grab: %w", err)
+			return fmt.Errorf("refresh scoped book releases before grab: %w", err)
 		}
-		guid, err := resolveFreshReleaseGUID(params.GUID, params.IndexerID, chaptarrReleaseCapabilities(releases))
+		capabilities := chaptarrReleaseCapabilities(releases)
+		guid, err := resolveFreshReleaseGUID(params.GUID, params.IndexerID, capabilities)
 		if err != nil {
-			return "", err
+			return err
 		}
-		return GrabReleaseHelper(nil, nil, cc, nil, params.MediaType, guid, params.IndexerID, 0)
+		return resolved(safeReleaseText(book.Title, capabilities), []any{book.ID, book.ForeignBookID, book.MediaType, book.AuthorID},
+			exactReleaseCandidate(releases, capabilities, guid, params.IndexerID, chaptarrReleaseCandidates), guid)
 
 	case "music":
 		if params.AlbumID <= 0 || params.TmdbID != 0 || params.BookID != 0 || params.SeasonNumber != nil || params.EpisodeNumber != nil {
-			return mutationNotStarted("music grab_release requires only a positive album_id as its media scope")
+			return &MutationNotStartedError{Detail: "music grab_release requires only a positive album_id as its media scope"}
 		}
 		if lc == nil {
-			return mutationNotStarted("Lidarr is not configured for the selected instance")
+			return &MutationNotStartedError{Detail: "Lidarr is not configured for the selected instance"}
+		}
+		album, err := lc.GetAlbum(params.AlbumID)
+		if err != nil || album == nil || album.ID != params.AlbumID {
+			return &MutationNotStartedError{Detail: "Could not verify the album in the selected library."}
 		}
 		releases, err := lc.SearchReleases(params.AlbumID)
 		if err != nil {
-			return "", fmt.Errorf("refresh scoped album releases before grab: %w", err)
+			return fmt.Errorf("refresh scoped album releases before grab: %w", err)
 		}
-		guid, err := resolveFreshReleaseGUID(params.GUID, params.IndexerID, lidarrReleaseCapabilities(releases))
+		capabilities := lidarrReleaseCapabilities(releases)
+		guid, err := resolveFreshReleaseGUID(params.GUID, params.IndexerID, capabilities)
 		if err != nil {
-			return "", err
+			return err
 		}
-		return GrabReleaseHelper(nil, nil, nil, lc, params.MediaType, guid, params.IndexerID, 0)
+		return resolved(safeReleaseText(album.Title, capabilities), []any{album.ID, album.ForeignAlbumID, album.ArtistID},
+			exactReleaseCandidate(releases, capabilities, guid, params.IndexerID, lidarrReleaseCandidates), guid)
 
 	default:
-		return mutationNotStarted("media_type must be \"movie\", \"tv\", \"book\", or \"music\"")
+		return &MutationNotStartedError{Detail: "media_type must be \"movie\", \"tv\", \"book\", or \"music\""}
 	}
+}
+
+func exactReleaseCandidate[T any](releases []T, capabilities []releaseCapability, guid string, indexerID int, render func([]T) []ReleaseCandidate) ReleaseCandidate {
+	for i, capability := range capabilities {
+		if capability.guid == guid && capability.indexerID == indexerID {
+			candidate := render(releases[i : i+1])[0]
+			candidate.Title = safeReleaseText(candidate.Title, capabilities)
+			candidate.Indexer = safeReleaseText(candidate.Indexer, capabilities)
+			candidate.Protocol = safeReleaseText(candidate.Protocol, capabilities)
+			candidate.Quality = safeReleaseText(candidate.Quality, capabilities)
+			candidate.Rejections = safeReleaseRejections(candidate.Rejections, capabilities)
+			return candidate
+		}
+	}
+	return ReleaseCandidate{}
 }

@@ -509,8 +509,8 @@ func (m *Manager) runWithAccount(
 			return dynamicToolResponse(text, false), nil
 		}
 		text := boundedToolText(result.Text)
-		if result.StructuredData != nil && mcp.ToolsWithStructuredResults[call.Tool] {
-			sink.toolResult(call.Tool, result.StructuredData)
+		if data := result.ClientData(call.Tool); data != nil {
+			sink.toolResult(call.Tool, data)
 		}
 		sink.toolEnd(call.Tool, true)
 		sink.toolRecord(call.Tool, input, text, false)

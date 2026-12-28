@@ -4,38 +4,31 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/instance"
 )
 
-// Profile-change proposals parked by external MCP agents. The in-app
-// preview/apply pair proves admin consent through same-turn chat provenance;
-// an external agent has no server-witnessed turn, so its previewed change
-// parks here instead and consent happens in the app: an admin reviews the
-// stored diff and approves, which re-validates live state against the stored
-// hashes and runs the same verified write path as the in-app apply.
+// Chat and external MCP use the existing durable approval queue. The proposal
+// is data; an authenticated decision claims it before any remote write.
 const (
-	profileProposalStatusPending    = "pending"
-	profileProposalStatusExecuting  = "executing"
-	profileProposalStatusApplied    = "applied"
-	profileProposalStatusRejected   = "rejected"
-	profileProposalStatusSuperseded = "superseded"
-	profileProposalStatusExpired    = "expired"
-	profileProposalStatusFailed     = "failed"
+	profileProposalStatusPending        = "pending"
+	profileProposalStatusExecuting      = "executing"
+	profileProposalStatusApplied        = "applied"
+	profileProposalStatusRejected       = "rejected"
+	profileProposalStatusSuperseded     = "superseded"
+	profileProposalStatusExpired        = "expired"
+	profileProposalStatusFailed         = "failed"
+	profileProposalStatusOutcomeUnknown = "outcome_unknown"
 )
 
-// profileProposalTTL bounds how long a parked proposal waits for a decision.
-// Long enough to survive a weekend away; the live drift guards, not this
-// window, are what protect correctness — an approved proposal is refused the
-// moment the profile or its dependencies no longer match the stored hashes.
-const profileProposalTTL = 7 * 24 * time.Hour
+const aiActionProposalTTL = 10 * time.Minute
+const maxPendingAIActionProposals = 32
 
-// profileProposalExecutingTimeout ages out an approval interrupted by a crash
-// mid-write: the row cannot honestly report the arr's state, so it fails with
-// a pointer at Configuration history, where the write's own record (applied /
-// failed / outcome_unknown) is the durable truth.
+// profileProposalExecutingTimeout ages out a crash-interrupted approval
+// as unconfirmed. A stale claim never becomes available to execute again.
 const profileProposalExecutingTimeout = 15 * time.Minute
 
 const maxProfileProposalTextBytes = 4 << 10
@@ -43,23 +36,25 @@ const maxProfileProposalTextBytes = 4 << 10
 // ProfileChangeProposal is the public projection served to the app. Plan,
 // hashes, and the instance fingerprint stay server-side.
 type ProfileChangeProposal struct {
-	ID              int64    `json:"id"`
-	Status          string   `json:"status"`
-	Service         string   `json:"service"`
-	InstanceID      string   `json:"instance_id"`
-	InstanceName    string   `json:"instance_name"`
-	ProfileID       int      `json:"profile_id"`
-	ProfileName     string   `json:"profile_name"`
-	ProposedByName  string   `json:"proposed_by_name"`
-	SourceClient    string   `json:"source_client,omitempty"`
-	Diff            []string `json:"diff"`
-	CreatedAt       string   `json:"created_at"`
-	ExpiresAt       string   `json:"expires_at"`
-	DecidedByName   string   `json:"decided_by_name,omitempty"`
-	DecidedAt       string   `json:"decided_at,omitempty"`
-	RejectNote      string   `json:"reject_note,omitempty"`
-	ResultText      string   `json:"result_text,omitempty"`
-	SettingChangeID *int64   `json:"setting_change_id,omitempty"`
+	ID              int64      `json:"id"`
+	Status          string     `json:"status"`
+	Service         string     `json:"service"`
+	InstanceID      string     `json:"instance_id"`
+	InstanceName    string     `json:"instance_name"`
+	ProfileID       int        `json:"profile_id"`
+	ProfileName     string     `json:"profile_name"`
+	ActionKind      string     `json:"action_kind,omitempty"`
+	Origin          CallOrigin `json:"origin"`
+	ProposedByName  string     `json:"proposed_by_name"`
+	SourceClient    string     `json:"source_client,omitempty"`
+	Diff            []string   `json:"diff"`
+	CreatedAt       string     `json:"created_at"`
+	ExpiresAt       string     `json:"expires_at"`
+	DecidedByName   string     `json:"decided_by_name,omitempty"`
+	DecidedAt       string     `json:"decided_at,omitempty"`
+	RejectNote      string     `json:"reject_note,omitempty"`
+	ResultText      string     `json:"result_text,omitempty"`
+	SettingChangeID *int64     `json:"setting_change_id,omitempty"`
 	// CurrentStatus is set only by the detail read of a pending proposal:
 	// "applicable" (live settings still match the stored hashes), "stale"
 	// (they drifted; approval would refuse), or "unavailable" (the arr could
@@ -80,9 +75,15 @@ type storedProfileProposal struct {
 	HasLanguageHash  bool
 	InstanceBinding  instance.ArrSettingsFingerprint
 	ExpiresAtTime    time.Time
+	RequireSharedAI  bool
+	ActionInput      json.RawMessage
 }
 
 type newProfileProposal struct {
+	Origin           CallOrigin
+	RequireSharedAI  bool
+	ActionKind       string
+	ActionInput      json.RawMessage
 	ProposedBy       int64
 	ProposerDeviceID string
 	SourceClient     string
@@ -122,16 +123,22 @@ const profileProposalColumns = `p.id, p.status, p.service_type, p.instance_id, p
 	p.language_hash, p.has_language_hash, p.instance_binding,
 	p.reject_note, p.result_text, p.setting_change_id,
 	p.created_at, p.expires_at, p.decided_at,
-	COALESCE(proposer.username, 'Administrator'), COALESCE(decider.username, '')`
+	COALESCE(proposer.username, deleted_proposer.username, 'Administrator'),
+	COALESCE(decider.username, deleted_decider.username, ''),
+	p.origin, p.requires_shared_ai, p.action_kind, p.action_input`
 
 const profileProposalJoins = ` FROM profile_change_proposals p
 	LEFT JOIN users proposer ON proposer.id = p.proposed_by
-	LEFT JOIN users decider ON decider.id = p.decided_by AND p.decided_by > 0`
+	LEFT JOIN users decider ON decider.id = p.decided_by AND p.decided_by > 0
+	LEFT JOIN deleted_users deleted_proposer ON deleted_proposer.id = p.proposed_by
+	LEFT JOIN deleted_users deleted_decider ON deleted_decider.id = p.decided_by`
 
-// park supersedes any pending proposal for the same profile and inserts the
-// new one. Callers hold the per-instance settings mutation lock, which is
-// what serializes parking against a concurrently executing approval of the
-// same instance's proposals.
+func (p storedProfileProposal) delegatedProfile() bool {
+	return p.Origin == OriginExternalMCP && p.ActionKind == ""
+}
+
+// park replaces older previews of the same profile and coalesces identical
+// requests for other actions. Callers hold the per-instance mutation lock.
 func (s *profileProposalStore) park(p newProfileProposal) (storedProfileProposal, error) {
 	if s == nil || s.db == nil {
 		return storedProfileProposal{}, fmt.Errorf("profile change proposals are unavailable")
@@ -139,7 +146,7 @@ func (s *profileProposalStore) park(p newProfileProposal) (storedProfileProposal
 	if p.ProposedBy <= 0 || p.ProposerDeviceID == "" {
 		return storedProfileProposal{}, fmt.Errorf("profile change proposal is not bound to an authenticated proposer")
 	}
-	if p.Service == "" || p.InstanceID == "" || p.ProfileID <= 0 {
+	if p.Service == "" || p.InstanceID == "" || (p.ProfileID <= 0 && p.ActionKind == "") {
 		return storedProfileProposal{}, fmt.Errorf("profile change proposal is missing its target")
 	}
 	s.sweep()
@@ -151,35 +158,76 @@ func (s *profileProposalStore) park(p newProfileProposal) (storedProfileProposal
 	if err != nil {
 		return storedProfileProposal{}, fmt.Errorf("encode proposal diff: %w", err)
 	}
-	if _, err := s.db.Exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return storedProfileProposal{}, err
+	}
+	defer tx.Rollback()
+	if p.ActionKind != "" {
+		var existing int64
+		err := tx.QueryRow(`SELECT id FROM profile_change_proposals
+			WHERE status='pending' AND expires_at > ? AND proposed_by=? AND proposer_device_id=?
+			  AND origin=? AND requires_shared_ai=? AND service_type=? AND instance_id=?
+			  AND action_kind=? AND profile_hash=? AND instance_binding=?
+			ORDER BY id LIMIT 1`, s.now().UTC(), p.ProposedBy, p.ProposerDeviceID,
+			p.Origin, boolToInt(p.RequireSharedAI), p.Service, p.InstanceID, p.ActionKind,
+			hex.EncodeToString(p.ProfileHash[:]), p.InstanceBinding[:]).Scan(&existing)
+		if err == nil {
+			if err := tx.Commit(); err != nil {
+				return storedProfileProposal{}, err
+			}
+			return s.get(existing)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return storedProfileProposal{}, err
+		}
+	}
+	if _, err := tx.Exec(
 		`UPDATE profile_change_proposals
 		 SET status = ?, decided_at = CURRENT_TIMESTAMP,
 		     result_text = 'Replaced by a newer proposal for the same profile.'
-		 WHERE service_type = ? AND instance_id = ? AND profile_id = ? AND status = ?`,
+		 WHERE service_type = ? AND instance_id = ? AND profile_id = ? AND status = ?
+		   AND ? = '' AND action_kind = '' AND origin = ?
+		   AND (proposed_by = ? OR origin = 'external_mcp')`,
 		profileProposalStatusSuperseded, p.Service, p.InstanceID, p.ProfileID, profileProposalStatusPending,
+		p.ActionKind, p.Origin, p.ProposedBy,
 	); err != nil {
 		return storedProfileProposal{}, fmt.Errorf("supersede pending proposal: %w", err)
 	}
-	expiresAt := s.now().UTC().Add(profileProposalTTL)
-	res, err := s.db.Exec(
+	var pendingCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM profile_change_proposals WHERE proposed_by = ? AND status = 'pending'`, p.ProposedBy).Scan(&pendingCount); err != nil {
+		return storedProfileProposal{}, err
+	}
+	if pendingCount >= maxPendingAIActionProposals {
+		return storedProfileProposal{}, fmt.Errorf("too many actions are awaiting review; decide an existing proposal first")
+	}
+	expiresAt := s.now().UTC().Add(aiActionProposalTTL)
+	res, err := tx.Exec(
 		`INSERT INTO profile_change_proposals
 		   (proposed_by, proposer_device_id, source_client, service_type, instance_id, instance_name,
 		    profile_id, profile_name, plan_json, diff_json,
 		    profile_hash, desired_profile_hash, custom_format_hash, language_hash, has_language_hash,
-		    instance_binding, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    instance_binding, expires_at, origin, requires_shared_ai, action_kind, action_input)
+		 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?)`,
 		p.ProposedBy, p.ProposerDeviceID, truncateProposalText(p.SourceClient), p.Service, p.InstanceID, p.InstanceName,
 		p.ProfileID, p.ProfileName, string(planJSON), string(diffJSON),
 		hex.EncodeToString(p.ProfileHash[:]), hex.EncodeToString(p.DesiredHash[:]),
 		hex.EncodeToString(p.CustomFormatHash[:]), hex.EncodeToString(p.LanguageHash[:]), boolToInt(p.HasLanguageHash),
-		p.InstanceBinding[:], expiresAt,
+		p.InstanceBinding[:], expiresAt, p.Origin, boolToInt(p.RequireSharedAI), p.ActionKind, string(p.ActionInput), p.ProposedBy,
 	)
 	if err != nil {
 		return storedProfileProposal{}, fmt.Errorf("insert profile change proposal: %w", err)
 	}
+	if count, err := res.RowsAffected(); err != nil || count != 1 {
+		return storedProfileProposal{}, ErrToolAuthorization
+	}
 	id, err := res.LastInsertId()
 	if err != nil {
 		return storedProfileProposal{}, fmt.Errorf("insert profile change proposal id: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return storedProfileProposal{}, err
 	}
 	return s.get(id)
 }
@@ -197,14 +245,20 @@ func (s *profileProposalStore) get(id int64) (storedProfileProposal, error) {
 // recent history for status "all". The expiry sweep runs first so a listing
 // never shows a proposal approval would refuse as expired.
 func (s *profileProposalStore) list(status string) ([]storedProfileProposal, error) {
+	return s.listFor(status, 0)
+}
+
+func (s *profileProposalStore) listFor(status string, actorID int64, includeActions ...bool) ([]storedProfileProposal, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("profile change proposals are unavailable")
 	}
 	s.sweep()
-	query := `SELECT ` + profileProposalColumns + profileProposalJoins
-	args := []any{}
+	query := `SELECT ` + profileProposalColumns + profileProposalJoins + `
+		WHERE ((p.origin = 'external_mcp' AND p.action_kind = '') OR
+		       (? > 0 AND p.proposed_by = ? AND (p.action_kind = '' OR ?)))`
+	args := []any{actorID, actorID, len(includeActions) > 0 && includeActions[0]}
 	if status != "all" {
-		query += ` WHERE p.status = ?`
+		query += ` AND p.status = ?`
 		args = append(args, profileProposalStatusPending)
 	}
 	query += ` ORDER BY p.id DESC LIMIT 200`
@@ -228,15 +282,17 @@ func (s *profileProposalStore) list(status string) ([]storedProfileProposal, err
 
 // claimExecuting moves one pending proposal to executing. The rows-affected
 // count is the verdict: 0 means another decision won.
-func (s *profileProposalStore) claimExecuting(id int64) (bool, error) {
+func (s *profileProposalStore) claimExecuting(id, decider int64) (bool, error) {
 	if s == nil || s.db == nil {
 		return false, fmt.Errorf("profile change proposals are unavailable")
 	}
 	res, err := s.db.Exec(
 		`UPDATE profile_change_proposals
-		 SET status = ?, executing_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = ? AND expires_at > ?`,
-		profileProposalStatusExecuting, id, profileProposalStatusPending, s.now().UTC(),
+		 SET status = ?, executing_at = CURRENT_TIMESTAMP, decided_by = ?
+		 WHERE id = ? AND status = ? AND expires_at > ?
+		   AND EXISTS (SELECT 1 FROM users WHERE id = proposed_by)
+		   AND EXISTS (SELECT 1 FROM users WHERE id = ?)`,
+		profileProposalStatusExecuting, decider, id, profileProposalStatusPending, s.now().UTC(), decider,
 	)
 	if err != nil {
 		return false, fmt.Errorf("claim profile change proposal: %w", err)
@@ -257,7 +313,7 @@ func (s *profileProposalStore) release(id int64) {
 		return
 	}
 	_, _ = s.db.Exec(
-		`UPDATE profile_change_proposals SET status = ?, executing_at = NULL
+		`UPDATE profile_change_proposals SET status = ?, executing_at = NULL, decided_by = 0
 		 WHERE id = ? AND status = ?`,
 		profileProposalStatusPending, id, profileProposalStatusExecuting,
 	)
@@ -304,8 +360,8 @@ func (s *profileProposalStore) reject(id, decidedBy int64, note string) (bool, e
 	res, err := s.db.Exec(
 		`UPDATE profile_change_proposals
 		 SET status = ?, decided_by = ?, decided_at = CURRENT_TIMESTAMP, reject_note = ?
-		 WHERE id = ? AND status = ?`,
-		profileProposalStatusRejected, decidedBy, truncateProposalText(note), id, profileProposalStatusPending,
+		 WHERE id = ? AND status = ? AND expires_at > ?`,
+		profileProposalStatusRejected, decidedBy, truncateProposalText(note), id, profileProposalStatusPending, s.now().UTC(),
 	)
 	if err != nil {
 		return false, fmt.Errorf("reject profile change proposal: %w", err)
@@ -327,7 +383,7 @@ func (s *profileProposalStore) pendingCount() (int, error) {
 	s.sweep()
 	var count int
 	if err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM profile_change_proposals WHERE status = ?`,
+		`SELECT COUNT(*) FROM profile_change_proposals WHERE status = ? AND origin = 'external_mcp' AND action_kind = ''`,
 		profileProposalStatusPending,
 	).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count pending profile change proposals: %w", err)
@@ -368,9 +424,9 @@ func (s *profileProposalStore) sweep() {
 	_, _ = s.db.Exec(
 		`UPDATE profile_change_proposals
 		 SET status = ?, decided_at = CURRENT_TIMESTAMP, executing_at = NULL,
-		     result_text = 'The approval was interrupted mid-write. Configuration history holds the write''s own outcome record.'
+		     result_text = 'The approval was interrupted. Check the service and configuration history before trying again.'
 		 WHERE status = ? AND executing_at <= ?`,
-		profileProposalStatusFailed, profileProposalStatusExecuting, now.Add(-profileProposalExecutingTimeout),
+		profileProposalStatusOutcomeUnknown, profileProposalStatusExecuting, now.Add(-profileProposalExecutingTimeout),
 	)
 }
 
@@ -389,6 +445,7 @@ func scanProfileProposal(row profileProposalScanner) (storedProfileProposal, err
 		createdAt, expiresAt                               time.Time
 		decidedAt                                          sql.NullTime
 		proposerName, deciderName                          string
+		actionInput                                        string
 	)
 	err := row.Scan(
 		&p.ID, &p.Status, &p.Service, &p.InstanceID, &p.InstanceName,
@@ -397,7 +454,7 @@ func scanProfileProposal(row profileProposalScanner) (storedProfileProposal, err
 		&languageHash, &hasLanguage, &binding,
 		&p.RejectNote, &p.ResultText, &settingChangeID,
 		&createdAt, &expiresAt, &decidedAt,
-		&proposerName, &deciderName,
+		&proposerName, &deciderName, &p.Origin, &p.RequireSharedAI, &p.ActionKind, &actionInput,
 	)
 	if err != nil {
 		return storedProfileProposal{}, err
@@ -423,6 +480,7 @@ func scanProfileProposal(row profileProposalScanner) (storedProfileProposal, err
 	}
 	copy(p.InstanceBinding[:], binding)
 	p.HasLanguageHash = hasLanguage != 0
+	p.ActionInput = json.RawMessage(actionInput)
 	p.ProposedByName = proposerName
 	p.DecidedByName = deciderName
 	p.CreatedAt = createdAt.UTC().Format(time.RFC3339)
@@ -443,8 +501,6 @@ func scanProfileProposal(row profileProposalScanner) (storedProfileProposal, err
 // same drift checks and verified write.
 func (p storedProfileProposal) executionProposal() profileChangeProposal {
 	return profileChangeProposal{
-		UserID:             p.ProposedBy,
-		DeviceID:           p.ProposerDeviceID,
 		Service:            p.Service,
 		InstanceID:         p.InstanceID,
 		InstanceBinding:    p.InstanceBinding,

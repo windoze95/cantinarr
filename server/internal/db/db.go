@@ -1124,23 +1124,20 @@ CREATE INDEX IF NOT EXISTS idx_external_setting_changes_created
 CREATE INDEX IF NOT EXISTS idx_external_setting_changes_target
     ON external_setting_changes(service_type, instance_id, resource_type, resource_id, id DESC);
 
--- Parked quality-profile change proposals from external MCP agents. The
--- in-app preview/apply pair proves admin consent through same-turn chat
--- provenance; an external agent has no server-witnessed turn, so its
--- proposal parks here and consent happens in the app: an admin reviews the
--- stored diff and approves, which re-validates live state (the stored
--- hashes) and runs the same verified write path, recording the result in
--- external_setting_changes. plan_json/diff_json and the hashes are
--- server-only; they never leave the server as raw values. status:
--- pending -> applied | rejected | superseded | expired | failed, passing
--- through executing while an approval runs. The partial unique index keeps
--- at most one pending proposal per profile: a newer proposal supersedes
--- the older so an admin only ever reviews the latest diff.
+-- Consequential AI proposals from chat and external MCP. The original profile
+-- fields preserve the profile review contract. Other actions use action_kind,
+-- action_input (selectors), and profile_hash (the reviewed action's digest).
+-- Inputs, plans and hashes stay server-side. Approval claims one row before
+-- dispatch; uncertain outcomes never replay.
 CREATE TABLE IF NOT EXISTS profile_change_proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     proposed_by INTEGER NOT NULL DEFAULT 0,
     proposer_device_id TEXT NOT NULL DEFAULT '',
     source_client TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT 'external_mcp',
+    requires_shared_ai INTEGER NOT NULL DEFAULT 0,
+    action_kind TEXT NOT NULL DEFAULT '',
+    action_input TEXT NOT NULL DEFAULT '',
     service_type TEXT NOT NULL,
     instance_id TEXT NOT NULL,
     instance_name TEXT NOT NULL DEFAULT '',
@@ -1166,8 +1163,6 @@ CREATE TABLE IF NOT EXISTS profile_change_proposals (
 );
 CREATE INDEX IF NOT EXISTS idx_profile_change_proposals_status
     ON profile_change_proposals(status);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_change_proposals_one_pending
-    ON profile_change_proposals(service_type, instance_id, profile_id) WHERE status = 'pending';
 ` + mediaAvailabilitySQL + mediaFollowSQL
 
 // Create these after the ALTER ladder so fresh databases don't reparse
@@ -1504,6 +1499,16 @@ func Open(dbPath string) (*sql.DB, error) {
 		{alter: "ALTER TABLE request_log ADD COLUMN tv_profile_pinned INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE request_log ADD COLUMN destination_pinned INTEGER NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN destination_generation INTEGER NOT NULL DEFAULT 0"},
+		{
+			alter: "ALTER TABLE profile_change_proposals ADD COLUMN origin TEXT NOT NULL DEFAULT 'external_mcp'",
+			backfill: []string{
+				`DROP INDEX IF EXISTS idx_profile_change_proposals_one_pending`,
+				`UPDATE profile_change_proposals SET expires_at = datetime(created_at, '+10 minutes') WHERE status = 'pending'`,
+			},
+		},
+		{alter: "ALTER TABLE profile_change_proposals ADD COLUMN requires_shared_ai INTEGER NOT NULL DEFAULT 0"},
+		{alter: "ALTER TABLE profile_change_proposals ADD COLUMN action_kind TEXT NOT NULL DEFAULT ''"},
+		{alter: "ALTER TABLE profile_change_proposals ADD COLUMN action_input TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		if err := applySchemaMigration(db, m); err != nil {

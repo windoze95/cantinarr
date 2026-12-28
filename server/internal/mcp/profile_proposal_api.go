@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -36,7 +37,11 @@ func NewProfileProposalHandler(server *ToolServer) *ProfileProposalHandler {
 
 func (h *ProfileProposalHandler) List(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
-	stored, err := h.server.profileProposals.list(status)
+	var actorID int64
+	if claims := auth.GetClaims(r.Context()); claims != nil {
+		actorID = claims.UserID
+	}
+	stored, err := h.server.profileProposals.listFor(status, actorID, r.URL.Query().Get("review") == "1")
 	if err != nil {
 		writeSettingsChangeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load profile change proposals"})
 		return
@@ -52,6 +57,9 @@ func (h *ProfileProposalHandler) Get(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeSettingsChangeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid proposal id"})
+		return
+	}
+	if !h.canReadDecision(w, r, id) {
 		return
 	}
 	proposal, err := h.server.profileProposalDetail(r.Context(), id)
@@ -77,19 +85,32 @@ func (h *ProfileProposalHandler) Approve(w http.ResponseWriter, r *http.Request)
 		writeSettingsChangeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid proposal id"})
 		return
 	}
+	if !h.canReadDecision(w, r, id) {
+		return
+	}
+	// Optional empty JSON is accepted for clients that send an object. Decision
+	// requests never supply execution arguments or replace the stored preview.
+	if r.Body != nil {
+		raw, readErr := io.ReadAll(io.LimitReader(r.Body, 1025))
+		body := strings.TrimSpace(string(raw))
+		if readErr != nil || (body != "" && body != "{}") {
+			writeSettingsChangeJSON(w, http.StatusBadRequest, map[string]string{"error": "approval accepts no action arguments"})
+			return
+		}
+	}
 	proposal, err := h.server.approveProfileProposal(r.Context(), id, CallContext{
 		UserID: claims.UserID, Role: claims.Role, DeviceID: claims.DeviceID,
-		Reauthorize: true, Origin: OriginInteractiveChat,
+		Origin: originCantinarrDecision,
 	})
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		writeSettingsChangeJSON(w, http.StatusNotFound, map[string]string{"error": "proposal not found"})
 	case errors.Is(err, errProfileProposalNotPending):
-		writeSettingsChangeJSON(w, http.StatusConflict, map[string]string{"error": "This proposal was already decided, replaced, or expired. Refresh the list."})
+		writeSettingsChangeJSON(w, http.StatusConflict, map[string]string{"code": "proposal_not_pending", "error": "This proposal was already decided, replaced, or expired. Refresh the list."})
 	case errors.Is(err, errProfileProposalStale):
-		writeSettingsChangeJSON(w, http.StatusConflict, map[string]string{"error": "The profile or its dependencies changed after this was proposed. Nothing was written; ask the assistant to propose it again from current settings."})
+		writeSettingsChangeJSON(w, http.StatusConflict, map[string]string{"code": "proposal_stale", "error": "The live action could not be verified against this preview. Nothing was written; ask for a new proposal."})
 	case errors.Is(err, errProfileProposalToolDisabled):
-		writeSettingsChangeJSON(w, http.StatusConflict, map[string]string{"error": "Profile changes are disabled in Settings > AI Tools. The proposal is still pending."})
+		writeSettingsChangeJSON(w, http.StatusConflict, map[string]string{"code": "proposal_disabled", "error": "This action is disabled in Settings > AI Tools."})
 	case errors.Is(err, errProfileProposalUnavailable):
 		writeSettingsChangeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "The arr instance could not be read. Nothing was written; the proposal is still pending."})
 	case errors.Is(err, ErrToolAuthorization):
@@ -112,6 +133,14 @@ func (h *ProfileProposalHandler) Reject(w http.ResponseWriter, r *http.Request) 
 		writeSettingsChangeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid proposal id"})
 		return
 	}
+	if !h.canReadDecision(w, r, id) {
+		return
+	}
+	actor, authErr := h.server.authorizeCall(r.Context(), CallContext{UserID: claims.UserID, DeviceID: claims.DeviceID})
+	if authErr != nil || !auth.HasPermission(actor.Role, auth.PermissionInstancesManage) {
+		writeSettingsChangeJSON(w, http.StatusForbidden, map[string]string{"error": "permission denied"})
+		return
+	}
 	var body struct {
 		Note string `json:"note"`
 	}
@@ -131,13 +160,53 @@ func (h *ProfileProposalHandler) Reject(w http.ResponseWriter, r *http.Request) 
 		writeSettingsChangeJSON(w, http.StatusConflict, map[string]string{"error": "This proposal was already decided, replaced, or expired. Refresh the list."})
 		return
 	}
-	h.server.notifyProfileProposalDecided(id)
 	updated, err := h.server.profileProposals.get(id)
 	if err != nil {
 		writeSettingsChangeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load proposal"})
 		return
 	}
+	h.server.notifyProposalDecision(updated)
 	writeSettingsChangeJSON(w, http.StatusOK, updated.ProfileChangeProposal)
+}
+
+func (h *ProfileProposalHandler) canReadDecision(w http.ResponseWriter, r *http.Request, id int64) bool {
+	claims := auth.GetClaims(r.Context())
+	stored, err := h.server.profileProposals.get(id)
+	if claims == nil || err != nil || (!stored.delegatedProfile() && claims.UserID != stored.ProposedBy) ||
+		(stored.ActionKind != "" && r.URL.Query().Get("review") != "1") {
+		writeSettingsChangeJSON(w, http.StatusNotFound, map[string]string{"error": "proposal not found"})
+		return false
+	}
+	return true
+}
+
+func canProposeAIAction(call CallContext) bool {
+	return !call.TrustedInternal && call.InstanceID == "" && call.UserID > 0 && call.DeviceID != "" &&
+		(call.Origin == OriginExternalMCP || (call.Origin == OriginInteractiveChat && call.InteractiveTurnID != ""))
+}
+
+func (s *ToolServer) proposalSourceClient(call CallContext) string {
+	if call.Origin == OriginExternalMCP {
+		return secrets.RedactText(s.profileProposals.sourceClientName(call.DeviceID))
+	}
+	return ""
+}
+
+func (s *ToolServer) authorizeProposalDecision(ctx context.Context, stored storedProfileProposal, call CallContext, permission auth.Permission) error {
+	if call.Origin != originCantinarrDecision || (!stored.delegatedProfile() && stored.ProposedBy != call.UserID) ||
+		(stored.Origin != OriginInteractiveChat && stored.Origin != OriginExternalMCP) {
+		return ErrToolAuthorization
+	}
+	for _, actor := range []CallContext{call, {
+		UserID: stored.ProposedBy, DeviceID: stored.ProposerDeviceID, RequireSharedAI: stored.RequireSharedAI,
+		Origin: stored.Origin,
+	}} {
+		current, err := s.authorizeCall(ctx, actor)
+		if err != nil || !auth.HasPermission(current.Role, permission) {
+			return ErrToolAuthorization
+		}
+	}
+	return nil
 }
 
 // profileProposalDetail returns one proposal, annotating a pending one with a
@@ -149,6 +218,13 @@ func (s *ToolServer) profileProposalDetail(ctx context.Context, id int64) (Profi
 		return ProfileChangeProposal{}, err
 	}
 	out := stored.ProfileChangeProposal
+	if stored.Status == profileProposalStatusPending && !s.profileProposals.now().Before(stored.ExpiresAtTime) {
+		out.Status = profileProposalStatusExpired
+		return out, nil
+	}
+	if stored.ActionKind != "" {
+		return out, nil
+	}
 	if stored.Status != profileProposalStatusPending {
 		return out, nil
 	}
@@ -174,13 +250,8 @@ func (s *ToolServer) profileProposalDetail(ctx context.Context, id int64) (Profi
 	return out, nil
 }
 
-// approveProfileProposal executes one parked proposal after an admin's
-// in-app consent. It is the approval-queue sibling of applyProfileChange:
-// the same per-instance lock, the same live reauthorization, the same
-// hash-pinned drift refusals, the same verified full-object write, and the
-// same durable configuration-history record — only the consent provenance
-// differs (an authenticated admin REST action instead of a same-turn chat
-// claim) and failures map to HTTP statuses instead of model-facing prose.
+// approveProfileProposal executes an immutable parked proposal after an
+// authenticated Cantinarr decision.
 //
 // Transient failures (arr unreachable, authorization refused, tool disabled)
 // release the proposal back to pending; only positive drift proof or an
@@ -196,6 +267,12 @@ func (s *ToolServer) approveProfileProposal(ctx context.Context, id int64, callC
 	if stored.Status != profileProposalStatusPending {
 		return ProfileChangeProposal{}, errProfileProposalNotPending
 	}
+	if stored.ActionKind != "" {
+		return s.approveAIAction(ctx, stored, callCtx)
+	}
+	if err := s.authorizeProposalDecision(ctx, stored, callCtx, auth.PermissionInstancesManage); err != nil {
+		return ProfileChangeProposal{}, err
+	}
 
 	unlock, err := s.lockArrSettingsMutation(ctx, stored.Service, stored.InstanceID)
 	if err != nil {
@@ -205,7 +282,7 @@ func (s *ToolServer) approveProfileProposal(ctx context.Context, id int64, callC
 
 	// Claim under the instance lock: park and approval serialize on it, so a
 	// released claim can never race a superseding park into two pending rows.
-	claimed, err := s.profileProposals.claimExecuting(id)
+	claimed, err := s.profileProposals.claimExecuting(id, callCtx.UserID)
 	if err != nil {
 		return ProfileChangeProposal{}, err
 	}
@@ -214,14 +291,9 @@ func (s *ToolServer) approveProfileProposal(ctx context.Context, id int64, callC
 	}
 	release := func() { s.profileProposals.release(id) }
 
-	callCtx, err = s.authorizeCall(ctx, callCtx)
-	if err != nil {
+	if err := s.authorizeProposalDecision(ctx, stored, callCtx, auth.PermissionInstancesManage); err != nil {
 		release()
 		return ProfileChangeProposal{}, err
-	}
-	if !auth.HasPermission(callCtx.Role, auth.PermissionInstancesManage) {
-		release()
-		return ProfileChangeProposal{}, ErrToolAuthorization
 	}
 	// The write gate is apply_profile_change: disabling it means "no
 	// AI-originated profile writes", and an admin approval executes exactly
@@ -238,11 +310,12 @@ func (s *ToolServer) approveProfileProposal(ctx context.Context, id int64, callC
 	// broadcasts the drained pending count so other admins' badges follow.
 	terminate := func(text string) {
 		_ = s.profileProposals.markFailed(id, callCtx.UserID, text)
-		s.notifyProfileProposalDecided(id)
+		s.notifyProposalDecision(stored)
 	}
 
 	reader, freshID, _, binding, refusal := s.freshSettingsTargetFor(proposal.Service, proposal.InstanceID)
-	if refusal != "" || freshID != proposal.InstanceID || binding != proposal.InstanceBinding {
+	if refusal != "" || freshID != proposal.InstanceID || binding != proposal.InstanceBinding ||
+		s.arrInstanceName(proposal.Service, proposal.InstanceID) != stored.InstanceName {
 		terminate("The arr instance's identity or connection changed after this was proposed. Nothing was written.")
 		return ProfileChangeProposal{}, errProfileProposalStale
 	}
@@ -283,14 +356,6 @@ func (s *ToolServer) approveProfileProposal(ctx context.Context, id int64, callC
 	var historyChange storedSettingChange
 
 	beforeWrite := func(ctx context.Context) error {
-		var guardErr error
-		callCtx, guardErr = s.authorizeCall(ctx, callCtx)
-		if guardErr != nil {
-			return guardErr
-		}
-		if !auth.HasPermission(callCtx.Role, auth.PermissionInstancesManage) {
-			return ErrToolAuthorization
-		}
 		if !s.IsToolEnabled("apply_profile_change") {
 			return errSettingsToolDisabled
 		}
@@ -319,12 +384,30 @@ func (s *ToolServer) approveProfileProposal(ctx context.Context, id int64, callC
 		if err := verifyPreviewedProfileBody(proposal, latestBody, latestDiff); err != nil {
 			return err
 		}
+		if err := s.authorizeProposalDecision(ctx, stored, callCtx, auth.PermissionInstancesManage); err != nil {
+			return err
+		}
+		if !s.IsToolEnabled("apply_profile_change") {
+			return errSettingsToolDisabled
+		}
+		if !s.profileProposals.now().Before(stored.ExpiresAtTime) {
+			return errProfileProposalNotPending
+		}
+		_, _, _, currentBinding, refusal := s.freshSettingsTargetFor(proposal.Service, proposal.InstanceID)
+		if refusal != "" || currentBinding != proposal.InstanceBinding ||
+			s.arrInstanceName(proposal.Service, proposal.InstanceID) != stored.InstanceName {
+			return errProfileTargetChanged
+		}
 		// The actor is the proposer: configuration history answers "what
 		// changed my arr and through what channel" — the external agent's
 		// client did, with consent recorded on the proposal row (decided_by).
+		source := "ai_chat"
+		if stored.Origin == OriginExternalMCP {
+			source = "external_mcp"
+		}
 		historyChange, err = s.settingsChanges.create(newSettingChange{
 			ActorUserID: stored.ProposedBy, ActorDeviceID: stored.ProposerDeviceID,
-			Source: "external_mcp", ServiceType: proposal.Service,
+			Source: source, ServiceType: proposal.Service,
 			InstanceID: proposal.InstanceID, InstanceName: instanceName,
 			ResourceType: "quality_profile", ResourceID: strconv.Itoa(proposal.ProfileID),
 			ResourceName: proposal.ProfileName, Operation: "update",
@@ -348,6 +431,9 @@ func (s *ToolServer) approveProfileProposal(ctx context.Context, id int64, callC
 		var notStarted *MutationNotStartedError
 		startedNothing := errors.As(err, &notStarted)
 		switch {
+		case errors.Is(err, errProfileProposalNotPending):
+			terminate("The preview expired before the write. Nothing was written.")
+			return ProfileChangeProposal{}, errProfileProposalNotPending
 		case errors.Is(err, errSettingsToolDisabled):
 			release()
 			return ProfileChangeProposal{}, errProfileProposalToolDisabled
@@ -367,7 +453,13 @@ func (s *ToolServer) approveProfileProposal(ctx context.Context, id int64, callC
 			// The write was attempted: its outcome (failed or unknown) is
 			// recorded in configuration history, and re-approving blind
 			// would risk repeating a write with an unknowable result.
-			terminate("The write did not complete cleanly: " + secrets.RedactText(err.Error()) + " Configuration history holds the outcome record.")
+			text := "The write did not complete cleanly: " + secrets.RedactText(err.Error()) + " Configuration history holds the outcome record."
+			if isPartialMutationError(err) {
+				_ = s.profileProposals.finishExecuting(id, profileProposalStatusOutcomeUnknown, callCtx.UserID, text, &historyChange.ID)
+				s.notifyProposalDecision(stored)
+			} else {
+				terminate(text)
+			}
 			return ProfileChangeProposal{}, fmt.Errorf("the profile write failed: %s", secrets.RedactText(err.Error()))
 		}
 	}
@@ -379,7 +471,7 @@ func (s *ToolServer) approveProfileProposal(ctx context.Context, id int64, callC
 	if err := s.profileProposals.markApplied(id, callCtx.UserID, historyChange.ID); err != nil {
 		return ProfileChangeProposal{}, fmt.Errorf("the profile update applied and was recorded as change #%d, but the proposal record could not be finished: %s", historyChange.ID, secrets.RedactText(err.Error()))
 	}
-	s.notifyProfileProposalDecided(id)
+	s.notifyProposalDecision(stored)
 	updated, err := s.profileProposals.get(id)
 	if err != nil {
 		return ProfileChangeProposal{}, fmt.Errorf("the profile update applied; reloading the proposal failed: %s", secrets.RedactText(err.Error()))

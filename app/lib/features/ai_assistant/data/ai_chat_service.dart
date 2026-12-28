@@ -29,6 +29,7 @@ class AiChatService {
 
     final resp = await _backendDio.post(
       '/api/ai/chat',
+      queryParameters: const {'review': '1'},
       data: {
         'messages': apiMessages,
         if (conversationId != null && conversationId.isNotEmpty)
@@ -98,6 +99,9 @@ class AiChatService {
                 if (items.isNotEmpty) {
                   yield MediaResultsEvent(items);
                 }
+              } else if (json['action_pending'] case {'id': final int id}
+                  when id > 0) {
+                yield ActionPendingEvent(id);
               } else if (json.containsKey('configuration_change')) {
                 final raw = json['configuration_change'];
                 if (raw is Map) {

@@ -112,6 +112,7 @@ func newProfileToolIntegrationServerWithStoreForService(t *testing.T, fake *prof
 	inst := &instance.Instance{ServiceType: service, Name: "Main", URL: upstream.URL, APIKey: "profile-secret-key", IsDefault: true}
 	server, store := newSettingsToolServerWithStore(t, []*instance.Instance{inst})
 	server.SetCallAuthorizer(func(context.Context, CallContext) (string, error) { return auth.RoleAdmin, nil })
+	mustExecSQL(t, server.profileProposals.db, `INSERT INTO users (id, username, password_hash, role) VALUES (77, 'profile-author', '', 'admin')`)
 	return server, upstream, store, inst
 }
 
@@ -127,96 +128,54 @@ func profileToolCallContext(turnID, trustedText string) CallContext {
 	}
 }
 
-func previewX265ProfileChange(t *testing.T, server *ToolServer, turnID string) string {
+func previewX265ProfileChange(t *testing.T, server *ToolServer, turnID string) int64 {
 	t.Helper()
 	return previewX265ProfileChangeForService(t, server, "radarr", turnID)
 }
 
-func previewX265ProfileChangeForService(t *testing.T, server *ToolServer, service, turnID string) string {
+func previewX265ProfileChangeForService(t *testing.T, server *ToolServer, service, turnID string) int64 {
 	t.Helper()
-	result, err := server.ExecuteTool(context.Background(), "preview_profile_change", json.RawMessage(`{
-		"service":"`+service+`","profile_id":1,
-		"changes":{"custom_format_scores":[{"format_name":"x265","score":25}]}
-	}`), profileToolCallContext(turnID, "Set x265 to 25"))
-	if err != nil {
-		t.Fatalf("preview_profile_change: %v", err)
-	}
-	marker := "Change reference: "
-	start := strings.Index(result.Text, marker)
-	if start < 0 {
-		t.Fatalf("preview omitted reference:\n%s", result.Text)
-	}
-	reference := strings.SplitN(result.Text[start+len(marker):], "\n", 2)[0]
-	if !isProfileChangeReference(reference) || strings.Contains(result.Text, "APPLY ") {
-		t.Fatalf("invalid preview reference/instruction:\n%s", result.Text)
-	}
-	if !strings.Contains(result.Text, `custom format "x265" [4]: +0 -> +25`) ||
-		!strings.Contains(result.Text, "call apply_profile_change now") ||
-		!strings.Contains(result.Text, "did not write anything") || !strings.Contains(result.Text, "Do not ask the admin to copy") {
-		t.Fatalf("preview omitted complete diff/safety language:\n%s", result.Text)
-	}
-	return reference
+	return previewProfileForTest(t, server, service, turnID, `{"custom_format_scores":[{"format_name":"x265","score":25}]}`, `custom format "x265" [4]: +0 -> +25`)
 }
 
-func previewLanguageScoreProfileChange(t *testing.T, server *ToolServer, service, turnID string) string {
+func previewLanguageScoreProfileChange(t *testing.T, server *ToolServer, service, turnID string) int64 {
 	t.Helper()
-	result, err := server.ExecuteTool(context.Background(), "preview_profile_change", json.RawMessage(`{
-		"service":"`+service+`","profile_id":1,
-		"changes":{"custom_format_scores":[{"format_name":"Not English","score":-9000}]}
-	}`), profileToolCallContext(turnID, "Set Not English to -9000"))
-	if err != nil {
-		t.Fatalf("preview language score: %v", err)
-	}
-	marker := "Change reference: "
-	start := strings.Index(result.Text, marker)
-	if start < 0 {
-		t.Fatalf("preview omitted reference:\n%s", result.Text)
-	}
-	reference := strings.SplitN(result.Text[start+len(marker):], "\n", 2)[0]
-	if !isProfileChangeReference(reference) || !strings.Contains(result.Text, `custom format "Not English" [3]: -10000 -> -9000`) {
-		t.Fatalf("invalid language-score preview:\n%s", result.Text)
-	}
-	return reference
+	return previewProfileForTest(t, server, service, turnID, `{"custom_format_scores":[{"format_name":"Not English","score":-9000}]}`, `custom format "Not English" [3]: -10000 -> -9000`)
 }
 
-func TestProfileChangeAppliesInSameExplicitRequestTurnAndIsOneShot(t *testing.T) {
+func previewProfileForTest(t *testing.T, server *ToolServer, service, turnID, changes, diff string) int64 {
+	t.Helper()
+	result, err := server.ExecuteTool(context.Background(), "preview_profile_change", json.RawMessage(`{"service":"`+service+`","profile_id":1,"changes":`+changes+`}`), profileToolCallContext(turnID, "Please change this profile"))
+	if err != nil || result.PendingApproval <= 0 || !strings.Contains(result.Text, diff) || !strings.Contains(result.Text, "Nothing was written") {
+		t.Fatalf("preview: %+v, %v", result, err)
+	}
+	return result.PendingApproval
+}
+
+func initiatingDecision() CallContext {
+	return CallContext{UserID: 77, DeviceID: "device-77", Origin: originCantinarrDecision}
+}
+
+func TestInteractiveProfileExactSingleDecision(t *testing.T) {
 	fake := newProfileToolFakeArr()
 	server, _ := newProfileToolIntegrationServer(t, fake)
-	reference := previewX265ProfileChange(t, server, "turn-preview")
-	if fake.putCount() != 0 {
-		t.Fatal("preview wrote to the arr")
-	}
-
-	for name, callCtx := range map[string]CallContext{
-		"later turn":         profileToolCallContext("turn-later", "Please apply it"),
-		"empty user message": profileToolCallContext("turn-preview", ""),
-		"other device": {
-			UserID: 77, Role: auth.RoleAdmin, DeviceID: "device-other", Reauthorize: true,
-			Origin: OriginInteractiveChat, TrustedUserText: "Set x265 to 25", InteractiveTurnID: "turn-preview",
-		},
-		"external origin": {
-			UserID: 77, Role: auth.RoleAdmin, DeviceID: "device-77", Reauthorize: true,
-			Origin: OriginExternalMCP, TrustedUserText: "Set x265 to 25", InteractiveTurnID: "turn-preview",
-		},
+	id := previewX265ProfileChange(t, server, "turn-preview")
+	for _, caller := range []CallContext{
+		profileToolCallContext("turn-preview", "Apply this now"),
+		profileToolCallContext("later-turn", "I confirm"),
+		externalProfileCallContext(),
+		adminApprovalCallContext(),
 	} {
-		t.Run(name, func(t *testing.T) {
-			result, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), callCtx)
-			if err != nil {
-				t.Fatalf("refusal: %v", err)
-			}
-			if strings.Contains(result.Text, "Applied the requested change") || fake.putCount() != 0 {
-				t.Fatalf("invalid same-turn claim wrote: %q", result.Text)
-			}
-		})
+		if _, err := server.approveProfileProposal(context.Background(), id, caller); !errors.Is(err, ErrToolAuthorization) {
+			t.Fatalf("unauthorized decision: %v", err)
+		}
 	}
-
-	applyCtx := profileToolCallContext("turn-preview", "Set x265 to 25")
-	result, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), applyCtx)
-	if err != nil {
-		t.Fatalf("apply_profile_change: %v", err)
+	if fake.putCount() != 0 {
+		t.Fatal("preview or unauthorized decision wrote")
 	}
-	if !strings.Contains(result.Text, "Applied the requested change") || !strings.Contains(result.Text, "recorded change #") || !strings.Contains(result.Text, "future release selection") || fake.putCount() != 1 || result.StructuredData == nil {
-		t.Fatalf("apply result=%q puts=%d", result.Text, fake.putCount())
+	result, err := server.approveProfileProposal(context.Background(), id, initiatingDecision())
+	if err != nil || result.Status != profileProposalStatusApplied || result.SettingChangeID == nil || fake.putCount() != 1 {
+		t.Fatalf("decision = %+v, %v; PUTs %d", result, err, fake.putCount())
 	}
 	fake.mu.Lock()
 	stored := string(fake.profile)
@@ -224,179 +183,101 @@ func TestProfileChangeAppliesInSameExplicitRequestTurnAndIsOneShot(t *testing.T)
 	if !strings.Contains(stored, `"score":25`) || !strings.Contains(stored, `"futureField":"round-trip-me"`) {
 		t.Fatalf("stored profile lost requested or unknown fields: %s", stored)
 	}
-
-	replay, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-replay", "Set x265 to 25"))
-	if err != nil || !strings.Contains(replay.Text, "No valid same-turn profile change") || fake.putCount() != 1 {
-		t.Fatalf("replay result=%v err=%v puts=%d", replay, err, fake.putCount())
+	if _, err := server.approveProfileProposal(context.Background(), id, initiatingDecision()); !errors.Is(err, errProfileProposalNotPending) || fake.putCount() != 1 {
+		t.Fatalf("replay = %v, PUTs %d", err, fake.putCount())
 	}
 }
 
-func TestProfileChangeRefusesStaleProfileAndConsumesReference(t *testing.T) {
-	fake := newProfileToolFakeArr()
-	server, _ := newProfileToolIntegrationServer(t, fake)
-	reference := previewX265ProfileChange(t, server, "turn-preview")
-	fake.setProfile(strings.Replace(settingsProfileHD, `"cutoffFormatScore":10000`, `"cutoffFormatScore":9999`, 1))
-
-	result, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-preview", "Set x265 to 25"))
-	if err != nil {
-		t.Fatalf("stale apply: %v", err)
-	}
-	if !strings.Contains(result.Text, "changed since preview") || fake.putCount() != 0 {
-		t.Fatalf("stale result=%q puts=%d", result.Text, fake.putCount())
-	}
-	replay, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-replay", "Set x265 to 25"))
-	if err != nil || !strings.Contains(replay.Text, "No valid same-turn profile change") || fake.putCount() != 0 {
-		t.Fatalf("stale token replay result=%v err=%v puts=%d", replay, err, fake.putCount())
-	}
-}
-
-func TestProfileChangeRefusesStaleCustomFormatsAndLanguageCatalogBeforeWrite(t *testing.T) {
-	t.Run("custom formats", func(t *testing.T) {
-		fake := newProfileToolFakeArr()
-		server, _ := newProfileToolIntegrationServer(t, fake)
-		reference := previewX265ProfileChange(t, server, "turn-preview")
-		fake.setFormats(strings.Replace(profileToolFormats, `"fields":[]`, `"fields":[{"name":"value","value":"x265"}]`, 1))
-
-		result, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-preview", "Set x265 to 25"))
-		if err != nil || !strings.Contains(result.Text, "changed since preview") || fake.putCount() != 0 {
-			t.Fatalf("stale custom-format result=%v err=%v puts=%d", result, err, fake.putCount())
-		}
-	})
-
-	t.Run("language catalog", func(t *testing.T) {
-		fake := newProfileToolFakeArr()
-		server, _ := newProfileToolIntegrationServer(t, fake)
-		preview, err := server.ExecuteTool(context.Background(), "preview_profile_change", json.RawMessage(`{
-			"service":"radarr","profile_id":1,
-			"changes":{"language_name":"English","custom_format_scores":[{"format_name":"Not English","score":0}]}
-		}`), profileToolCallContext("turn-preview", "Use English without a language score"))
-		if err != nil {
-			t.Fatalf("preview language change: %v", err)
-		}
-		marker := "Change reference: "
-		start := strings.Index(preview.Text, marker)
-		if start < 0 {
-			t.Fatalf("preview omitted reference:\n%s", preview.Text)
-		}
-		reference := strings.SplitN(preview.Text[start+len(marker):], "\n", 2)[0]
-		fake.setLanguages(`[{"id":-1,"name":"Any"},{"id":1,"name":"English (US)"}]`)
-
-		result, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-preview", "Use English without a language score"))
-		if err != nil || !strings.Contains(result.Text, "changed since preview") || fake.putCount() != 0 {
-			t.Fatalf("stale language result=%v err=%v puts=%d", result, err, fake.putCount())
-		}
-	})
-}
-
-func TestLanguageSpecificationScoreBindsLiveCatalogForRadarrAndSonarr(t *testing.T) {
-	for _, service := range []string{"radarr", "sonarr"} {
-		t.Run(service, func(t *testing.T) {
+func TestInteractiveProfileDriftStopsBeforeWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name, service string
+		preview       func(*testing.T, *ToolServer, string) int64
+		drift         func(*profileToolFakeArr)
+	}{
+		{"profile", "radarr", previewX265ProfileChange, func(f *profileToolFakeArr) {
+			f.setProfile(strings.Replace(settingsProfileHD, `"cutoffFormatScore":10000`, `"cutoffFormatScore":9999`, 1))
+		}},
+		{"custom formats", "radarr", previewX265ProfileChange, func(f *profileToolFakeArr) {
+			f.setFormats(strings.Replace(profileToolFormats, `"fields":[]`, `"fields":[{"name":"value","value":"x265"}]`, 1))
+		}},
+		{"language catalog", "radarr", func(t *testing.T, s *ToolServer, turn string) int64 {
+			return previewProfileForTest(t, s, "radarr", turn, `{"language_name":"English","custom_format_scores":[{"format_name":"Not English","score":0}]}`, "English")
+		}, func(f *profileToolFakeArr) { f.setLanguages(`[{"id":-1,"name":"Any"},{"id":1,"name":"English (US)"}]`) }},
+		{"Sonarr language score", "sonarr", func(t *testing.T, s *ToolServer, turn string) int64 {
+			return previewLanguageScoreProfileChange(t, s, "sonarr", turn)
+		}, func(f *profileToolFakeArr) { f.setLanguages(`[{"id":-1,"name":"Any"},{"id":1,"name":"English (US)"}]`) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			fake := newProfileToolFakeArr()
-			server, _, _, _ := newProfileToolIntegrationServerWithStoreForService(t, fake, service)
-			reference := previewLanguageScoreProfileChange(t, server, service, "turn-preview")
-
-			server.profileChanges.mu.Lock()
-			proposal, ok := server.profileChanges.proposals[reference]
-			server.profileChanges.mu.Unlock()
-			if !ok || !proposal.HasLanguageHash || proposal.LanguageHash == ([32]byte{}) {
-				t.Fatalf("language-score proposal did not bind the live catalog: %#v", proposal)
+			server, _, _, _ := newProfileToolIntegrationServerWithStoreForService(t, fake, tc.service)
+			id := tc.preview(t, server, "turn-preview")
+			tc.drift(fake)
+			if _, err := server.approveProfileProposal(context.Background(), id, initiatingDecision()); !errors.Is(err, errProfileProposalStale) || fake.putCount() != 0 {
+				t.Fatalf("stale decision: %v, PUTs %d", err, fake.putCount())
 			}
-
-			fake.setLanguages(`[{"id":-1,"name":"Any"},{"id":1,"name":"English (changed)"}]`)
-			result, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-preview", "Set Not English to -9000"))
-			if err != nil {
-				t.Fatalf("apply after language catalog change: %v", err)
-			}
-			if !strings.Contains(result.Text, "changed since preview") || fake.putCount() != 0 {
-				t.Fatalf("language-catalog stale result=%q puts=%d", result.Text, fake.putCount())
+			if _, err := server.approveProfileProposal(context.Background(), id, initiatingDecision()); !errors.Is(err, errProfileProposalNotPending) {
+				t.Fatalf("stale replay: %v", err)
 			}
 		})
 	}
 }
 
-func TestProfileChangeRefusesRevocationDisableAndInstanceRepointBeforeWrite(t *testing.T) {
-	t.Run("authorization revoked after claim", func(t *testing.T) {
-		fake := newProfileToolFakeArr()
-		server, _ := newProfileToolIntegrationServer(t, fake)
-		reference := previewX265ProfileChange(t, server, "turn-preview")
-		authorizations := 0
-		server.SetCallAuthorizer(func(context.Context, CallContext) (string, error) {
-			authorizations++
-			if authorizations > 1 {
-				return auth.RoleUser, nil
-			}
-			return auth.RoleAdmin, nil
-		})
-
-		_, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-preview", "Set x265 to 25"))
-		if !errors.Is(err, ErrToolAuthorization) || fake.putCount() != 0 {
-			t.Fatalf("revoked apply err=%v puts=%d", err, fake.putCount())
-		}
-		server.SetCallAuthorizer(func(context.Context, CallContext) (string, error) { return auth.RoleAdmin, nil })
-		replay, replayErr := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-replay", "Set x265 to 25"))
-		if replayErr != nil || !strings.Contains(replay.Text, "No valid same-turn profile change") || fake.putCount() != 0 {
-			t.Fatalf("revoked replay=%v err=%v puts=%d", replay, replayErr, fake.putCount())
-		}
-	})
-
-	t.Run("tool disabled after claim", func(t *testing.T) {
-		fake := newProfileToolFakeArr()
-		server, _ := newProfileToolIntegrationServer(t, fake)
-		reference := previewX265ProfileChange(t, server, "turn-preview")
-		authorizations := 0
-		server.SetCallAuthorizer(func(context.Context, CallContext) (string, error) {
-			authorizations++
-			if authorizations == 2 {
-				if err := server.SetToolEnabled("apply_profile_change", false); err != nil {
-					t.Fatalf("disable apply tool: %v", err)
+func TestInteractiveProfileFinalAuthorizationAndValidation(t *testing.T) {
+	for _, mode := range []string{"revoked", "disabled", "repointed", "upstream rejection"} {
+		t.Run(mode, func(t *testing.T) {
+			fake := newProfileToolFakeArr()
+			server, upstream, store, inst := newProfileToolIntegrationServerWithStore(t, fake)
+			id := previewX265ProfileChange(t, server, "turn-preview")
+			checks := 0
+			server.SetCallAuthorizer(func(context.Context, CallContext) (string, error) {
+				checks++
+				if checks == 5 {
+					switch mode {
+					case "revoked":
+						return auth.RoleUser, nil
+					case "disabled":
+						if err := server.SetToolEnabled("apply_profile_change", false); err != nil {
+							t.Fatal(err)
+						}
+					case "repointed":
+						inst.APIKey = "rotated-profile-secret-key"
+						if err := store.Update(inst); err != nil {
+							t.Fatal(err)
+						}
+					}
 				}
+				return auth.RoleAdmin, nil
+			})
+			if mode == "upstream rejection" {
+				fake.rejectPut()
 			}
-			return auth.RoleAdmin, nil
+			_, err := server.approveProfileProposal(context.Background(), id, initiatingDecision())
+			switch mode {
+			case "revoked":
+				if !errors.Is(err, ErrToolAuthorization) {
+					t.Fatal(err)
+				}
+			case "disabled":
+				if !errors.Is(err, errProfileProposalToolDisabled) {
+					t.Fatal(err)
+				}
+			case "repointed":
+				if !errors.Is(err, errProfileProposalStale) {
+					t.Fatal(err)
+				}
+			case "upstream rejection":
+				if err == nil || !strings.Contains(err.Error(), "cutoff: must be an allowed quality") || strings.Contains(err.Error(), upstream.URL) || strings.Contains(err.Error(), "profile-secret-key") || fake.putCount() != 1 {
+					t.Fatalf("validation error: %v; PUTs: %d", err, fake.putCount())
+				}
+				if _, err := server.approveProfileProposal(context.Background(), id, initiatingDecision()); !errors.Is(err, errProfileProposalNotPending) || fake.putCount() != 1 {
+					t.Fatalf("validation replay: %v; PUTs: %d", err, fake.putCount())
+				}
+				return
+			}
+			if fake.putCount() != 0 {
+				t.Fatalf("unexpected profile PUTs: %d", fake.putCount())
+			}
 		})
-
-		result, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-preview", "Set x265 to 25"))
-		if err != nil || !strings.Contains(result.Text, "disabled after") || fake.putCount() != 0 {
-			t.Fatalf("disabled apply result=%v err=%v puts=%d", result, err, fake.putCount())
-		}
-	})
-
-	t.Run("instance credentials changed", func(t *testing.T) {
-		fake := newProfileToolFakeArr()
-		server, _, store, inst := newProfileToolIntegrationServerWithStore(t, fake)
-		reference := previewX265ProfileChange(t, server, "turn-preview")
-		inst.APIKey = "rotated-profile-secret-key"
-		if err := store.Update(inst); err != nil {
-			t.Fatalf("rotate instance credential: %v", err)
-		}
-
-		result, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-preview", "Set x265 to 25"))
-		if err != nil || !strings.Contains(result.Text, "instance changed since preview") || fake.putCount() != 0 {
-			t.Fatalf("repointed apply result=%v err=%v puts=%d", result, err, fake.putCount())
-		}
-	})
-}
-
-func TestProfileChangeSurfacesBoundedValidationAndConsumesReference(t *testing.T) {
-	fake := newProfileToolFakeArr()
-	server, upstream := newProfileToolIntegrationServer(t, fake)
-	reference := previewX265ProfileChange(t, server, "turn-preview")
-	fake.rejectPut()
-
-	_, err := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-preview", "Set x265 to 25"))
-	if err == nil || !strings.Contains(err.Error(), "cutoff: must be an allowed quality") {
-		t.Fatalf("validation error = %v", err)
-	}
-	for _, leaked := range []string{"profile-secret-key", upstream.URL} {
-		if strings.Contains(err.Error(), leaked) {
-			t.Fatalf("validation error leaked %q: %v", leaked, err)
-		}
-	}
-	if fake.putCount() != 1 {
-		t.Fatalf("PUT count = %d, want one rejected write", fake.putCount())
-	}
-	replay, replayErr := server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+reference+`"}`), profileToolCallContext("turn-replay", "Set x265 to 25"))
-	if replayErr != nil || !strings.Contains(replay.Text, "No valid same-turn profile change") || fake.putCount() != 1 {
-		t.Fatalf("validation token replay result=%v err=%v puts=%d", replay, replayErr, fake.putCount())
 	}
 }
 
@@ -426,21 +307,21 @@ func TestProfileChangeToolsAreStrictAdminOnlyAndInAppOnly(t *testing.T) {
 	external := profileToolCallContext("turn", "change it")
 	external.Origin = OriginExternalMCP
 	result, err = server.ExecuteTool(context.Background(), "preview_profile_change", json.RawMessage(`{"service":"radarr","profile_id":1,"changes":{"upgrade_allowed":false}}`), external)
-	if err != nil || !strings.Contains(result.Text, "unavailable") {
+	if err == nil || !strings.Contains(err.Error(), "unavailable") {
 		t.Fatalf("external preview without ledger result=%v err=%v", result, err)
 	}
 	// A provenance-free context (no turn, no trusted text, not external) is
 	// still refused outright.
 	bare := CallContext{UserID: 77, Role: auth.RoleAdmin, DeviceID: "device-77", Origin: OriginInteractiveChat}
 	result, err = server.ExecuteTool(context.Background(), "preview_profile_change", json.RawMessage(`{"service":"radarr","profile_id":1,"changes":{"upgrade_allowed":false}}`), bare)
-	if err != nil || !strings.Contains(result.Text, "only in Cantinarr") {
+	if !errors.Is(err, ErrToolAuthorization) {
 		t.Fatalf("provenance-free preview result=%v err=%v", result, err)
 	}
 	// apply refuses external origin no matter what.
 	externalApply := profileToolCallContext("turn", "change it")
 	externalApply.Origin = OriginExternalMCP
 	result, err = server.ExecuteTool(context.Background(), "apply_profile_change", json.RawMessage(`{"change_reference":"`+strings.Repeat("a", 15+43)+`"}`), externalApply)
-	if err != nil || !strings.Contains(result.Text, "only in Cantinarr") {
+	if err != nil || !strings.Contains(result.Text, "authenticated decision in Cantinarr") {
 		t.Fatalf("external apply result=%v err=%v", result, err)
 	}
 }

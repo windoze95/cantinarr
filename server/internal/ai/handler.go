@@ -189,6 +189,13 @@ func (h *Handler) Chat(w http.ResponseWriter, r *http.Request) {
 		},
 		OnToolResult: func(toolName string, structuredData any) {
 			activityStarted.Store(true)
+			if pending, ok := structuredData.(mcp.PendingApproval); ok {
+				emit(map[string]any{"action_pending": pending})
+				if r.URL.Query().Get("review") != "1" {
+					emit(map[string]string{"text": "\n\nAwaiting a Cantinarr decision. Open Settings > Profile approvals. Update Cantinarr if the proposal is not shown.\n\n"})
+				}
+				return
+			}
 			switch toolName {
 			case "display_media":
 				emit(map[string]any{"media_results": structuredData})

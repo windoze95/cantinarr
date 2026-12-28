@@ -876,6 +876,14 @@ func (e *ManualImportScopeError) Error() string            { return e.Detail }
 func (e *ManualImportScopeError) MutationNotStarted() bool { return true }
 
 func ExecuteManualImportHelper(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.Client, lc *lidarr.Client, mediaType string, queueID int, force bool, scope *ManualImportScope) (string, error) {
+	return manualImport(rc, sc, cc, lc, mediaType, queueID, force, scope, nil)
+}
+
+// reviewImport receives the exact payload selected by the existing import
+// logic. Interactive planning supplies it instead of submitting a command.
+type reviewImport func(queue aiQueueIdentity, mode string, candidates, files any, dispatch func() error) error
+
+func manualImport(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.Client, lc *lidarr.Client, mediaType string, queueID int, force bool, scope *ManualImportScope, review reviewImport) (string, error) {
 	switch mediaType {
 	case "movie":
 		if rc == nil {
@@ -934,6 +942,10 @@ func ExecuteManualImportHelper(rc *radarr.Client, sc *sonarr.Client, cc *chaptar
 			return mutationNotStarted(importSkippedMessage(skipped, force))
 		}
 		importMode := importModeFor(item.Protocol)
+		if review != nil {
+			return "", review(aiQueueIdentity{item.ID, 0, item.MovieID, item.Title, item.DownloadClient, item.DownloadID, item.Protocol, item.Added},
+				importMode, candidates, files, func() error { return rc.ExecuteManualImport(files, importMode) })
+		}
 		if err := rc.ExecuteManualImport(files, importMode); err != nil {
 			return "", err
 		}
@@ -1004,6 +1016,10 @@ func ExecuteManualImportHelper(rc *radarr.Client, sc *sonarr.Client, cc *chaptar
 			return mutationNotStarted(importSkippedMessage(skipped, force))
 		}
 		importMode := importModeFor(item.Protocol)
+		if review != nil {
+			return "", review(aiQueueIdentity{item.ID, item.SeriesID, item.EpisodeID, item.Title, item.DownloadClient, item.DownloadID, item.Protocol, item.Added},
+				importMode, candidates, files, func() error { return sc.ExecuteManualImport(files, importMode) })
+		}
 		if err := sc.ExecuteManualImport(files, importMode); err != nil {
 			return "", err
 		}
@@ -1068,6 +1084,10 @@ func ExecuteManualImportHelper(rc *radarr.Client, sc *sonarr.Client, cc *chaptar
 		// helper still reports the protocol-derived mode (copy for torrent, else
 		// move) so the result message matches the movie/TV path.
 		importMode := importModeFor(item.Protocol)
+		if review != nil {
+			return "", review(aiQueueIdentity{item.ID, item.AuthorID, item.BookID, item.Title, item.DownloadClient, item.DownloadID, item.Protocol, item.Added},
+				"auto", candidates, files, func() error { return cc.ExecuteManualImport(files) })
+		}
 		if err := cc.ExecuteManualImport(files); err != nil {
 			return "", err
 		}
@@ -1134,6 +1154,10 @@ func ExecuteManualImportHelper(rc *radarr.Client, sc *sonarr.Client, cc *chaptar
 		// helper still reports the protocol-derived mode so the result message
 		// matches the movie/TV path.
 		importMode := importModeFor(item.Protocol)
+		if review != nil {
+			return "", review(aiQueueIdentity{item.ID, item.ArtistID, item.AlbumID, item.Title, item.DownloadClient, item.DownloadID, item.Protocol, item.Added},
+				"auto", candidates, files, func() error { return lc.ExecuteManualImport(files) })
+		}
 		if err := lc.ExecuteManualImport(files); err != nil {
 			return "", err
 		}

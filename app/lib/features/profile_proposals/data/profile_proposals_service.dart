@@ -17,38 +17,49 @@ class ProfileProposalsService {
   }) async {
     final response = await _dio.get(
       '/api/admin/profile-change-proposals',
-      queryParameters: {if (status.isNotEmpty) 'status': status},
+      queryParameters: {'review': '1', if (status.isNotEmpty) 'status': status},
     );
     final data = response.data as Map<String, dynamic>? ?? const {};
     return ((data['proposals'] as List?) ?? const [])
         .whereType<Map>()
-        .map((item) => ProfileChangeProposal.fromJson(
-              item.map((key, value) => MapEntry(key.toString(), value)),
-            ))
+        .map(
+          (item) => ProfileChangeProposal.fromJson(
+            item.map((key, value) => MapEntry(key.toString(), value)),
+          ),
+        )
         .toList(growable: false);
   }
 
   Future<ProfileChangeProposal> getProposal(int id) async {
-    final response = await _dio.get('/api/admin/profile-change-proposals/$id');
+    final response = await _dio.get(
+      '/api/admin/profile-change-proposals/$id',
+      queryParameters: const {'review': '1'},
+    );
     return ProfileChangeProposal.fromJson(
-        (response.data as Map<String, dynamic>? ?? const {}));
+      (response.data as Map<String, dynamic>? ?? const {}),
+    );
   }
 
   Future<ProfileChangeProposal> approveProposal(int id) async {
-    final response =
-        await _dio.post('/api/admin/profile-change-proposals/$id/approve');
+    final response = await _dio.post(
+      '/api/admin/profile-change-proposals/$id/approve',
+      queryParameters: const {'review': '1'},
+    );
     return ProfileChangeProposal.fromJson(
-        (response.data as Map<String, dynamic>? ?? const {}));
+      (response.data as Map<String, dynamic>? ?? const {}),
+    );
   }
 
   Future<ProfileChangeProposal> rejectProposal(int id, {String? note}) async {
     final trimmed = note?.trim();
     final response = await _dio.post(
       '/api/admin/profile-change-proposals/$id/reject',
+      queryParameters: const {'review': '1'},
       data: {'note': trimmed ?? ''},
     );
     return ProfileChangeProposal.fromJson(
-        (response.data as Map<String, dynamic>? ?? const {}));
+      (response.data as Map<String, dynamic>? ?? const {}),
+    );
   }
 }
 

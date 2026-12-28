@@ -51,6 +51,10 @@ func prepareUserDeletion(tx *sql.Tx, userID int64) error {
 		  WHERE a.status='executing' AND (a.decided_by=?1 OR (r.status='active' AND (r.created_by=?1 OR r.rearmed_by=?1)))
 		  ORDER BY a.id LIMIT 1`,
 			"Issue action %d is still executing. Wait for it to settle in Issues, then try again."},
+		{`SELECT id FROM profile_change_proposals
+		  WHERE status='executing' AND (proposed_by=?1 OR decided_by=?1)
+		    AND executing_at > datetime('now','-15 minutes') ORDER BY id LIMIT 1`,
+			"AI proposal %d is still executing. Wait for it to settle in Profile approvals, then try again."},
 	}
 	for _, check := range checks {
 		var id int64
@@ -78,6 +82,9 @@ func prepareUserDeletion(tx *sql.Tx, userID int64) error {
 		   paused_at=CURRENT_TIMESTAMP,paused_by_issue_id=NULL,updated_at=CURRENT_TIMESTAMP
 		 WHERE status='active' AND (created_by=?1 OR rearmed_by=?1)`,
 		`UPDATE agent_approval_rules SET deleted_created_by=created_by,created_by=NULL WHERE created_by=?1`,
+		`UPDATE profile_change_proposals SET status='superseded',decided_at=CURRENT_TIMESTAMP,
+		   result_text='The proposing account was removed. Nothing was written.'
+		 WHERE proposed_by=?1 AND status='pending'`,
 		`UPDATE request_tag_jobs SET state='cancelled',message='The requester account was removed.',
 		   next_attempt_at=0,lease_token='',lease_until=0,updated_at=CURRENT_TIMESTAMP
 		 WHERE user_id=?1 AND state NOT IN ('applied','cancelled')`,

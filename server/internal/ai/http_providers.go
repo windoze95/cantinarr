@@ -319,8 +319,8 @@ func (s *openAIService) runOpenAITool(ctx context.Context, toolCall openAIToolCa
 		}, nil
 	}
 	watch.observe(name, result.StructuredData)
-	if result.StructuredData != nil && mcp.ToolsWithStructuredResults[name] && cb.OnToolResult != nil {
-		cb.OnToolResult(name, result.StructuredData)
+	if data := result.ClientData(name); data != nil && cb.OnToolResult != nil {
+		cb.OnToolResult(name, data)
 	}
 	if cb.OnToolEnd != nil {
 		cb.OnToolEnd(name, true)
@@ -835,34 +835,34 @@ func (s *geminiService) runGeminiTool(ctx context.Context, call *genai.FunctionC
 		}
 		content := "Error: " + err.Error()
 		return &genai.Part{FunctionResponse: &genai.FunctionResponse{
-				Name:     call.Name,
-				ID:       call.ID,
-				Response: map[string]any{"error": err.Error()},
-			}}, transcriptBlock{
-				Type:      blockTypeToolResult,
-				ToolUseID: call.ID,
-				Name:      call.Name,
-				Content:   content,
-				IsError:   true,
-			}, nil
+			Name:     call.Name,
+			ID:       call.ID,
+			Response: map[string]any{"error": err.Error()},
+		}}, transcriptBlock{
+			Type:      blockTypeToolResult,
+			ToolUseID: call.ID,
+			Name:      call.Name,
+			Content:   content,
+			IsError:   true,
+		}, nil
 	}
 	watch.observe(call.Name, result.StructuredData)
-	if result.StructuredData != nil && mcp.ToolsWithStructuredResults[call.Name] && cb.OnToolResult != nil {
-		cb.OnToolResult(call.Name, result.StructuredData)
+	if data := result.ClientData(call.Name); data != nil && cb.OnToolResult != nil {
+		cb.OnToolResult(call.Name, data)
 	}
 	if cb.OnToolEnd != nil {
 		cb.OnToolEnd(call.Name, true)
 	}
 	return &genai.Part{FunctionResponse: &genai.FunctionResponse{
-			Name:     call.Name,
-			ID:       call.ID,
-			Response: map[string]any{"response": result.Text},
-		}}, transcriptBlock{
-			Type:      blockTypeToolResult,
-			ToolUseID: call.ID,
-			Name:      call.Name,
-			Content:   result.Text,
-		}, nil
+		Name:     call.Name,
+		ID:       call.ID,
+		Response: map[string]any{"response": result.Text},
+	}}, transcriptBlock{
+		Type:      blockTypeToolResult,
+		ToolUseID: call.ID,
+		Name:      call.Name,
+		Content:   result.Text,
+	}, nil
 }
 
 func toGeminiContents(messages transcript) []*genai.Content {

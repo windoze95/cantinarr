@@ -14,6 +14,7 @@ class ChatMessage {
   final DateTime timestamp;
   final List<MediaResultItem> mediaResults;
   final List<ConfigChange> configurationChanges;
+  final Set<int> pendingActionIds;
   final bool isStreaming;
 
   /// Transient tool activity (populated while the assistant is streaming).
@@ -35,6 +36,7 @@ class ChatMessage {
     required this.timestamp,
     this.mediaResults = const [],
     this.configurationChanges = const [],
+    this.pendingActionIds = const {},
     this.isStreaming = false,
     this.toolActivity = const [],
     this.errorText,
@@ -61,6 +63,7 @@ class ChatMessage {
         timestamp: timestamp,
         mediaResults: mediaResults ?? this.mediaResults,
         configurationChanges: configurationChanges ?? this.configurationChanges,
+        pendingActionIds: pendingActionIds,
         isStreaming: isStreaming ?? this.isStreaming,
         toolActivity: toolActivity ?? this.toolActivity,
         errorText: errorText ?? this.errorText,
@@ -167,6 +170,11 @@ class MediaResultsEvent extends ChatStreamEvent {
 class ConfigurationChangeEvent extends ChatStreamEvent {
   final ConfigChange change;
   ConfigurationChangeEvent(this.change);
+}
+
+class ActionPendingEvent extends ChatStreamEvent {
+  final int id;
+  ActionPendingEvent(this.id);
 }
 
 /// Server-assigned conversation ID; echo it back on subsequent turns so the

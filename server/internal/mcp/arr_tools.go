@@ -132,9 +132,10 @@ var arrToolDefinitions = []Tool{
 		},
 	},
 	{
-		Name:        "trigger_search",
-		Permission:  auth.PermissionArrSearch,
-		Description: "Trigger an automatic indexer search for a movie, series, book, or album that is already in the library. For movies/TV pass tmdb_id (and, for TV, season_number to search a single season). For books pass book_id to search one book or author_id to search all of an author's monitored books (books have no tmdb_id). For music pass album_id to search one album or artist_id to search all of an artist's monitored albums (music has no tmdb_id). Admin only",
+		Name:             "trigger_search",
+		RequiresApproval: true,
+		Permission:       auth.PermissionArrSearch,
+		Description:      "Propose an automatic indexer search for a movie, series, book, or album that is already in the library. For movies/TV pass tmdb_id (and, for TV, season_number to search a single season). For books pass book_id to search one book or author_id to search all of an author's monitored books (books have no tmdb_id). For music pass album_id to search one album or artist_id to search all of an artist's monitored albums (music has no tmdb_id). Admin only",
 		InputSchema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
@@ -225,10 +226,11 @@ var arrToolDefinitions = []Tool{
 		},
 	},
 	{
-		Name:        "grab_release",
-		AdminOnly:   true,
-		Permission:  auth.PermissionDownloadsManage,
-		Description: "Freshly re-search the exact movie, TV season/episode, book, or album scope and send the release matching a one-way reference from search_releases to the download client. Admin only",
+		Name:             "grab_release",
+		RequiresApproval: true,
+		AdminOnly:        true,
+		Permission:       auth.PermissionDownloadsManage,
+		Description:      "Propose sending the exact release matching a one-way reference from search_releases to the download client. Admin only",
 		InputSchema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
@@ -299,10 +301,11 @@ var arrToolDefinitions = []Tool{
 		},
 	},
 	{
-		Name:        "remove_queue_item",
-		AdminOnly:   true,
-		Permission:  auth.PermissionDownloadsManage,
-		Description: "Remove an item from the download queue (also removes the download from the client). Optionally blocklist the release so it is not grabbed again. Admin only",
+		Name:             "remove_queue_item",
+		RequiresApproval: true,
+		AdminOnly:        true,
+		Permission:       auth.PermissionDownloadsManage,
+		Description:      "Propose removing an item from the download queue (also removes the download from the client). Optionally blocklist the release so it is not grabbed again. Admin only",
 		InputSchema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
@@ -542,10 +545,11 @@ var arrToolDefinitions = []Tool{
 		},
 	},
 	{
-		Name:        "execute_manual_import",
-		AdminOnly:   true,
-		Permission:  auth.PermissionDownloadsManage,
-		Description: "Force the files of a stuck download (from its queue_id) into the library via a manual import. By default skips candidates with permanent rejections; set force=true to import them anyway. Choose this when an item is blocked but the file is actually correct. Admin only",
+		Name:             "execute_manual_import",
+		RequiresApproval: true,
+		AdminOnly:        true,
+		Permission:       auth.PermissionDownloadsManage,
+		Description:      "Propose importing the files of a stuck download by queue_id. By default skips candidates with permanent rejections; set force=true to import them anyway. Choose this when an item is blocked but the file is actually correct. Admin only",
 		InputSchema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
@@ -571,10 +575,11 @@ var arrToolDefinitions = []Tool{
 		},
 	},
 	{
-		Name:        "remediate_queue_item",
-		AdminOnly:   true,
-		Permission:  auth.PermissionDownloadsManage,
-		Description: "Apply a one-click fix to a stuck queue item: remove (delete it and the download), blocklist_search (remove and blocklist the release, leaving the replacement to the service's own failed-download settings), blocklist_only (remove and blocklist, and suppress the service's replacement search too — the right choice when a TV episode has not aired yet, or when the library already holds a copy AND nobody asked for this download), or change_category (hand the download to the client's post-import category for tools like Unpackerr). Admin only",
+		Name:             "remediate_queue_item",
+		RequiresApproval: true,
+		AdminOnly:        true,
+		Permission:       auth.PermissionDownloadsManage,
+		Description:      "Propose a fix to a stuck queue item: remove (delete it and the download), blocklist_search (remove and blocklist the release, leaving the replacement to the service's own failed-download settings), blocklist_only (remove and blocklist, and suppress the service's replacement search too — the right choice when a TV episode has not aired yet, or when the library already holds a copy AND nobody asked for this download), or change_category (hand the download to the client's post-import category for tools like Unpackerr). Admin only",
 		InputSchema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
@@ -601,10 +606,11 @@ var arrToolDefinitions = []Tool{
 		},
 	},
 	{
-		Name:        "rescan_media",
-		AdminOnly:   true,
-		Permission:  auth.PermissionArrSearch,
-		Description: "Rescan the files on disk for a library movie, series, author, or artist, then run the import pass. Use this after fixing a disk-space, path, or permissions problem so the service picks up files that are already there. For movies/TV pass tmdb_id; for books pass author_id and for music pass artist_id (neither has a tmdb_id). Admin only",
+		Name:             "rescan_media",
+		RequiresApproval: true,
+		AdminOnly:        true,
+		Permission:       auth.PermissionArrSearch,
+		Description:      "Propose a targeted rescan followed by instance-wide monitored-download processing. Use this after fixing a disk-space, path, or permissions problem so the service picks up files that are already there. For movies/TV pass tmdb_id; for books pass author_id and for music pass artist_id (neither has a tmdb_id). Admin only",
 		InputSchema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
@@ -1790,42 +1796,6 @@ func (s *ToolServer) getHistory(input json.RawMessage, callInstanceID string) (*
 
 // --- trigger_search ---
 
-func (s *ToolServer) triggerSearch(input json.RawMessage, callInstanceID string) (*ToolResult, error) {
-	var params struct {
-		TmdbID        int    `json:"tmdb_id"`
-		MediaType     string `json:"media_type"`
-		InstanceID    string `json:"instance_id"`
-		SeasonNumber  *int   `json:"season_number"`
-		EpisodeNumber *int   `json:"episode_number"`
-		AiredOnly     bool   `json:"aired_only"`
-		AuthorID      int    `json:"author_id"`
-		BookID        int    `json:"book_id"`
-		ArtistID      int    `json:"artist_id"`
-		AlbumID       int    `json:"album_id"`
-	}
-	if err := json.Unmarshal(input, &params); err != nil {
-		return nil, fmt.Errorf("parse input: %w", err)
-	}
-
-	var bookIDs []int
-	if params.BookID != 0 {
-		bookIDs = []int{params.BookID}
-	}
-	var albumIDs []int
-	if params.AlbumID != 0 {
-		albumIDs = []int{params.AlbumID}
-	}
-	radarrClient, sonarrClient, chaptarrClient, lidarrClient, refusal := s.arrClientsFor(params.InstanceID, callInstanceID)
-	if refusal != "" {
-		return &ToolResult{Text: refusal}, nil
-	}
-	text, err := TriggerSearchHelper(s.bridge, radarrClient, sonarrClient, chaptarrClient, lidarrClient, params.MediaType, params.TmdbID, params.SeasonNumber, params.EpisodeNumber, params.AiredOnly, params.AuthorID, bookIDs, params.ArtistID, albumIDs)
-	if err != nil {
-		return nil, err
-	}
-	return &ToolResult{Text: text}, nil
-}
-
 // --- search_releases (admin) ---
 
 const maxReleaseResults = 15
@@ -2199,53 +2169,6 @@ func (s *ToolServer) searchReleases(input json.RawMessage, callInstanceID string
 	default:
 		return &ToolResult{Text: "media_type must be \"movie\", \"tv\", \"book\", or \"music\"."}, nil
 	}
-}
-
-// --- grab_release (admin) ---
-
-func (s *ToolServer) grabRelease(input json.RawMessage, callInstanceID string) (*ToolResult, error) {
-	var params scopedReleaseGrabParams
-	if err := json.Unmarshal(input, &params); err != nil {
-		return nil, fmt.Errorf("parse input: %w", err)
-	}
-	radarrClient, sonarrClient, chaptarrClient, lidarrClient, refusal := s.arrClientsFor(params.InstanceID, callInstanceID)
-	if refusal != "" {
-		return &ToolResult{Text: refusal}, nil
-	}
-	text, err := grabFreshScopedRelease(
-		radarrClient,
-		sonarrClient,
-		chaptarrClient,
-		lidarrClient,
-		params,
-	)
-	if err != nil {
-		return nil, err
-	}
-	return &ToolResult{Text: text}, nil
-}
-
-// --- remove_queue_item (admin) ---
-
-func (s *ToolServer) removeQueueItem(input json.RawMessage, callInstanceID string) (*ToolResult, error) {
-	var params struct {
-		QueueID    int    `json:"queue_id"`
-		MediaType  string `json:"media_type"`
-		InstanceID string `json:"instance_id"`
-		Blocklist  bool   `json:"blocklist"`
-	}
-	if err := json.Unmarshal(input, &params); err != nil {
-		return nil, fmt.Errorf("parse input: %w", err)
-	}
-	radarrClient, sonarrClient, chaptarrClient, lidarrClient, refusal := s.arrClientsFor(params.InstanceID, callInstanceID)
-	if refusal != "" {
-		return &ToolResult{Text: refusal}, nil
-	}
-	text, err := RemoveQueueItemHelper(radarrClient, sonarrClient, chaptarrClient, lidarrClient, params.MediaType, params.QueueID, params.Blocklist)
-	if err != nil {
-		return nil, err
-	}
-	return &ToolResult{Text: text}, nil
 }
 
 // --- get_disk_space (admin) ---

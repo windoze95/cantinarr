@@ -9,3 +9,5 @@ As a user whose requests need approval, request seasons 1 and 3 of a show with a
 Report issues with your device, iOS version, and server version.
 
 In Settings > Users, try removing a test account with a pending request. Check that the message identifies what to resolve and the account stays listed. Close the request, retry removal, and check that Approvals > History still attributes it to the deleted user.
+
+In the assistant, ask for a profile change or queue action. Open Review AI action and check the instance, target and effects. Verify that rejection leaves the service unchanged, and that approval submits the reviewed action once. If the live target changes first, check that Cantinarr asks for a fresh preview.

@@ -42,6 +42,8 @@ Assistant conversation context is temporary process memory. Server restarts, pro
 
 ## For administrators
 
-An explicit request can use supported management tools, including bounded profile changes. Review the trusted receipt shown by Cantinarr. Settings changes can affect future release selection, and do not automatically change audio tracks in existing files.
+Ask the assistant to prepare a supported management action. Open **Review AI action**, check the exact instance and effects, then choose **Approve** or **Reject**. A chat reply cannot authorize a write. If the target changed or the preview expired, ask for another preview. Ordinary media requests keep their usual approval flow.
+
+Settings changes can affect future release selection. They do not change the audio tracks in existing files.
 
 The interactive assistant and the issue-remediation agent have different roles. The remediation agent always uses the administrator's shared provider and its configured operating limits. Read [AI configuration](/admin/ai/) and [supervised repairs](/admin/remediation/) before enabling automation.

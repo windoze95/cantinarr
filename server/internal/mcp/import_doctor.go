@@ -841,27 +841,6 @@ func hasPermanentRejection(rejections []arr.ManualImportRejectionView) bool {
 
 // --- execute_manual_import ---
 
-func (s *ToolServer) executeManualImport(input json.RawMessage, callInstanceID string) (*ToolResult, error) {
-	var params struct {
-		QueueID    int    `json:"queue_id"`
-		MediaType  string `json:"media_type"`
-		InstanceID string `json:"instance_id"`
-		Force      bool   `json:"force"`
-	}
-	if err := json.Unmarshal(input, &params); err != nil {
-		return nil, fmt.Errorf("parse input: %w", err)
-	}
-	radarrClient, sonarrClient, chaptarrClient, lidarrClient, refusal := s.arrClientsFor(params.InstanceID, callInstanceID)
-	if refusal != "" {
-		return &ToolResult{Text: refusal}, nil
-	}
-	text, err := ExecuteManualImportHelper(radarrClient, sonarrClient, chaptarrClient, lidarrClient, params.MediaType, params.QueueID, params.Force, nil)
-	if err != nil {
-		return nil, err
-	}
-	return &ToolResult{Text: text}, nil
-}
-
 // importModeFor picks the lowercase ManualImport importMode: copy for torrents
 // (preserves seeding/hardlinks), move for usenet and anything else.
 func importModeFor(protocol string) string {
@@ -888,51 +867,4 @@ func importSkippedMessage(skipped []string, force bool) string {
 		text += "\nRetry with force=true to import despite permanent rejections."
 	}
 	return text
-}
-
-// --- remediate_queue_item ---
-
-func (s *ToolServer) remediateQueueItem(input json.RawMessage, callInstanceID string) (*ToolResult, error) {
-	var params struct {
-		QueueID    int    `json:"queue_id"`
-		MediaType  string `json:"media_type"`
-		InstanceID string `json:"instance_id"`
-		Action     string `json:"action"`
-	}
-	if err := json.Unmarshal(input, &params); err != nil {
-		return nil, fmt.Errorf("parse input: %w", err)
-	}
-	radarrClient, sonarrClient, chaptarrClient, lidarrClient, refusal := s.arrClientsFor(params.InstanceID, callInstanceID)
-	if refusal != "" {
-		return &ToolResult{Text: refusal}, nil
-	}
-	text, err := RemediateQueueItemHelper(radarrClient, sonarrClient, chaptarrClient, lidarrClient, params.MediaType, params.QueueID, params.Action)
-	if err != nil {
-		return nil, err
-	}
-	return &ToolResult{Text: text}, nil
-}
-
-// --- rescan_media ---
-
-func (s *ToolServer) rescanMedia(input json.RawMessage, callInstanceID string) (*ToolResult, error) {
-	var params struct {
-		TmdbID     int    `json:"tmdb_id"`
-		MediaType  string `json:"media_type"`
-		InstanceID string `json:"instance_id"`
-		AuthorID   int    `json:"author_id"`
-		ArtistID   int    `json:"artist_id"`
-	}
-	if err := json.Unmarshal(input, &params); err != nil {
-		return nil, fmt.Errorf("parse input: %w", err)
-	}
-	radarrClient, sonarrClient, chaptarrClient, lidarrClient, refusal := s.arrClientsFor(params.InstanceID, callInstanceID)
-	if refusal != "" {
-		return &ToolResult{Text: refusal}, nil
-	}
-	text, err := RescanMediaHelper(s.bridge, radarrClient, sonarrClient, chaptarrClient, lidarrClient, params.MediaType, params.TmdbID, params.AuthorID, params.ArtistID)
-	if err != nil {
-		return nil, err
-	}
-	return &ToolResult{Text: text}, nil
 }

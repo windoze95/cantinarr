@@ -125,6 +125,7 @@ func TestReleaseSearchHidesCapabilityAndGrabResolvesFreshOnAuthoritativeInstance
 		}
 	}
 	toolServer := NewToolServer(nil, nil, instance.NewRegistry(store), nil)
+	installReviewTestActor(t, toolServer, database)
 	callCtx := CallContext{Role: auth.RoleAdmin, TrustedInternal: true, InstanceID: targetInstanceID}
 
 	searchInput := json.RawMessage(`{"media_type":"movie","tmdb_id":42}`)
@@ -151,19 +152,19 @@ func TestReleaseSearchHidesCapabilityAndGrabResolvesFreshOnAuthoritativeInstance
 	}
 
 	grabInput, err := json.Marshal(map[string]any{
-		"media_type": "movie", "guid": reference, "indexer_id": 9, "tmdb_id": 42,
+		"media_type": "movie", "guid": reference, "indexer_id": 9, "tmdb_id": 42, "instance_id": targetInstanceID,
 	})
 	if err != nil {
 		t.Fatalf("encode grab input: %v", err)
 	}
-	if _, err := toolServer.ExecuteTool(context.Background(), "grab_release", grabInput, callCtx); err != nil {
+	if preview, err := previewAndApproveForTest(toolServer, context.Background(), "grab_release", grabInput, interactiveActionTestCaller()); err != nil || strings.Contains(preview.Text, "opaque-signed-path-sentinel") {
 		t.Fatalf("grab_release: %v", err)
 	}
 	if got := <-grabbedGUID; got != rawGUID {
 		t.Fatalf("dispatched guid = %q, want fresh raw capability", got)
 	}
-	if got := targetSearches.Load(); got != 2 {
-		t.Fatalf("target release searches = %d, want initial + fresh pre-dispatch search", got)
+	if got := targetSearches.Load(); got != 3 {
+		t.Fatalf("target release searches = %d, want initial + preview + fresh pre-dispatch search", got)
 	}
 	if got := targetGrabs.Load(); got != 1 {
 		t.Fatalf("target grabs = %d, want 1", got)
@@ -185,6 +186,8 @@ func TestMusicReleaseSearchMintsTheReferenceGrabReleaseNeeds(t *testing.T) {
 	grabbedGUID := make(chan string, 1)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/album/77":
+			_, _ = w.Write([]byte(`{"id":77,"title":"Test Album","artistId":1}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/release":
 			searches.Add(1)
 			if r.URL.Query().Get("albumId") != "77" {
@@ -228,6 +231,7 @@ func TestMusicReleaseSearchMintsTheReferenceGrabReleaseNeeds(t *testing.T) {
 		t.Fatalf("create instance: %v", err)
 	}
 	toolServer := NewToolServer(nil, nil, instance.NewRegistry(store), nil)
+	installReviewTestActor(t, toolServer, database)
 	callCtx := CallContext{Role: auth.RoleAdmin, TrustedInternal: true, InstanceID: lidarrInstanceID}
 
 	// A music search is scoped by album_id alone; a stray title id is refused
@@ -264,19 +268,19 @@ func TestMusicReleaseSearchMintsTheReferenceGrabReleaseNeeds(t *testing.T) {
 	}
 
 	grabInput, err := json.Marshal(map[string]any{
-		"media_type": "music", "guid": reference, "indexer_id": 9, "album_id": 77,
+		"media_type": "music", "guid": reference, "indexer_id": 9, "album_id": 77, "instance_id": lidarrInstanceID,
 	})
 	if err != nil {
 		t.Fatalf("encode grab input: %v", err)
 	}
-	if _, err := toolServer.ExecuteTool(context.Background(), "grab_release", grabInput, callCtx); err != nil {
+	if preview, err := previewAndApproveForTest(toolServer, context.Background(), "grab_release", grabInput, interactiveActionTestCaller()); err != nil || strings.Contains(preview.Text, "opaque-signed-path-sentinel") {
 		t.Fatalf("grab_release: %v", err)
 	}
 	if got := <-grabbedGUID; got != rawGUID {
 		t.Fatalf("dispatched guid = %q, want fresh raw capability", got)
 	}
-	if got := searches.Load(); got != 2 {
-		t.Fatalf("release searches = %d, want initial + fresh pre-dispatch search", got)
+	if got := searches.Load(); got != 3 {
+		t.Fatalf("release searches = %d, want initial + preview + fresh pre-dispatch search", got)
 	}
 }
 

@@ -9,15 +9,11 @@ Cantinarr records supported AI and MCP changes to external quality profiles and 
 
 ## In-app assistant changes
 
-An explicit administrator request can preview and apply a supported quality-profile change within one authenticated chat turn. Cantinarr returns a trusted review receipt after checking the actual result.
-
-The assistant's prose does not create an approval or restore control. Use the controls rendered from the server's recorded action.
+Ask the assistant to prepare a change. Open **Review AI action** in chat, check the instance and exact diff, then choose **Approve** or **Reject**. The assistant cannot approve an action. If the preview expires or the live settings change, ask for a new one.
 
 ## External MCP proposals
 
-An external MCP client can prepare a quality-profile proposal. It cannot use the in-app-only apply handoff to finish that write. Review the durable proposal in **Profile approvals** inside Cantinarr.
-
-A new proposal is a reason to inspect the diff, not a reason to assume the external service already changed.
+Open **Settings > Profile approvals** in Cantinarr to review changes proposed from MCP. An authorized administrator can review an external quality-profile proposal while the proposing account and client still have access. Other proposals require a decision from the initiating account. Update the app if a non-profile proposal does not appear.
 
 ## Scope of supported changes
 

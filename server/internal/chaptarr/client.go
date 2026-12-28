@@ -1691,6 +1691,14 @@ func (c *Client) GetFailedDownloadPolicy() (autoRedownloadFailed bool, err error
 	return config.AutoRedownloadFailed, nil
 }
 
+func (c *Client) GetPostImportCategory(name string) (string, error) {
+	var clients []json.RawMessage
+	if err := c.do("GET", "/api/v1/downloadclient", nil, &clients); err != nil {
+		return "", err
+	}
+	return arrcommon.PostImportCategory(clients, name)
+}
+
 // GetAllBooksContext is a bounded, complete library read for catalog matching.
 func (c *Client) GetAllBooksContext(ctx context.Context) ([]Book, error) {
 	response, err := c.doRequestContext(ctx, http.MethodGet, "/api/v1/book")

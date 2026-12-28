@@ -830,8 +830,10 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/settings/profile-approvals',
             onExit: confirmSettingsExit,
-            builder: (_, __) => const AppAmbientBackground(
-              child: ProfileProposalsScreen(),
+            builder: (_, state) => AppAmbientBackground(
+              child: ProfileProposalsScreen(
+                proposalId: int.tryParse(state.uri.queryParameters['proposal'] ?? ''),
+              ),
             ),
           ),
           GoRoute(

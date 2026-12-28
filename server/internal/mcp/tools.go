@@ -372,8 +372,10 @@ type MediaResultItem struct {
 // ToolResult holds the plain-text output (for LLM consumption) and optional
 // structured data (for the MCP App UI).
 type ToolResult struct {
-	Text           string
-	StructuredData any // nil for tools without UI; []MediaResultItem for search/browse tools
+	// PendingApproval is a display-only identifier, never execution authority.
+	PendingApproval int64
+	Text            string
+	StructuredData  any // nil for tools without UI; []MediaResultItem for search/browse tools
 	// ReleaseCandidates is internal, server-observed metadata used to bind a
 	// remediation proposal to the exact candidate the model just saw. Reference
 	// is a strict one-way SHA-256 selector; raw release capabilities never cross
@@ -429,6 +431,21 @@ var ToolsWithStructuredResults = map[string]bool{
 	"display_media":        true,
 	"apply_profile_change": true,
 	"upsert_custom_format": true,
+}
+
+type PendingApproval struct {
+	ID int64 `json:"id"`
+}
+
+// ClientData is for Cantinarr's stream, not model transcripts or MCP Apps.
+func (r *ToolResult) ClientData(tool string) any {
+	if r.PendingApproval > 0 {
+		return PendingApproval{ID: r.PendingApproval}
+	}
+	if ToolsWithStructuredResults[tool] {
+		return r.StructuredData
+	}
+	return nil
 }
 
 func toMediaResultItems(results []tmdb.SearchResult, limit int) []MediaResultItem {

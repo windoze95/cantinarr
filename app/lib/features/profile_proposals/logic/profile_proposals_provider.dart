@@ -11,9 +11,8 @@ import '../data/profile_proposals_service.dart';
 /// attention-menu badge source. Mirrors [PendingAgentActionsNotifier]: seeds
 /// from the REST list at construction (the shell watching the provider is
 /// what instantiates it, so the count exists without the screen ever being
-/// opened), applies the authoritative `pending_count` a
-/// `profile_change_pending`/`profile_change_decided` event carries, and
-/// otherwise refetches on ping.
+/// opened) and refetches on proposal events. Broadcast events count shared
+/// profile proposals only; the REST list also includes the account's actions.
 class PendingProfileProposalsNotifier extends StateNotifier<int> {
   PendingProfileProposalsNotifier(this._ref) : super(0) {
     _bind();
@@ -46,25 +45,17 @@ class PendingProfileProposalsNotifier extends StateNotifier<int> {
     refresh();
     _sub = _ref
         .read(realtimeEventsProvider)
-        .where((e) =>
-            e.type == 'profile_change_pending' ||
-            e.type == 'profile_change_decided')
+        .where(
+          (e) =>
+              e.type == 'profile_change_pending' ||
+              e.type == 'profile_change_decided',
+        )
         .listen(_onPing);
   }
 
-  /// Applies the event's authoritative `pending_count`; without one, refetch.
-  void _onPing(WsEvent event) {
-    final raw = event.data['pending_count'];
-    if (raw is num) {
-      _refreshDebounce?.cancel();
-      _refreshEpoch++;
-      _set(raw.toInt());
-      _ref.read(pendingProfileProposalsLoadedProvider.notifier).state = true;
-      _ref.read(pendingProfileProposalsStaleProvider.notifier).state = false;
-    } else {
-      _refreshDebounce?.cancel();
-      _refreshDebounce = Timer(const Duration(milliseconds: 300), refresh);
-    }
+  void _onPing(WsEvent _) {
+    _refreshDebounce?.cancel();
+    _refreshDebounce = Timer(const Duration(milliseconds: 300), refresh);
   }
 
   /// Re-reads the pending queue depth (the empty status means pending-only
@@ -117,10 +108,13 @@ final pendingProfileProposalsProvider =
 );
 
 /// Whether the proposal count has been read successfully at least once.
-final pendingProfileProposalsLoadedProvider = StateProvider<bool>((ref) => false);
+final pendingProfileProposalsLoadedProvider = StateProvider<bool>(
+  (ref) => false,
+);
 
 /// Whether the proposals count is currently unknowable (last refresh failed,
 /// nothing authoritative since). Fail-open signal for the conditional menu
 /// entry; loading alone never sets it.
-final pendingProfileProposalsStaleProvider =
-    StateProvider<bool>((ref) => false);
+final pendingProfileProposalsStaleProvider = StateProvider<bool>(
+  (ref) => false,
+);

@@ -76,4 +76,8 @@ Turn off **Daily shared-model test** if you want no background usage from that m
 
 **Settings > AI Tools** enables or disables shared tools. Tool permissions still depend on the current caller's role and grants. A provider connection does not grant administrative access.
 
+Searches that can start downloads, release grabs, queue changes, imports, rescans, and configuration changes require review. Open **Review AI action** in the assistant or **Settings > Profile approvals**. The preview names what will be affected. Approving a rescan also starts the service's monitored-download import pass across the selected instance. A stale or expired preview needs to be prepared again.
+
+Reading library information, inspecting release candidates, and making ordinary media requests keep their existing flows. Supervised repairs are reviewed separately in **Agent fixes** and use only the standing rules you have explicitly enabled there.
+
 Prompts, context, and scrubbed tool results go to the effective provider. Read the [privacy policy](/reference/generated/privacy/) and [MCP integration guide](/integrations/mcp/) for the separate external-client path.

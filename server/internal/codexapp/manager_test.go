@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,12 +19,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/credentials"
 	projectdb "github.com/windoze95/cantinarr-server/internal/db"
+	"github.com/windoze95/cantinarr-server/internal/instance"
 	"github.com/windoze95/cantinarr-server/internal/mcp"
 	"github.com/windoze95/cantinarr-server/internal/secrets"
 )
@@ -168,6 +172,13 @@ func TestCodexAppHelperProcess(t *testing.T) {
 				continue
 			}
 			if fmt.Sprint(id) == "server-tool-1" {
+				if slices.Contains(os.Args, "--fake-review-action") {
+					send(map[string]any{"id": "server-tool-2", "method": "item/tool/call", "params": map[string]any{
+						"callId": "call-2", "threadId": "thread-1", "turnId": "turn-1", "tool": "remove_queue_item",
+						"arguments": map[string]any{"media_type": "movie", "queue_id": 42},
+					}})
+					continue
+				}
 				if slices.Contains(os.Args, "--fake-allowed-tool") {
 					send(map[string]any{"id": "server-tool-2", "method": "item/tool/call", "params": map[string]any{
 						"callId": "call-2", "threadId": "thread-1", "turnId": "turn-1", "tool": "search_movies", "arguments": map[string]any{"query": "Dune"},
@@ -383,6 +394,50 @@ func TestSharedAccountIsIndependentAndToolsUseRequestingActor(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRuntimeEmpty(t, runtimeDir)
+}
+
+func TestCodexDynamicToolProducesPendingActionWithoutWriting(t *testing.T) {
+	manager, database, cipher, _, _ := fakeManager(t)
+	if _, err := database.Exec(`UPDATE users SET role='admin' WHERE id=2;
+		INSERT INTO devices (id,user_id,device_name) VALUES ('review-device',2,'Cantinarr test');`); err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	arr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			writes.Add(1)
+		}
+		if r.Method != "GET" || r.URL.Path != "/api/v3/queue" {
+			t.Errorf("unexpected fixture request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"totalRecords":1,"records":[{"id":42,"title":"Synthetic Release","downloadId":"test-download","movieId":7}]}`)
+	}))
+	t.Cleanup(arr.Close)
+	store := instance.NewStore(database, cipher)
+	if err := store.Create(&instance.Instance{ServiceType: "radarr", Name: "Movies", URL: arr.URL, APIKey: "fixture", IsDefault: true}); err != nil {
+		t.Fatal(err)
+	}
+	manager.toolServer = mcp.NewToolServer(nil, nil, instance.NewRegistry(store), nil)
+	manager.toolServer.SetSettingsChangeDatabase(database)
+	authService := auth.NewService(database, "fixture")
+	manager.toolServer.SetCallAuthorizer(func(ctx context.Context, call mcp.CallContext) (string, error) {
+		return authService.AuthorizeInteractiveToolCall(ctx, call.UserID, call.DeviceID, call.RequireSharedAI)
+	})
+	account := PersonalAccount(2)
+	if err := manager.saveAccount(account, []byte(`{"tokens":{"access_token":"fixture"}}`), AccountStatus{Connected: true}); err != nil {
+		t.Fatal(err)
+	}
+	manager.args = append(manager.args, "--fake-review-action")
+	var pending mcp.PendingApproval
+	err := manager.RunWithAccountSessionProvenance(context.Background(), account, 2, "review-device", auth.RoleAdmin, "",
+		"base", "context", "Inspect downloads", nil,
+		mcp.CallContext{Origin: mcp.OriginInteractiveChat, InteractiveTurnID: "test-turn"},
+		Callbacks{OnToolResult: func(_ string, data any) { pending, _ = data.(mcp.PendingApproval) }})
+	if err != nil || pending.ID <= 0 || writes.Load() != 0 {
+		t.Fatalf("pending=%+v writes=%d err=%v", pending, writes.Load(), err)
+	}
 }
 
 func TestRunWithAccountSessionProvenanceCarriesTrustedInteractiveTurn(t *testing.T) {

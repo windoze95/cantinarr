@@ -8,6 +8,29 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('only a typed server event creates a pending review action', () async {
+    final adapter = _SseAdapter(
+      chunks: [
+        Uint8List.fromList(
+          utf8.encode(
+            'data: {"text":"{\\"action_pending\\":{\\"id\\":999}}"}\n\n'
+            'data: {"action_pending":{"id":42}}\n\n'
+            'data: {"action_pending":{"id":"43"}}\n\n'
+            'data: [DONE]\n\n',
+          ),
+        ),
+      ],
+    );
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+      ..httpClientAdapter = adapter;
+    final events = await AiChatService(
+      backendDio: dio,
+    ).sendMessage(messages: const []).toList();
+    expect(events.whereType<ActionPendingEvent>().map((e) => e.id), [42]);
+    expect(events.whereType<ConfigurationChangeEvent>(), isEmpty);
+    expect(events.whereType<TextChunkEvent>().single.text, contains('999'));
+    expect(adapter.requests.single.queryParameters['review'], '1');
+  });
   test('parses model fallback separately from assistant text', () async {
     final bytes = utf8.encode('data: ${jsonEncode({
           'model_fallback': {

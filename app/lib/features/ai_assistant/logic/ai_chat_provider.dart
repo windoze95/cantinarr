@@ -188,6 +188,7 @@ class AiChatNotifier extends ChangeNotifier {
     final buffer = StringBuffer();
     final mediaItems = <MediaResultItem>[];
     final configurationChanges = <ConfigChange>[];
+    final pendingActionIds = <int>{};
     final toolActivity = <ToolActivity>[];
     final cancelToken = CancelToken();
     _activeCancelToken = cancelToken;
@@ -207,6 +208,7 @@ class AiChatNotifier extends ChangeNotifier {
         timestamp: DateTime.now(),
         mediaResults: List.unmodifiable(mediaItems),
         configurationChanges: List.unmodifiable(configurationChanges),
+        pendingActionIds: Set.unmodifiable(pendingActionIds),
         toolActivity: List.unmodifiable(toolActivity),
         isStreaming: streaming,
         errorText: errorText,
@@ -242,6 +244,8 @@ class AiChatNotifier extends ChangeNotifier {
             mediaItems.addAll(items);
           case ConfigurationChangeEvent(:final change):
             configurationChanges.add(change);
+          case ActionPendingEvent(:final id):
+            pendingActionIds.add(id);
           case ToolStartEvent(:final name, :final label):
             toolActivity.add(ToolActivity(name: name, label: label));
           case ToolEndEvent(:final name, :final ok):
@@ -266,6 +270,7 @@ class AiChatNotifier extends ChangeNotifier {
         if (buffer.isNotEmpty ||
             mediaItems.isNotEmpty ||
             configurationChanges.isNotEmpty ||
+            pendingActionIds.isNotEmpty ||
             modelFallback != null ||
             toolActivity.isNotEmpty) {
           upsertResponse(streaming: true);
@@ -278,7 +283,8 @@ class AiChatNotifier extends ChangeNotifier {
       if (errorText == null &&
           buffer.isEmpty &&
           mediaItems.isEmpty &&
-          configurationChanges.isEmpty) {
+          configurationChanges.isEmpty &&
+          pendingActionIds.isEmpty) {
         errorText = 'I didn\'t get a response. Please try again.';
       }
 

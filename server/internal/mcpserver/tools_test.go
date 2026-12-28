@@ -1,14 +1,22 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/windoze95/cantinarr-server/internal/auth"
+	"github.com/windoze95/cantinarr-server/internal/db"
+	"github.com/windoze95/cantinarr-server/internal/instance"
 	internalmcp "github.com/windoze95/cantinarr-server/internal/mcp"
+	"github.com/windoze95/cantinarr-server/internal/secrets"
 )
 
 func TestExternalMCPToolListHidesInAppChatOnlyTools(t *testing.T) {
@@ -86,8 +94,80 @@ func TestExternalMCPDirectCallHasNoTrustedInteractiveProvenance(t *testing.T) {
 		t.Fatalf("direct in-app-only call result = %#v", result)
 	}
 	content, ok := mcplib.AsTextContent(result.Content[0])
-	if !ok || !strings.Contains(content.Text, "authenticated in-app AI chat") {
+	if !ok || !strings.Contains(content.Text, "authenticated decision in Cantinarr") {
 		t.Fatalf("direct in-app-only call did not fail closed: %#v", result.Content)
+	}
+}
+
+func TestExternalMCPHTTPParksConsequentialAction(t *testing.T) {
+	database, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if _, err := database.Exec(`INSERT INTO users(id,username,password_hash,role) VALUES (23,'test-admin','','admin');
+		INSERT INTO devices(id,user_id,device_name) VALUES ('test-mcp-device',23,'Test MCP');`); err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			writes.Add(1)
+		}
+		if r.Method != "GET" || r.URL.Path != "/api/v3/queue" {
+			t.Errorf("unexpected arr call: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"totalRecords":1,"records":[{"id":42,"title":"Synthetic Release","downloadId":"isolated-download","movieId":7}]}`)
+	}))
+	t.Cleanup(upstream.Close)
+	cipher, err := secrets.NewCipher(bytes.Repeat([]byte{0x52}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := instance.NewStore(database, cipher)
+	if err := store.Create(&instance.Instance{
+		ServiceType: "radarr", Name: "Movies", URL: upstream.URL, APIKey: "test-fixture", IsDefault: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := internalmcp.NewToolServer(nil, nil, instance.NewRegistry(store), nil)
+	server.SetSettingsChangeDatabase(database)
+	authService := auth.NewService(database, "synthetic-only")
+	server.SetCallAuthorizer(func(ctx context.Context, call internalmcp.CallContext) (string, error) {
+		return authService.AuthorizeInteractiveToolCall(ctx, call.UserID, call.DeviceID, call.RequireSharedAI)
+	})
+	handler := NewMCPHandler(server)
+	post := func(body, sessionID string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/mcp", strings.NewReader(body))
+		r = r.WithContext(context.WithValue(r.Context(), auth.ClaimsKey, &auth.Claims{
+			UserID: 23, Role: auth.RoleAdmin, DeviceID: "test-mcp-device",
+		}))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		if sessionID != "" {
+			r.Header.Set("Mcp-Session-Id", sessionID)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	init := post(initializeRequest, "")
+	sessionID := init.Header().Get("Mcp-Session-Id")
+	if init.Code != 200 || sessionID == "" {
+		t.Fatalf("initialize: %d %s", init.Code, init.Body)
+	}
+	_ = post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`, sessionID)
+	result := post(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remove_queue_item","arguments":{"media_type":"movie","queue_id":42}}}`, sessionID)
+	if result.Code != 200 || !strings.Contains(result.Body.String(), "awaiting review in Cantinarr") ||
+		strings.Contains(result.Body.String(), "isolated-download") || writes.Load() != 0 {
+		t.Fatalf("MCP result: %d %s, writes=%d", result.Code, result.Body, writes.Load())
+	}
+	var origin, status string
+	var proposer int
+	if err := database.QueryRow(`SELECT origin,status,proposed_by FROM profile_change_proposals WHERE action_kind='remove_queue_item'`).Scan(&origin, &status, &proposer); err != nil || origin != "external_mcp" || status != "pending" || proposer != 23 {
+		t.Fatalf("parked origin=%q status=%q proposer=%d: %v", origin, status, proposer, err)
 	}
 }
 
@@ -121,11 +201,11 @@ func TestMCPToolAnnotationsDescribeReadAndMutationBehavior(t *testing.T) {
 		t.Fatalf("search annotation = %#v", readOnly)
 	}
 
-	destructive := mcpToolAnnotations("remove_queue_item")
-	if destructive.Title != "Remove Queue Item" || destructive.ReadOnlyHint == nil || *destructive.ReadOnlyHint ||
-		destructive.DestructiveHint == nil || !*destructive.DestructiveHint ||
-		destructive.IdempotentHint == nil || *destructive.IdempotentHint {
-		t.Fatalf("remove annotation = %#v", destructive)
+	proposal := mcpToolAnnotations("remove_queue_item")
+	if proposal.Title != "Remove Queue Item" || proposal.ReadOnlyHint == nil || *proposal.ReadOnlyHint ||
+		proposal.DestructiveHint == nil || *proposal.DestructiveHint ||
+		proposal.IdempotentHint == nil || *proposal.IdempotentHint {
+		t.Fatalf("remove proposal annotation = %#v", proposal)
 	}
 
 	unknown := mcpToolAnnotations("future_tool")
@@ -134,8 +214,8 @@ func TestMCPToolAnnotationsDescribeReadAndMutationBehavior(t *testing.T) {
 	}
 
 	rescan := mcpToolAnnotations("rescan_media")
-	if rescan.DestructiveHint == nil || !*rescan.DestructiveHint {
-		t.Fatalf("rescan annotation = %#v, want conservative destructive hint", rescan)
+	if rescan.DestructiveHint == nil || *rescan.DestructiveHint || rescan.ReadOnlyHint == nil || *rescan.ReadOnlyHint {
+		t.Fatalf("rescan annotation = %#v, want non-destructive proposal", rescan)
 	}
 	localRead := mcpToolAnnotations("list_my_requests")
 	if localRead.OpenWorldHint == nil || *localRead.OpenWorldHint {

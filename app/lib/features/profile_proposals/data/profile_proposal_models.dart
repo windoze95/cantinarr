@@ -1,7 +1,5 @@
-/// A quality-profile change parked by an external MCP agent, awaiting an
-/// admin's in-app decision. The server only ever sends the rendered diff and
-/// lifecycle metadata — plans and hashes stay server-side, and approval
-/// re-validates live settings there before anything is written.
+/// A server-authored preview and its decision status. Execution material
+/// remains on the server.
 class ProfileChangeProposal {
   final int id;
   final String status;
@@ -10,6 +8,8 @@ class ProfileChangeProposal {
   final String instanceName;
   final int profileId;
   final String profileName;
+  final String actionKind;
+  final int? settingChangeId;
   final String proposedByName;
   final String sourceClient;
   final List<String> diff;
@@ -32,6 +32,8 @@ class ProfileChangeProposal {
     required this.profileId,
     required this.profileName,
     required this.proposedByName,
+    this.actionKind = '',
+    this.settingChangeId,
     this.sourceClient = '',
     this.diff = const [],
     this.createdAt,
@@ -43,6 +45,18 @@ class ProfileChangeProposal {
   });
 
   bool get isPending => status == 'pending';
+  bool get submitsCommand =>
+      actionKind.isNotEmpty && actionKind != 'upsert_custom_format';
+  bool get supported => const {
+        '',
+        'upsert_custom_format',
+        'trigger_search',
+        'grab_release',
+        'remove_queue_item',
+        'remediate_queue_item',
+        'execute_manual_import',
+        'rescan_media',
+      }.contains(actionKind);
 
   factory ProfileChangeProposal.fromJson(Map<String, dynamic> json) =>
       ProfileChangeProposal(
@@ -53,6 +67,8 @@ class ProfileChangeProposal {
         instanceName: json['instance_name'] as String? ?? '',
         profileId: (json['profile_id'] as num?)?.toInt() ?? 0,
         profileName: json['profile_name'] as String? ?? '',
+        actionKind: json['action_kind'] as String? ?? '',
+        settingChangeId: (json['setting_change_id'] as num?)?.toInt(),
         proposedByName: json['proposed_by_name'] as String? ?? '',
         sourceClient: json['source_client'] as String? ?? '',
         diff: ((json['diff'] as List?) ?? const [])
@@ -83,6 +99,8 @@ class ProfileChangeProposal {
         return 'Expired';
       case 'failed':
         return 'Not applied';
+      case 'outcome_unknown':
+        return 'Outcome unknown';
       default:
         return status;
     }

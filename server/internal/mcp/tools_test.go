@@ -344,8 +344,9 @@ func TestToolRBACMatrixCoversEveryDefinition(t *testing.T) {
 
 		for _, role := range []string{auth.RoleAdmin, auth.RoleUser, "unknown"} {
 			want := auth.HasPermission(role, tool.RequiredPermission())
-			if got := listedByRole[role][tool.Name]; got != want {
-				t.Errorf("role %q listed tool %q = %t, want %t for permission %q", role, tool.Name, got, want, tool.RequiredPermission())
+			wantListed := want && !tool.DecisionOnly
+			if got := listedByRole[role][tool.Name]; got != wantListed {
+				t.Errorf("role %q listed tool %q = %t, want %t for permission %q", role, tool.Name, got, wantListed, tool.RequiredPermission())
 			}
 			if want {
 				continue
@@ -367,8 +368,8 @@ func TestToolRBACMatrixCoversEveryDefinition(t *testing.T) {
 		}
 	}
 
-	if len(listedByRole[auth.RoleAdmin]) != len(toolDefinitions) {
-		t.Fatalf("admin tool count = %d, want all %d definitions", len(listedByRole[auth.RoleAdmin]), len(toolDefinitions))
+	if len(listedByRole[auth.RoleAdmin]) != len(toolDefinitions)-1 {
+		t.Fatalf("admin tool count = %d, want %d callable definitions", len(listedByRole[auth.RoleAdmin]), len(toolDefinitions)-1)
 	}
 	if len(listedByRole["unknown"]) != 0 {
 		t.Fatalf("unknown role received %d tools", len(listedByRole["unknown"]))

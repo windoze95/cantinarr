@@ -37,6 +37,41 @@ func ValidConfigSection(section string) bool {
 	return false
 }
 
+// PostImportCategory exposes only the category of the uniquely named enabled
+// download client; connection fields never leave the arr client.
+func PostImportCategory(raws []json.RawMessage, name string) (string, error) {
+	var category string
+	matches := 0
+	for _, raw := range raws {
+		var client struct {
+			Name   string `json:"name"`
+			Enable bool   `json:"enable"`
+			Fields []struct {
+				Name  string          `json:"name"`
+				Value json.RawMessage `json:"value"`
+			} `json:"fields"`
+		}
+		if err := json.Unmarshal(raw, &client); err != nil {
+			return "", err
+		}
+		if client.Name != name || !client.Enable {
+			continue
+		}
+		matches++
+		for _, field := range client.Fields {
+			if field.Name == "postImportCategory" {
+				if category != "" || json.Unmarshal(field.Value, &category) != nil {
+					return "", fmt.Errorf("the download client's post-import category is ambiguous")
+				}
+			}
+		}
+	}
+	if name == "" || matches != 1 || strings.TrimSpace(category) == "" {
+		return "", fmt.Errorf("could not verify the download client's post-import category")
+	}
+	return category, nil
+}
+
 // safeFieldValues is the exact allowlist of dynamic-field names whose values
 // may appear in a summary. Everything else in a fields array — apiKey,
 // password, username, url userinfo, cookies — is dropped unread.

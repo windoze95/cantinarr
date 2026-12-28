@@ -54,20 +54,13 @@ func testExternalSettingChange(t *testing.T, resourceID string) newSettingChange
 	}
 }
 
-func applyProfileChangeForHistoryTest(t *testing.T, server *ToolServer, reference, turnID, trustedText string) ExternalSettingChange {
+func applyProfileChangeForHistoryTest(t *testing.T, server *ToolServer, id int64) ExternalSettingChange {
 	t.Helper()
-	result, err := server.ExecuteTool(
-		context.Background(),
-		"apply_profile_change",
-		json.RawMessage(`{"change_reference":"`+reference+`"}`),
-		profileToolCallContext(turnID, trustedText),
-	)
-	if err != nil {
-		t.Fatalf("apply profile change: %v", err)
+	result, err := server.approveProfileProposal(context.Background(), id, initiatingDecision())
+	if err != nil || result.Status != profileProposalStatusApplied || result.SettingChangeID == nil {
+		t.Fatalf("apply profile change: %+v, %v", result, err)
 	}
-	if !strings.Contains(result.Text, "Applied the requested change") {
-		t.Fatalf("apply result = %q", result.Text)
-	}
+
 	changes, err := server.settingsChanges.list(1, 0)
 	if err != nil || len(changes) != 1 {
 		t.Fatalf("applied history = %#v, %v", changes, err)
@@ -547,7 +540,7 @@ func TestSettingChangeConcurrentRestoreCreatesOneChildAndOneWrite(t *testing.T) 
 	fake := newProfileToolFakeArr()
 	firstServer, _, _, _ := newProfileToolIntegrationServerWithStoreForService(t, fake, "radarr")
 	reference := previewX265ProfileChange(t, firstServer, "concurrent-restore-apply")
-	applied := applyProfileChangeForHistoryTest(t, firstServer, reference, "concurrent-restore-apply", "Set x265 to 25")
+	applied := applyProfileChangeForHistoryTest(t, firstServer, reference)
 	if fake.putCount() != 1 {
 		t.Fatalf("apply wrote %d times, want one", fake.putCount())
 	}
@@ -614,7 +607,7 @@ func TestSettingChangeSonarrDependencyScopeControlsRestore(t *testing.T) {
 		fake := newProfileToolFakeArr()
 		server, _, _, _ := newProfileToolIntegrationServerWithStoreForService(t, fake, "sonarr")
 		reference := previewLanguageScoreProfileChange(t, server, "sonarr", "sonarr-language-match")
-		applied := applyProfileChangeForHistoryTest(t, server, reference, "sonarr-language-match", "Set Not English to -9000")
+		applied := applyProfileChangeForHistoryTest(t, server, reference)
 		if fake.putCount() != 1 {
 			t.Fatalf("apply wrote %d times, want one", fake.putCount())
 		}
@@ -666,7 +659,7 @@ func TestSettingChangeSonarrDependencyScopeControlsRestore(t *testing.T) {
 		fake := newProfileToolFakeArr()
 		server, _, _, _ := newProfileToolIntegrationServerWithStoreForService(t, fake, "sonarr")
 		reference := previewLanguageScoreProfileChange(t, server, "sonarr", "sonarr-language-drift")
-		applied := applyProfileChangeForHistoryTest(t, server, reference, "sonarr-language-drift", "Set Not English to -9000")
+		applied := applyProfileChangeForHistoryTest(t, server, reference)
 		fake.setLanguages(`[{"id":-1,"name":"Any"},{"id":1,"name":"English (changed)"}]`)
 
 		detail, err := server.settingChangeDetail(context.Background(), applied.ID)
@@ -691,7 +684,7 @@ func TestSettingChangeSonarrDependencyScopeControlsRestore(t *testing.T) {
 		fake := newProfileToolFakeArr()
 		server, _, _, _ := newProfileToolIntegrationServerWithStoreForService(t, fake, "sonarr")
 		reference := previewX265ProfileChangeForService(t, server, "sonarr", "sonarr-non-language")
-		applied := applyProfileChangeForHistoryTest(t, server, reference, "sonarr-non-language", "Set x265 to 25")
+		applied := applyProfileChangeForHistoryTest(t, server, reference)
 		fake.setLanguages(`[{"id":-1,"name":"Any"},{"id":1,"name":"English (changed)"}]`)
 
 		detail, err := server.settingChangeDetail(context.Background(), applied.ID)

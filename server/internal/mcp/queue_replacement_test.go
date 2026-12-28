@@ -155,7 +155,9 @@ func TestMCPRemediationSuppressesUnairedReplacement(t *testing.T) {
 			deleteURI = r.URL.RequestURI()
 			_, _ = w.Write([]byte(`{}`))
 		case r.URL.Path == "/api/v3/queue":
-			_, _ = w.Write([]byte(`{"totalRecords":1,"records":[{"id":8,"seriesId":3,"episodeId":55}]}`))
+			_, _ = w.Write([]byte(`{"totalRecords":1,"records":[{"id":8,"seriesId":3,"episodeId":55,"title":"Future Episode","downloadId":"fixture"}]}`))
+		case r.URL.Path == "/api/v3/history":
+			_, _ = w.Write([]byte(`{"totalRecords":0,"records":[]}`))
 		case r.URL.Path == "/api/v3/episode":
 			future := time.Now().UTC().Add(48 * time.Hour)
 			_ = json.NewEncoder(w).Encode([]sonarr.Episode{{ID: 55, SeriesID: 3, SeasonNumber: 22, EpisodeNumber: 12, AirDateUtc: &future}})
@@ -166,7 +168,7 @@ func TestMCPRemediationSuppressesUnairedReplacement(t *testing.T) {
 	}))
 	defer srv.Close()
 	server := newDefaultInstanceToolServer(t, map[string]string{"sonarr": srv.URL})
-	_, err := server.ExecuteTool(context.Background(), "remediate_queue_item", json.RawMessage(`{"media_type":"tv","queue_id":8,"action":"blocklist_search"}`), adminCallContext())
+	_, err := previewAndApproveForTest(server, context.Background(), "remediate_queue_item", json.RawMessage(`{"media_type":"tv","queue_id":8,"action":"blocklist_search"}`), interactiveActionTestCaller())
 	mu.Lock()
 	defer mu.Unlock()
 	if err != nil || !strings.Contains(deleteURI, "skipRedownload=true") {
