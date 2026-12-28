@@ -7,6 +7,10 @@ sidebar:
 
 App catalogs package the same Cantinarr server. Their forms and update schedules differ, but the important values stay the same: HTTP port 8585 inside the container, persistent data at `/config`, and an address that your devices can reach.
 
+:::caution[Keep first setup private]
+The first person to finish setup becomes the administrator. Restrict access to yourself or a trusted network until you create that account. Wait until then to allow public or untrusted access through a reverse proxy, tunnel, or port forwarding. If a fresh install shows a sign-in screen instead of setup, stop and investigate before entering credentials or connecting services.
+:::
+
 ## Unraid
 
 1. Open **Apps** and search for **Cantinarr**.
