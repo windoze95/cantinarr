@@ -663,7 +663,11 @@ transaction: operator edits after the final read can race a write. Avoid concurr
 
 The production workflow never rebuilds or selects latest. It uses the frozen content and the
 completed beta's exact build ID. Automatic work stops on a manual hold. The workflow verifies
-mode and inactive phasing after metadata and before submitting one owned draft item. Do not
+standing App Review readiness before production edits. If it needs to create a version, it
+checks the live predecessor first and then checks the new version before any further writes.
+If the new version's review details are missing or differ, the workflow stops after creation.
+Standalone listing sync does not require production readiness inputs. Production rechecks
+readiness, mode and inactive phasing before submitting one owned draft item. Do not
 adopt or cancel another draft. `ios-submit-intent-<build-id>` precedes submission; the final
 `appstore-submission-1` records the verified submission ID, date, state, item and source.
 
@@ -682,8 +686,11 @@ missing final receipt to the owner. Verify the public storefront and device avai
    section → set contact first/last name, email, and **phone number** (Apple requires the phone;
    that's why it isn't committed to the repo — creating review details via the API without it
    fails, see fastlane#20538, so the listing sync deliberately leaves review details to the
-   console). Set standing tested instructions for the self-hosted client and reviewer demo,
-   with no account required. Confirm the exact reviewed note digest and phone are retained.
+   console). In App Review Information, set **Sign-in required** and provide both the demo
+   account name and password for the native reviewer journey. Keep the standing instructions
+   and all four contact fields populated. The release guard requires both nonblank demo
+   fields, **Parental Controls: No**, the reviewed content rights declaration, and a SHA-256
+   match for the exact UTF-8 review notes. Keep review details in App Store Connect.
 2. App Privacy (App Store Connect → the app → App Privacy): **reassess this form before the next
    submission** against Apple's current [App privacy details](https://developer.apple.com/app-store/app-privacy-details/)
    definitions. Account for optional AI prompts/context, the self-hosted server's retained data,
@@ -703,8 +710,9 @@ missing final receipt to the owner. Verify the public storefront and device avai
    the necessary permissions. **Settings > About** includes TMDB's approved logo and required
    notice; keep both with the app under [TMDB's attribution requirements](https://developer.themoviedb.org/docs/faq).
 5. App availability + price (free), and App Review notes: reviewers need a reachable Cantinarr
-   server. Test the standing demo instructions on a clean device before dispatch. Stop and
-   update the reviewed configuration if access or declarations change.
+   server. Verify the native reviewer journey on a clean device when setting it up or changing
+   the demo access or instructions. Stop and update the reviewed configuration if access or
+   declarations change.
 
 ## Google Play — remaining console forms (human, one-time)
 

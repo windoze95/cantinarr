@@ -20,6 +20,8 @@ class IOSStoreTest < Minitest::Test
   VERSION = "appStoreVersions/v"
   ITEMS = "reviewSubmissions/r/items?include=appStoreVersion"
   INFOS = "appInfos/info/appInfoLocalizations"
+  REVIEW_DETAIL = "#{VERSION}/appStoreReviewDetail"
+  LIVE_REVIEW_DETAIL = "appStoreVersions/old/appStoreReviewDetail"
   BUILD = "builds?filter[app]=6744379934&filter[preReleaseVersion.platform]=IOS&filter[preReleaseVersion.version]=2.0.0&filter[version]=600&include=app,preReleaseVersion"
   Response = Struct.new(:body)
   Failure = StoreRelease::Unsafe
@@ -107,7 +109,7 @@ class IOSStoreTest < Minitest::Test
   def setup
     @env = ENV.to_h
     ENV["IOS_CONTENT_RIGHTS"] = "USES_THIRD_PARTY_CONTENT"
-    ENV["IOS_REVIEW_NOTES_SHA256"] = Digest::SHA256.hexdigest("tested demo")
+    ENV["IOS_REVIEW_NOTES_SHA256"] = Digest::SHA256.hexdigest("Étape de test\n")
     @root = Dir.mktmpdir
     FileUtils.cp_r("#{ROOT}/metadata", @root)
     FileUtils.cp("#{ROOT}/screenshot_gallery.txt", @root)
@@ -134,8 +136,11 @@ class IOSStoreTest < Minitest::Test
     @db["#{APP}/appInfos?include=primaryCategory,secondaryCategory"] = [row("appInfos", "info", { "state" => "PREPARE_FOR_SUBMISSION" },
       "primaryCategory" => @store.ref("appCategories", "ENTERTAINMENT"), "secondaryCategory" => @store.ref("appCategories", "UTILITIES"))]
     @db["appInfos/info/ageRatingDeclaration"] = row("ageRatingDeclarations", "age", "parentalControls" => false)
-    @db["#{VERSION}/appStoreReviewDetail"] = row("appStoreReviewDetails", "details", "contactPhone" => "555", "contactEmail" => "test",
-      "contactFirstName" => "A", "contactLastName" => "B", "notes" => "tested demo", "demoAccountRequired" => false)
+    @review_detail = { "contactPhone" => "555", "contactEmail" => "test", "contactFirstName" => "A",
+      "contactLastName" => "B", "notes" => "Étape de test\n", "demoAccountRequired" => true,
+      "demoAccountName" => "synthetic-reviewer", "demoAccountPassword" => "synthetic-fixture" }
+    @db[REVIEW_DETAIL] = row("appStoreReviewDetails", "details", @review_detail)
+    @db[LIVE_REVIEW_DETAIL] = row("appStoreReviewDetails", "old-details", @review_detail.dup)
     @info = row("appInfoLocalizations", "l", @store.content[0].merge("locale" => "en-US"))
     @copy = row("appStoreVersionLocalizations", "c", @store.content[1].merge("locale" => "en-US"))
     @db[INFOS] = [@db["appInfoLocalizations/l"] = @info]
@@ -183,6 +188,104 @@ class IOSStoreTest < Minitest::Test
     assert_raises(Failure) { store.prepare("AFTER_APPROVAL") }
     assert @build["attributes"]["expired"]
     assert_empty @writes.map { |method, path,| [method, path] }
+  end
+
+  def test_reviewer_demo_required_and_valid_before_production_writes
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    plan = store.prepare("AFTER_APPROVAL")
+    assert_equal "AFTER_APPROVAL", plan["mode"]
+    assert_equal %w[appStoreVersionLocalizations/c appStoreVersionPhasedReleases appStoreVersions/v
+      reviewSubmissions reviewSubmissionItems], @writes.map { |_, path,| path }
+  end
+
+  def test_reviewer_demo_disabled_blocks_existing_version_before_gallery_and_copy
+    @review_detail["demoAccountRequired"] = false
+    @db[ordered(2)].reverse!
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    assert_stopped_without_writes { store.prepare("MANUAL") }
+  end
+
+  def test_reviewer_demo_disabled_on_live_predecessor_blocks_version_creation
+    @versions.shift
+    @db[LIVE_REVIEW_DETAIL]["attributes"]["demoAccountRequired"] = false
+    assert_stopped_without_writes { store.prepare("AFTER_APPROVAL") }
+  end
+
+  def test_reviewer_demo_invalid_on_new_target_allows_only_unavoidable_creation
+    @versions.shift
+    @review_detail["demoAccountRequired"] = false
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    assert_raises(Failure) { store.prepare("AFTER_APPROVAL") }
+    assert_equal [[:post, "appStoreVersions"]], @writes.map { |method, path,| [method, path] }
+    refute File.exist?("intent/release.json")
+  end
+
+  def test_reviewer_demo_fields_fail_closed_without_exposing_values
+    fields = {
+      "demoAccountRequired" => [nil, false, "true", 1],
+      "demoAccountName" => [nil, "", " \t\u00a0\n", 123],
+      "demoAccountPassword" => [nil, "", "\r\n\u2003", ["synthetic-value"]]
+    }
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    fields.each do |key, invalid|
+      valid = @review_detail.fetch(key)
+      invalid.each do |value|
+        value.nil? ? @review_detail.delete(key) : @review_detail[key] = value
+        error = assert_raises(Failure) { store.prepare("AFTER_APPROVAL") }
+        assert_equal "Inconsistent App Store evidence", error.message
+        assert_empty @writes
+      end
+      @review_detail[key] = valid
+    end
+  end
+
+  def test_standing_readiness_drift_blocks_existing_and_new_production_writes
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    [REVIEW_DETAIL, LIVE_REVIEW_DETAIL].each do |path|
+      @versions.delete(@version) if path == LIVE_REVIEW_DETAIL
+      detail = @db[path]["attributes"]
+      app = @db[APP]
+      age = @db["appInfos/info/ageRatingDeclaration"]["attributes"]
+      invalid_fields = %w[contactFirstName contactLastName contactPhone contactEmail].map { |key| [detail, key, " \t"] }
+      invalid_fields.concat([
+        [detail, "notes", detail["notes"].chomp], [app, "id", "other"],
+        [app["attributes"], "bundleId", "invalid.example"], [app["attributes"], "contentRightsDeclaration", "OTHER"],
+        [age, "parentalControls", true]
+      ])
+      invalid_fields.each do |record, key, invalid|
+        original = record[key]
+        record[key] = invalid
+        assert_stopped_without_writes { store.prepare("AFTER_APPROVAL") }
+        record[key] = original
+      end
+    end
+  end
+
+  def test_reviewer_demo_rechecked_after_copy_read_and_before_submission
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    @on_read = lambda do |path|
+      @review_detail["demoAccountPassword"] = " \n" if path == "appStoreVersionLocalizations/c"
+    end
+    assert_stopped_without_writes { store.prepare("AFTER_APPROVAL") }
+
+    @on_read = nil
+    @review_detail["demoAccountPassword"] = "synthetic-fixture"
+    plan = store.prepare("AFTER_APPROVAL")
+    @writes.clear
+    @review_detail.delete("demoAccountName")
+    assert_stopped_without_writes { store.submit(plan) }
+    refute File.exist?("submitted/release.json")
+  end
+
+  def test_standalone_listing_does_not_read_production_readiness
+    ENV.delete("IOS_REVIEW_NOTES_SHA256")
+    ENV.delete("IOS_CONTENT_RIGHTS")
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    @on_read = lambda do |path|
+      flunk "Listing read production readiness" if [APP, REVIEW_DETAIL, LIVE_REVIEW_DETAIL, BUILD].include?(path)
+    end
+    store(@source.except("apple_build", "build_number")).listing
+    assert_equal [[:patch, "appStoreVersionLocalizations/c"]], @writes.map { |method, path,| [method, path] }
   end
 
   def test_version_creation_with_eligible_build_and_without_build_for_listing

@@ -140,6 +140,7 @@ class StoreRelease
   def editable!(edit_info: false, attaching: nil)
     @guard.call
     yield if block_given?
+    readiness! if @production
     if @localizations
       copy_links!(edit_info: edit_info)
     elsif @gallery_locale
@@ -172,17 +173,22 @@ class StoreRelease
     end
   end
 
-  # A detached localization can still answer its direct GET. Pin the parent's
-  # current en-US links and repeat that lookup inside the mutation guard.
-  def copy_links!(edit_info: false)
+  def app_info!
     infos = all("apps/#{APP}/appInfos?include=primaryCategory,secondaryCategory")
     current = infos.reject { |r| %w[READY_FOR_DISTRIBUTION REPLACED_WITH_NEW_INFO].include?(attrs(r)["state"]) }
     row = only(current.empty? ? infos.select { |r| attrs(r)["state"] == "READY_FOR_DISTRIBUTION" } : current)
     iid = id(row, "appInfos")
     check(!@info || @info == iid)
-    check(EDIT.include?(attrs(row)["state"])) if edit_info
     @info = iid
-    info_id = locales("appInfos/#{iid}", "appInfoLocalizations").fetch("en-US")
+    row
+  end
+
+  # A detached localization can still answer its direct GET. Pin the parent's
+  # current en-US links and repeat that lookup inside the mutation guard.
+  def copy_links!(edit_info: false)
+    row = app_info!
+    check(EDIT.include?(attrs(row)["state"])) if edit_info
+    info_id = locales("appInfos/#{@info}", "appInfoLocalizations").fetch("en-US")
     copy_id = locales("appStoreVersions/#{@vid}", "appStoreVersionLocalizations").fetch("en-US")
     check(!@gallery_locale || @gallery_locale == copy_id)
     @localizations ||= [info_id, copy_id]
@@ -228,6 +234,7 @@ class StoreRelease
 
   def listing(mode = "AFTER_APPROVAL", production: false)
     check(%w[AFTER_APPROVAL MANUAL].include?(mode))
+    @production = production
     content
     rows = versions
     live = only(rows.select { |v| attrs(v)["appVersionState"] == "READY_FOR_DISTRIBUTION" })
@@ -243,6 +250,8 @@ class StoreRelease
                  "app" => ref("apps", APP)) do
         @guard.call
         reviews!
+        # The new version has no review-detail endpoint until it exists.
+        readiness!(lid) if production
         check(versions == rows)
         build! if production || @source.key?("apple_build")
       end
@@ -314,17 +323,19 @@ class StoreRelease
     check(@phase)
   end
 
-  def readiness!
+  def readiness!(version = @vid)
     app = get("apps/#{APP}")
     rights = ENV.fetch("IOS_CONTENT_RIGHTS")
     check(id(app, "apps") == APP && attrs(app)["bundleId"] == "codes.julian.cantinarr" &&
           %w[DOES_NOT_USE_THIRD_PARTY_CONTENT USES_THIRD_PARTY_CONTENT].include?(rights) &&
           attrs(app)["contentRightsDeclaration"] == rights)
+    app_info!
     check(attrs(get("appInfos/#{@info}/ageRatingDeclaration"))["parentalControls"] == false)
-    detail = attrs(get("appStoreVersions/#{@vid}/appStoreReviewDetail"))
-    check(%w[contactFirstName contactLastName contactPhone contactEmail notes].all? { |k| !detail[k].to_s.strip.empty? })
-    check(detail["demoAccountRequired"] == false &&
-          Digest::SHA256.hexdigest(detail["notes"]) == ENV.fetch("IOS_REVIEW_NOTES_SHA256"))
+    detail = get("appStoreVersions/#{version}/appStoreReviewDetail")&.fetch("attributes")
+    check(detail && detail["demoAccountRequired"] == true)
+    fields = %w[contactFirstName contactLastName contactPhone contactEmail demoAccountName demoAccountPassword notes]
+    check(fields.all? { |key| detail[key].is_a?(String) && detail[key].match?(/[^[:space:]]/) })
+    check(Digest::SHA256.hexdigest(detail["notes"]) == ENV.fetch("IOS_REVIEW_NOTES_SHA256"))
   end
 
   def item!(states)
