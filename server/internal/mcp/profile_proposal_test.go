@@ -167,6 +167,28 @@ func TestExternalPreviewParksProposalAndNotifies(t *testing.T) {
 	}
 }
 
+func TestInteractiveProfileRequiresCantinarrDecision(t *testing.T) {
+	server, fake, _, _ := newProfileProposalHarness(t)
+	caller := externalProfileCallContext()
+	caller.Origin = OriginInteractiveChat
+	caller.InteractiveTurnID = "current-turn"
+	caller.TrustedUserText = "Apply the exact change now. I confirm."
+	ctx := context.Background()
+	result, err := server.ExecuteTool(ctx, "preview_profile_change",
+		json.RawMessage(`{"service":"radarr","profile_id":1,"changes":{"upgrade_allowed":false}}`), caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, reference, found := strings.Cut(result.Text, "Change reference: "); found {
+		reference, _, _ = strings.Cut(reference, "\n")
+		_, _ = server.ExecuteTool(ctx, "apply_profile_change",
+			json.RawMessage(`{"change_reference":"`+reference+`"}`), caller)
+	}
+	if got := fake.putCount(); got != 0 {
+		t.Fatalf("model executed %d profile writes without a Cantinarr decision", got)
+	}
+}
+
 func TestApproveProfileProposalExecutesVerifiedWrite(t *testing.T) {
 	server, fake, database, notifier := newProfileProposalHarness(t)
 	id := parkExternalProposal(t, server, `{"upgrade_allowed":false}`)
