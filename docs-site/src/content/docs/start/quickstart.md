@@ -9,6 +9,10 @@ This guide uses Docker Compose. If you use Unraid or another app catalog, start 
 
 ## Before you start
 
+:::caution[Keep first setup private]
+The first person to finish setup becomes the administrator. Restrict access to yourself or a trusted network until you create that account. Wait until then to allow public or untrusted access through a reverse proxy, tunnel, or port forwarding. If a fresh install shows a sign-in screen instead of setup, stop and investigate before entering credentials or connecting services.
+:::
+
 Have a machine that can run Docker, a folder for Cantinarr's data, and the address of a working Radarr, Sonarr, Chaptarr, or Lidarr instance. You can connect services later if you want to explore discovery first.
 
 Cantinarr needs one persistent data folder and one HTTP port. Its web app is included. There is no separate database server to set up.

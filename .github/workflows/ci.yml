@@ -189,6 +189,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate mobile release notes and publishing metadata
         run: python3 -m unittest discover -s scripts/tests -p 'test_mobile_release_notes.py' -v
+      - name: Test Docker publishing and binary provenance
+        run: |
+          python3 -m unittest discover -s scripts/tests -p 'test_publishing_integrity.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_release_*.py' -v
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'

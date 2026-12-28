@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/db"
 	"github.com/windoze95/cantinarr-server/internal/instance"
 	"github.com/windoze95/cantinarr-server/internal/mediaserver"
@@ -914,18 +918,54 @@ func TestBeforeUserDeleteCommitsOnlyAfterDelete(t *testing.T) {
 	}
 	remote := e.row(alice, jf).RemoteUserID
 
-	committed, release := e.svc.BeforeUserDelete(alice)
-	defer release()
-	if e.provider.user(remote).IsDisabled {
-		t.Fatal("prepare must not touch the server (the delete can still refuse)")
-	}
-	if _, err := e.db.Exec("DELETE FROM users WHERE id = ?", alice); err != nil {
+	admin := e.user("admin")
+	svc := auth.NewService(e.db, "synthetic")
+	if _, err := e.db.Exec("UPDATE users SET role='admin' WHERE id=?", admin); err != nil {
 		t.Fatal(err)
 	}
+	if err := svc.SetPassword(admin, "testpass123"); err != nil {
+		t.Fatal(err)
+	}
+	login, err := svc.Login("admin", "testpass123", "Synthetic admin", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := auth.NewHandler(svc)
+	h.SetUserDeleteHook(e.svc.BeforeUserDelete)
+	r := chi.NewRouter()
+	r.With(svc.AuthMiddleware, auth.RequirePermission(auth.PermissionUsersManage)).
+		Delete("/api/admin/users/{userID}", h.HandleDeleteUser)
+	del := func(want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/admin/users/%d", alice), nil)
+		req.Header.Set("Authorization", "Bearer "+login.AccessToken)
+		res := httptest.NewRecorder()
+		r.ServeHTTP(res, req)
+		if res.Code != want {
+			t.Fatalf("delete = %d %s; want %d", res.Code, res.Body, want)
+		}
+	}
+	if _, err := e.db.Exec(`INSERT INTO request_log (user_id,tmdb_id,media_type,title,status) VALUES(?,1,'movie','Synthetic','pending')`, alice); err != nil {
+		t.Fatal(err)
+	}
+	del(http.StatusConflict)
+	if _, err := e.db.Exec(`UPDATE request_log SET status='requested' WHERE user_id=?`, alice); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(`CREATE TRIGGER fail_late BEFORE DELETE ON users BEGIN SELECT RAISE(ABORT,'synthetic'); END`); err != nil {
+		t.Fatal(err)
+	}
+	del(http.StatusInternalServerError)
+	if e.provider.user(remote).IsDisabled || e.row(alice, jf) == nil {
+		t.Fatal("conflict or rollback touched the managed account")
+	}
+	if _, err := e.db.Exec(`DROP TRIGGER fail_late`); err != nil {
+		t.Fatal(err)
+	}
+	del(http.StatusOK)
 	if e.row(alice, jf) != nil {
 		t.Fatal("row did not cascade with the user")
 	}
-	committed()
 	if u := e.provider.user(remote); u.ID == "" || !u.IsDisabled {
 		t.Fatalf("remote account after delete = %+v, want present and disabled", u)
 	}

@@ -5,7 +5,7 @@ name: Attach Release Binaries
 #
 # Runs on every v* tag push, and by hand to retry a release with retained CI
 # evidence: dispatch from main with the tag name as input. It extracts the
-# tag's published image and never replaces a different existing asset.
+# release's recorded image digest and never replaces a different existing asset.
 
 on:
   push:
@@ -18,11 +18,15 @@ on:
         required: true
 
 concurrency:
-  group: release-binaries-${{ inputs.tag || github.ref }}
+  group: release-binaries-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   resolve:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
@@ -32,6 +36,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve target tag and commit
         id: pick
@@ -41,7 +46,8 @@ jobs:
           set -euo pipefail
           tag="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           case "$tag" in v*) ;; *) echo "::error::'$tag' is not a v* tag"; exit 1 ;; esac
-          sha=$(git rev-parse "refs/tags/${tag}^{commit}")
+          git check-ref-format "refs/tags/$tag"
+          sha=$(git rev-parse --verify "refs/tags/${tag}^{commit}")
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
@@ -62,32 +68,28 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout tag source
+      - name: Checkout workflow policy
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
-          fetch-depth: 1
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: Resolve the published image digest
+      - name: Verify published image against archived release evidence
         id: image
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
         run: |
-          set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG#v}"
-          for _ in $(seq 1 30); do
-            if docker buildx imagetools inspect "$image" > "$RUNNER_TEMP/image.txt"; then
-              digest=$(sed -n 's/^Digest:[[:space:]]*//p' "$RUNNER_TEMP/image.txt" | head -1)
-              test -n "$digest"
-              echo "ref=ghcr.io/${GITHUB_REPOSITORY,,}@${digest}" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            sleep 20
-          done
-          echo '::error::Published image did not become available'
-          exit 1
+          python3 scripts/release_control.py binary-image --tag "$TAG" --sha "$SHA" --minutes 30
+
+      - name: Checkout exact tag source for packaging
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
 
       - name: Extract binaries and package tarballs
         env:

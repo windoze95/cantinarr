@@ -18,9 +18,9 @@ import (
 // In particular an approved dispatch may still be stored as pending while it
 // waits for a library. Missing reviewer metadata is not proof of auto-approval.
 const historyDecisionSQL = `CASE
- WHEN r.status = 'denied' AND r.approved_by IS NULL AND r.deny_reason = 'Cancelled' THEN 'cancelled'
+ WHEN r.status = 'denied' AND COALESCE(r.approved_by,r.deleted_approved_by) IS NULL AND r.deny_reason = 'Cancelled' THEN 'cancelled'
  WHEN r.status = 'denied' THEN 'denied'
- WHEN r.approved_by IS NOT NULL THEN 'approved'
+ WHEN COALESCE(r.approved_by,r.deleted_approved_by) IS NOT NULL THEN 'approved'
  WHEN r.status = 'pending' AND COALESCE(r.park_reason, '') IN ('delivery', 'author_import') THEN 'approved'
  WHEN r.status = 'pending' THEN 'pending'
  WHEN r.status IN ('requested', 'available', 'downloading', 'partial', 'unavailable') THEN 'approved'
@@ -29,6 +29,15 @@ const historyDecisionSQL = `CASE
 // Older book decisions materialized each subscriber's own history row. Only
 // active/shared dispatch rows still represent the subscribers on their owner.
 const historySharedSQL = `(r.status = 'pending' OR EXISTS (SELECT 1 FROM request_dispatch d WHERE d.request_id = r.id))`
+
+// Only the admin history uses this union. Historical subscriptions do not
+// authorize reads, retries or notifications.
+const historyPeopleSQL = `WITH history_users AS (
+ SELECT id,username FROM users UNION ALL SELECT id,username || ' (deleted)' FROM deleted_users
+), history_waiters AS (
+ SELECT request_id,user_id,book_format FROM book_request_waiters
+ UNION ALL SELECT request_id,user_id,book_format FROM deleted_book_request_waiters
+) `
 
 type HistoryRequester struct {
 	UserID     int64  `json:"user_id"`
@@ -154,15 +163,17 @@ func (s *Service) adminHistory(ctx context.Context, f adminHistoryFilter) (*Admi
 		where, args = append(where, "("+historyDecisionSQL+") = ?"), append(args, f.Decision)
 	}
 	if f.UserID > 0 {
-		where = append(where, `(r.user_id = ? OR (r.media_type = 'book' AND `+historySharedSQL+` AND EXISTS (SELECT 1 FROM book_request_waiters bw WHERE bw.request_id = r.id AND bw.user_id = ?)))`)
+		where = append(where, `(COALESCE(r.user_id,r.deleted_user_id) = ? OR (r.media_type = 'book' AND `+historySharedSQL+` AND EXISTS (SELECT 1 FROM history_waiters bw WHERE bw.request_id = r.id AND bw.user_id = ?)))`)
 		args = append(args, f.UserID, f.UserID)
 	}
 	args = append(args, f.Limit+1)
-	rows, err := tx.QueryContext(ctx, `SELECT r.id, r.tmdb_id, COALESCE(r.foreign_id, ''), COALESCE(r.catalog_provider, ''), r.media_type, r.title,
+	rows, err := tx.QueryContext(ctx, historyPeopleSQL+`SELECT r.id, r.tmdb_id, COALESCE(r.foreign_id, ''), COALESCE(r.catalog_provider, ''), r.media_type, r.title,
  COALESCE(r.instance_id, ''), COALESCE(i.name, ''), COALESCE(r.season_scope, ''), COALESCE(r.book_format, ''),
  `+historyDecisionSQL+`, COALESCE(a.username, ''), r.decided_at, COALESCE(r.deny_reason, ''), r.requested_at,
- COALESCE(r.user_id, 0), COALESCE(u.username, '')
- FROM request_log r LEFT JOIN users u ON u.id = r.user_id LEFT JOIN users a ON a.id = r.approved_by
+ COALESCE(u.id, 0), COALESCE(u.username, ''), COALESCE(w.book_format,r.book_format,'')
+ FROM request_log r LEFT JOIN history_users u ON u.id = COALESCE(r.user_id,r.deleted_user_id)
+ LEFT JOIN history_users a ON a.id = COALESCE(r.approved_by,r.deleted_approved_by)
+ LEFT JOIN history_waiters w ON w.request_id=r.id AND w.user_id=u.id AND r.media_type='book' AND `+historySharedSQL+`
  LEFT JOIN service_instances i ON i.id = r.instance_id
  WHERE `+strings.Join(where, " AND ")+` ORDER BY r.id DESC LIMIT ?`, args...)
 	if err != nil {
@@ -175,14 +186,13 @@ func (s *Service) adminHistory(ctx context.Context, f adminHistoryFilter) (*Admi
 		var decided sql.NullTime
 		if err = rows.Scan(&item.ID, &item.TmdbID, &item.ForeignID, &item.CatalogProvider, &item.MediaType, &item.Title, &item.InstanceID, &item.InstanceName,
 			&item.SeasonScope, &item.BookFormat, &item.Decision, &item.DecidedBy, &decided, &item.DenyReason, &item.RequestedAt,
-			&requester.UserID, &requester.Username); err != nil {
+			&requester.UserID, &requester.Username, &requester.BookFormat); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		if decided.Valid {
 			item.DecidedAt = &decided.Time
 		}
-		requester.BookFormat = item.BookFormat
 		item.Requesters = []HistoryRequester{requester}
 		page.Requests = append(page.Requests, item)
 	}
@@ -213,9 +223,9 @@ func (s *Service) adminHistory(ctx context.Context, f adminHistoryFilter) (*Admi
 		if item.MediaType != "book" {
 			continue
 		}
-		subscribers, err := tx.QueryContext(ctx, `SELECT bw.user_id, COALESCE(u.username, ''), bw.book_format
- FROM book_request_waiters bw JOIN request_log r ON r.id = bw.request_id LEFT JOIN users u ON u.id = bw.user_id
- WHERE r.id = ? AND bw.user_id != COALESCE(r.user_id, 0) AND `+historySharedSQL+` ORDER BY bw.user_id`, item.ID)
+		subscribers, err := tx.QueryContext(ctx, historyPeopleSQL+`SELECT bw.user_id, COALESCE(u.username, ''), bw.book_format
+ FROM history_waiters bw JOIN request_log r ON r.id = bw.request_id LEFT JOIN history_users u ON u.id = bw.user_id
+ WHERE r.id = ? AND bw.user_id != COALESCE(r.user_id, r.deleted_user_id, 0) AND `+historySharedSQL+` ORDER BY bw.user_id`, item.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -237,8 +247,8 @@ func (s *Service) adminHistory(ctx context.Context, f adminHistoryFilter) (*Admi
 	}
 	// Options describe the whole saved history, so filtering/paging never makes
 	// the chosen requester disappear from the filter control.
-	users, err := tx.QueryContext(ctx, `SELECT u.id, u.username FROM users u WHERE u.id IN (
- SELECT user_id FROM request_log UNION SELECT bw.user_id FROM book_request_waiters bw
+	users, err := tx.QueryContext(ctx, historyPeopleSQL+`SELECT u.id, u.username FROM history_users u WHERE u.id IN (
+ SELECT COALESCE(user_id,deleted_user_id) FROM request_log UNION SELECT bw.user_id FROM history_waiters bw
  JOIN request_log r ON r.id = bw.request_id WHERE r.media_type = 'book' AND `+historySharedSQL+`)
  ORDER BY lower(u.username), u.id`)
 	if err != nil {

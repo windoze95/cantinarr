@@ -79,6 +79,8 @@ Device activity timestamps update at most once per minute during normal use. Rev
 
 Before deleting a user or removing external access, review the app's confirmation and the effect on the associated media-server account. Revoking a media-server grant can disable an account or remove a Plex share without deleting the external account itself.
 
+Removing a user keeps their name marked as deleted in request and issue history. If removal is blocked, follow the message to review the outstanding request, TV follow, tag, or issue activity, then try again. For a shared book, check which readers still need the delivery before closing the request. Active approval rules created or rearmed by the removed administrator pause. Review the rule before rearming it in Issues.
+
 ## Check as the intended user
 
 Use the recipient's actual account to verify the visible tabs, selected libraries, and ability to open media. An administrator's view is broader and does not prove a regular user has the right access.

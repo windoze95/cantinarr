@@ -7,6 +7,10 @@ sidebar:
 
 The official image is `ghcr.io/windoze95/cantinarr`. Stable and development images support AMD64 and ARM64. The web app and helper runtimes are included in the image.
 
+:::caution[Keep first setup private]
+The first person to finish setup becomes the administrator. Restrict access to yourself or a trusted network until you create that account. Wait until then to allow public or untrusted access through a reverse proxy, tunnel, or port forwarding. If a fresh install shows a sign-in screen instead of setup, stop and investigate before entering credentials or connecting services.
+:::
+
 ## Docker Compose
 
 Create a folder for your deployment and save the following as `compose.yaml`:

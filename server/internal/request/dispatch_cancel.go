@@ -20,7 +20,7 @@ func (s *Service) cancelDelivery(userID, id int64, r *resolvedRequest, admin boo
 	}
 	admin = role == "admin"
 	var status, provider, sourceID string
-	if err = tx.QueryRow(`SELECT user_id,COALESCE(book_format,''),status,COALESCE(catalog_provider,''),COALESCE(catalog_id,'') FROM request_log WHERE id=?`, id).Scan(&r.userID, &r.bookFormat, &status, &provider, &sourceID); err != nil {
+	if err = tx.QueryRow(`SELECT COALESCE(user_id,0),COALESCE(book_format,''),status,COALESCE(catalog_provider,''),COALESCE(catalog_id,'') FROM request_log WHERE id=?`, id).Scan(&r.userID, &r.bookFormat, &status, &provider, &sourceID); err != nil {
 		return nil, err
 	}
 	var total, processing, active int
