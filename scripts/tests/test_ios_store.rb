@@ -1,0 +1,385 @@
+require "minitest/autorun"
+require "tmpdir"
+require "fileutils"
+require_relative "../../app/ios/fastlane/store_release"
+
+# Only the presigned byte PUT bypasses the injected Spaceship JSON boundary.
+module Spaceship
+  class ConnectAPI
+    module FileUploader
+      class << self
+        attr_accessor :client
+      end
+    end
+  end
+end
+
+class IOSStoreTest < Minitest::Test
+  ROOT = File.expand_path("../../app/ios/fastlane", __dir__)
+  APP = "apps/6744379934"
+  VERSION = "appStoreVersions/v"
+  ITEMS = "reviewSubmissions/r/items?include=appStoreVersion"
+  INFOS = "appInfos/info/appInfoLocalizations"
+  BUILD = "builds?filter[app]=6744379934&filter[preReleaseVersion.platform]=IOS&filter[preReleaseVersion.version]=2.0.0&filter[version]=600&include=app,preReleaseVersion"
+  Response = Struct.new(:body)
+  Failure = StoreRelease::Unsafe
+
+  # Serialize the exact payload at the Spaceship boundary and apply its effects.
+  def get(url)
+    path = url.sub(%r{\A(?:https://api.appstoreconnect.apple.com/)?v1/}, "")
+    @on_read&.call(path)
+    data = @db.fetch(path)
+    body = { "data" => data }
+    body["meta"] = { "paging" => { "total" => data.size } } if data.is_a?(Array)
+    Response.new(JSON.parse(JSON.generate(@pages.fetch(path, body))))
+  end
+
+  %i[patch post delete].each do |method|
+    define_method(method) do |url, body = nil|
+      path = url.delete_prefix("v1/")
+      data = JSON.parse(JSON.generate(body))&.fetch("data")
+      @writes << [method, path, data]
+      result = apply(method, path, data)
+      Response.new({ "data" => result })
+    end
+  end
+
+  def apply(method, path, data)
+    case path
+    when "appStoreVersions"
+      @versions << @version
+      @version
+    when "reviewSubmissions"
+      @review = data.merge("id" => "r")
+      @review["attributes"]["state"] = "READY_FOR_REVIEW"
+      @reviews << @review
+      @db["reviewSubmissions/r?include=app"] = @review
+    when "reviewSubmissionItems"
+      @review["relationships"]["appStoreVersionForReview"] = data["relationships"]["appStoreVersion"]
+      @item = data.merge("id" => "i", "attributes" => { "state" => "READY_FOR_REVIEW" })
+      @db[ITEMS] << @item
+      @item
+    when "reviewSubmissions/r"
+      raise unless data.fetch("attributes") == { "submitted" => true }
+      @review["attributes"].merge!("state" => "WAITING_FOR_REVIEW", "submittedDate" => Time.now.utc.iso8601)
+      raise IOError if @lost
+      @review
+    when "appStoreVersionPhasedReleases"
+      @db[@phase] = @store.ref(path, "phase")
+      @db["#{VERSION}/appStoreVersionPhasedRelease"] = data.merge("id" => "phase")
+    when "appStoreVersionReleaseRequests"
+      raise IOError if @lost
+      data
+    when /relationships\/appScreenshots/
+      @db[path] = data
+      nil
+    when "appScreenshots"
+      raise IOError if @failed_upload
+      raise "Unexpected upload" unless @missing
+      op = { "method" => "PUT", "url" => "https://upload.invalid/test", "requestHeaders" => [],
+             "offset" => 0, "length" => data["attributes"]["fileSize"] }
+      data.merge("id" => "replacement", "attributes" => data["attributes"].merge("uploadOperations" => [op]))
+    when "appScreenshots/replacement"
+      raise unless data.fetch("attributes") == { "uploaded" => true, "sourceFileChecksum" => Digest::MD5.hexdigest(@bytes) }
+      @committed_at = @elapsed
+      @missing
+    else
+      raise unless method == :patch
+      if data["relationships"]
+        @db[@attachment] = data["relationships"].fetch("build").fetch("data")
+      else
+        if path.include?("Localizations/")
+          @version["attributes"]["releaseType"] = "AFTER_APPROVAL" if @simulate_reset
+          @db[@phase] = nil
+        end
+        @db.fetch(path)["attributes"].merge!(data.fetch("attributes"))
+      end
+      @db[path]
+    end
+  end
+
+  def row(type, id, attributes = {}, links = {})
+    @store.ref(type, id).merge("attributes" => attributes, "relationships" => links.transform_values { |v| { "data" => v } })
+  end
+
+  def setup
+    @env = ENV.to_h
+    ENV["IOS_CONTENT_RIGHTS"] = "USES_THIRD_PARTY_CONTENT"
+    ENV["IOS_REVIEW_NOTES_SHA256"] = Digest::SHA256.hexdigest("tested demo")
+    @root = Dir.mktmpdir
+    FileUtils.cp_r("#{ROOT}/metadata", @root)
+    FileUtils.cp("#{ROOT}/screenshot_gallery.txt", @root)
+    FileUtils.ln_s("#{ROOT}/screenshots", @root)
+    @notes = "#{@root}/metadata/en-US/release_notes.txt"
+    File.write(@notes, "Cantinarr 2.0.0\n\nNew copy")
+    @source = { "version" => "2.0.0", "build_number" => "600", "channel" => "candidate", "apple_build" => "b",
+                "upload_start" => "2026-01-01T00:00:00Z", "upload_end" => "2026-01-01T00:01:00Z" }
+    @cwd = Dir.pwd
+    Dir.chdir(@root)
+    @writes, @pages, @elapsed = [], {}, 0
+    @store = store
+    @db = {}
+    @app = @store.ref("apps", "6744379934")
+    @version = row("appStoreVersions", "v", { "platform" => "IOS", "versionString" => "2.0.0",
+      "reviewType" => "APP_STORE", "appVersionState" => "PREPARE_FOR_SUBMISSION", "releaseType" => "AFTER_APPROVAL",
+      "copyright" => @store.content[2], "usesIdfa" => false }, "app" => @app)
+    @db[VERSION] = @db["#{VERSION}?include=app"] = @version
+    @versions = @db["#{APP}/appStoreVersions?filter[platform]=IOS"] = [@version,
+      row("appStoreVersions", "old", "platform" => "IOS", "versionString" => "1.9.0", "appVersionState" => "READY_FOR_DISTRIBUTION")]
+    @reviews = @db["#{APP}/reviewSubmissions?filter[platform]=IOS&include=appStoreVersionForReview"] = []
+    @db[ITEMS] = []
+    @db[APP] = row("apps", "6744379934", "bundleId" => "codes.julian.cantinarr", "contentRightsDeclaration" => ENV["IOS_CONTENT_RIGHTS"])
+    @db["#{APP}/appInfos?include=primaryCategory,secondaryCategory"] = [row("appInfos", "info", { "state" => "PREPARE_FOR_SUBMISSION" },
+      "primaryCategory" => @store.ref("appCategories", "ENTERTAINMENT"), "secondaryCategory" => @store.ref("appCategories", "UTILITIES"))]
+    @db["appInfos/info/ageRatingDeclaration"] = row("ageRatingDeclarations", "age", "parentalControls" => false)
+    @db["#{VERSION}/appStoreReviewDetail"] = row("appStoreReviewDetails", "details", "contactPhone" => "555", "contactEmail" => "test",
+      "contactFirstName" => "A", "contactLastName" => "B", "notes" => "tested demo", "demoAccountRequired" => false)
+    @info = row("appInfoLocalizations", "l", @store.content[0].merge("locale" => "en-US"))
+    @copy = row("appStoreVersionLocalizations", "c", @store.content[1].merge("locale" => "en-US"))
+    @db[INFOS] = [@db["appInfoLocalizations/l"] = @info]
+    @db["#{VERSION}/appStoreVersionLocalizations"] = [@db["appStoreVersionLocalizations/c"] = @copy]
+    @db["appStoreVersions/old/appStoreVersionLocalizations"] = [@db["appStoreVersionLocalizations/old"] =
+      row("appStoreVersionLocalizations", "old", "locale" => "en-US", "whatsNew" => "Old copy")]
+    @attachment = "#{VERSION}/relationships/build"
+    @phase = "#{VERSION}/relationships/appStoreVersionPhasedRelease"
+    @db[@phase] = @db[@attachment] = nil
+    @build = row("builds", "b", "version" => "600", "uploadedDate" => @source["upload_start"], "expired" => false,
+                 "expirationDate" => "2099-01-01T00:00:00Z", "usesNonExemptEncryption" => false,
+                 "processingState" => "VALID", "buildAudienceType" => "APP_STORE_ELIGIBLE")
+    @db[BUILD] = [@build]
+    @db["builds/b/preReleaseVersion"] = row("preReleaseVersions", "t", "version" => "2.0.0", "platform" => "IOS")
+    @build["relationships"] = { "app" => { "data" => @app }, "preReleaseVersion" => { "data" => @store.ref("preReleaseVersions", "t") } }
+    @sets = "appStoreVersionLocalizations/c/appScreenshotSets"
+    @db[@sets] = @store.originals.each_with_index.map do |(display, shots), i|
+      list = shots.map do |asset|
+        row("appScreenshots", asset["fileName"], asset.merge("imageAsset" => asset.slice("width", "height"),
+          "assetDeliveryState" => { "state" => "COMPLETE" }))
+      end
+      @db[ordered(i)] = list.map { |r| r.slice("type", "id") }
+      @db[direct(i)] = list.reverse
+      row("appScreenshotSets", "s#{i}", "screenshotDisplayType" => display)
+    end
+    @db["appStoreVersionLocalizations/old/appScreenshotSets"] = @db[@sets]
+  end
+
+  def direct(i) = "appScreenshotSets/s#{i}/appScreenshots"
+  def ordered(i) = "appScreenshotSets/s#{i}/relationships/appScreenshots"
+  def store(source = @source) = StoreRelease.new(self, source, @root, -> {}, pause: ->(n) { @elapsed += n })
+
+  def teardown
+    Spaceship::ConnectAPI::FileUploader.client = nil
+    ENV.replace(@env)
+    Dir.chdir(@cwd)
+    FileUtils.remove_entry(@root)
+  end
+
+  def test_both_callers_stop_on_intervening_hold_even_if_a_patch_would_reset_it
+    @simulate_reset = true
+    [false, true].product([false, true]).each do |production, changed|
+      @version["attributes"]["releaseType"] = "AFTER_APPROVAL"
+      @copy["attributes"]["whatsNew"] = changed ? "Old copy" : @store.content[1]["whatsNew"]
+      @on_read = ->(p) { @version["attributes"]["releaseType"] = "MANUAL" if p == INFOS }
+      assert_raises(Failure) { production ? store.prepare("AFTER_APPROVAL") : store(@source.except("apple_build")).listing }
+      assert_empty @writes
+    end
+  end
+
+  def test_both_callers_change_copy_and_recheck_phase
+    @db[@phase] = @store.ref("appStoreVersionPhasedReleases", "before")
+    @db["#{VERSION}/appStoreVersionPhasedRelease"] = row("appStoreVersionPhasedReleases", "before", "phasedReleaseState" => "INACTIVE")
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    store(@source.except("apple_build")).listing
+    assert_equal "Cantinarr 2.0.0\n\nNew copy", @copy["attributes"]["whatsNew"]
+    assert_equal ["appStoreVersionLocalizations/c", "appStoreVersionPhasedReleases"], @writes.map { |r| r[1] }
+    @writes.clear
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    plan = store.prepare("AFTER_APPROVAL")
+    assert_equal "phase", plan["phase"]
+    assert_equal "AFTER_APPROVAL", plan["mode"]
+    assert_equal 1, @writes.count { |r| r[1] == "appStoreVersionPhasedReleases" }
+    @db[@phase] = nil
+    assert_raises(StandardError) { store.submit(plan) }
+    refute @writes.any? { |r| r[1] == "reviewSubmissions/r" }
+  end
+
+  def test_submission_reconciles_lost_response_and_status_never_writes
+    plan = store.prepare("AFTER_APPROVAL")
+    @lost = true
+    receipt = store.submit(plan)
+    assert_equal "WAITING_FOR_REVIEW", receipt["state"]
+    assert_equal receipt, store.submit(plan)
+    assert_equal 1, @writes.count { |r| r[1] == "reviewSubmissions/r" }
+    @writes.clear
+    assert_equal receipt["submittedDate"], store.status(receipt)["submittedDate"]
+    assert_raises(Failure) { store.coordinate(receipt) }
+    assert_empty @writes
+  end
+
+  def approved
+    receipt = store.submit(store.prepare("MANUAL"))
+    @version["attributes"]["appVersionState"] = "PENDING_DEVELOPER_RELEASE"
+    @review["attributes"]["state"] = "COMPLETE"
+    @item["attributes"]["state"] = "APPROVED"
+    @writes.clear
+    receipt
+  end
+
+  def test_coordinated_exact_release_and_lost_response
+    plan = store.coordinate(approved)
+    @lost = true
+    assert_raises(IOError) { store.release(plan) }
+    assert_equal [[:post, "appStoreVersionReleaseRequests", { "type" => "appStoreVersionReleaseRequests",
+      "relationships" => { "appStoreVersion" => { "data" => @store.ref("appStoreVersions", "v") } } }]], @writes
+  end
+
+  def test_both_coordinated_boundaries_require_current_eligibility_and_identity
+    receipt = approved
+    intent = store.coordinate(receipt)
+    [[@build["attributes"], "expired", true], [@build["attributes"], "expirationDate", "2020-01-01T00:00:00Z"],
+     [@build["attributes"], "processingState", "INVALID"], [@build["attributes"], "buildAudienceType", "INTERNAL_ONLY"],
+     [@build, "id", "other"], [@db[@attachment], "id", "other"], [@version, "id", "other"],
+     [@review, "id", "other"], [@item, "id", "other"], [@db[@phase], "id", "other"],
+     [@review["attributes"], "submittedDate", "2020-01-01T00:00:00Z"],
+     [@copy["attributes"], "whatsNew", "Different notes"]].each do |obj, key, value|
+      old = obj[key]
+      @on_read = ->(path) { obj[key] = value if path == INFOS }
+      assert_raises(StandardError, key) { store.coordinate(receipt) }
+      obj[key] = old
+      assert_raises(StandardError, key) { store.release(intent) }
+      obj[key] = old
+      assert_empty @writes
+    end
+  end
+
+  def test_foreign_empty_draft_or_replacement_approval_never_adopted
+    @reviews << row("reviewSubmissions", "foreign", "platform" => "IOS", "state" => "READY_FOR_REVIEW")
+    assert_raises(Failure) { store.prepare("AFTER_APPROVAL") }
+    assert_empty @writes
+    @reviews.clear
+    plan = store.prepare("MANUAL")
+    @writes.clear
+    @reviews.replace([row("reviewSubmissions", "foreign", { "platform" => "IOS", "state" => "COMPLETE" },
+                          "appStoreVersionForReview" => @store.ref("appStoreVersions", "v"))])
+    @copy["attributes"]["whatsNew"] = "Different approved copy"
+    assert_raises(Failure) { store.submit(plan) }
+    assert_empty @writes
+  end
+
+  def test_gallery_noop_complete_pages_and_duplicate_or_incomplete_evidence
+    rows = @db[@sets]
+    next_url = "https://api.appstoreconnect.apple.com/v1/#{@sets}?cursor=2"
+    @pages[@sets] = { "data" => rows.take(1), "links" => { "next" => next_url }, "meta" => { "paging" => { "total" => 3 } } }
+    @db["#{@sets}?cursor=2"] = []
+    @pages["#{@sets}?cursor=2"] = { "data" => rows.drop(1), "meta" => { "paging" => { "total" => 3 } } }
+    store.listing
+    @pages["#{@sets}?cursor=2"]["meta"]["paging"]["total"] = 4
+    assert_raises(Failure) { store.listing }
+    @pages.clear
+    @db[ordered(1)].first["id"] = @db[direct(1)].last["id"] = @db[ordered(0)].first["id"]
+    assert_raises(Failure) { store.listing }
+    assert_raises(Failure) { store.prepare("MANUAL") }
+    assert_empty @writes
+  end
+
+  def test_complete_order_lag_then_persistent_drift
+    @db[ordered(1)].rotate!
+    @on_read = ->(path) { @db[path].sort_by! { |r| r["id"] } if path == ordered(1) && @elapsed >= 83 }
+    store.listing
+    assert_operator @elapsed, :>, 83
+    assert_empty @writes
+    @on_read = nil
+    @db[ordered(2)].reverse!
+    store.listing
+    assert_equal [ordered(2)], @writes.map { |r| r[1] }
+  end
+
+  def test_partial_failure_and_unknown_processing_do_not_cause_bulk_retry
+    @db[ordered(2)].pop
+    @db[direct(2)].shift
+    @failed_upload = true
+    assert_raises(IOError) { store.listing }
+    assert_equal ["appScreenshots"], @writes.map { |r| r[1] }
+    @db[direct(0)].first["attributes"]["assetDeliveryState"]["state"] = "PROCESSING"
+    assert_raises(Failure) { store.listing }
+    assert_equal 1, @writes.size
+  end
+
+  def put(url, bytes, headers)
+    assert_equal "https://upload.invalid/test", url
+    assert_empty headers
+    @bytes = bytes
+    Struct.new(:status).new(200)
+  end
+
+  def test_targeted_repair_waits_for_post_upload_lag_without_resending
+    Spaceship::ConnectAPI::FileUploader.client = self
+    @missing = @db[direct(2)].shift.merge("id" => "replacement")
+    @db[ordered(2)].pop
+    @on_read = lambda do |path|
+      next unless @committed_at && path == ordered(2) && @elapsed - @committed_at >= 83 && @db[path].size == 1
+      @db[path] << @missing.slice("type", "id")
+      @db[direct(2)] << @missing
+    end
+    store.listing
+    assert_equal ["appScreenshots", "appScreenshots/replacement"], @writes.map { |r| r[1] }
+    assert_operator @elapsed - @committed_at, :>=, 83
+  end
+
+  def test_eligibility_is_checked_again_at_the_last_build_read
+    receipt = approved
+    intent = store.coordinate(receipt)
+    @on_read = ->(path) { @build["attributes"]["expired"] = true if path == BUILD }
+    assert_raises(Failure) { store.release(intent) }
+    assert_empty @writes
+  end
+
+  def test_paused_phase_and_missing_or_invalid_build_stop_before_edits
+    [nil, "", "0", "-1", "latest", "42\n43"].each do |number|
+      assert_raises(StandardError) { store(@source.merge("build_number" => number)).prepare("AFTER_APPROVAL") }
+    end
+    @db[@phase] = @store.ref("appStoreVersionPhasedReleases", "before")
+    @db["#{VERSION}/appStoreVersionPhasedRelease"] = row("appStoreVersionPhasedReleases", "before", "phasedReleaseState" => "PAUSED")
+    assert_raises(Failure) { store.prepare("MANUAL") }
+    assert_empty @writes
+  end
+
+  def test_frozen_notes_and_gallery_checks
+    ["", "Cantinarr 2.0.0\n", "Cantinarr 1.9.0\nOther", "Cantinarr 2.0.0\nOld    copy"].each do |notes|
+      File.write(@notes, notes)
+      assert_raises(Failure) { store.listing }
+    end
+    File.write(@notes, "Cantinarr 2.0.0\nNew")
+    path = "#{@root}/screenshot_gallery.txt"
+    File.write(path, File.read(path).sub(/ [a-f0-9]{64}/, " invalid"))
+    assert_raises(Failure) { store.listing }
+    File.delete(@notes)
+    assert_raises(Errno::ENOENT) { store.listing }
+    assert_empty @writes
+  end
+
+  def test_independent_readback_rejects_drift_and_bad_declarations
+    plan = store.prepare("AFTER_APPROVAL")
+    @writes.clear
+    shot = @db[direct(2)].first["attributes"]
+    [[shot, "fileSize", 42], [shot, "sourceFileChecksum", nil], [shot["imageAsset"], "width", 2],
+     [shot, "fileName", "other"], [@db["appInfos/info/ageRatingDeclaration"]["attributes"], "parentalControls", true],
+     [@db["#{VERSION}/appStoreReviewDetail"]["attributes"], "notes", "stale"],
+     [@version["attributes"], "releaseType", "MANUAL"], [@version["attributes"], "usesIdfa", true]].each do |row, key, value|
+      old = row[key]
+      row[key] = value
+      assert_raises(Failure, key) { store.submit(plan) }
+      row[key] = old
+    end
+    assert_empty @writes
+  end
+
+  def test_unexpected_inherited_set_stops_before_create
+    @versions.shift
+    @db[@sets] << row("appScreenshotSets", "foreign", "screenshotDisplayType" => "APP_IPHONE_65")
+    assert_raises(Failure) { store.listing }
+    assert_empty @writes
+    @db[@sets].pop
+    store.listing
+    assert_equal ["appStoreVersions"], @writes.map { |r| r[1] }
+  end
+end

@@ -1,14 +1,18 @@
 name: Submit App Store Release
-
 on:
   workflow_dispatch:
     inputs:
       build_run:
-        description: 'Successful ios candidate workflow run ID (dispatch from main)'
+        description: Successful candidate upload run ID with completed beta
         required: true
         type: string
+      mode:
+        description: Automatic after approval or explicitly coordinated manual release
+        type: choice
+        options: [AFTER_APPROVAL, MANUAL]
+        default: AFTER_APPROVAL
       confirm:
-        description: 'Type "submit" to release this exact tested build'
+        description: 'Type submit to confirm tested candidate, privacy, rights, export, no IDFA, Parental Controls No and working reviewer demo'
         required: true
         type: string
 
@@ -22,62 +26,59 @@ concurrency:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
     runs-on: ubuntu-latest
+    environment: appstore-publishing
+    env:
+      IOS_READY: ${{ vars.IOS_PUBLISHING_READY }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - name: Validate release selection
-        id: build
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUILD_RUN: ${{ inputs.build_run }}
-          CONFIRM: ${{ inputs.confirm }}
-        run: |
-          test "$GITHUB_REF" = refs/heads/main
-          test "$CONFIRM" = submit
-          python3 scripts/release_control.py select --platform ios --run-id "$BUILD_RUN"
-
-      - name: Verify CI and frozen candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUILD_SHA: ${{ steps.build.outputs.sha }}
-        run: |
-          python3 scripts/release_control.py ci --sha "$BUILD_SHA"
-          SOURCE_JSON="$(cat release.json)" python3 scripts/release_control.py current
-
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
-
-      - name: Checkout the selected candidate's store listing
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.build.outputs.sha }}
-          path: .release-source
-          persist-credentials: false
-
-      - name: Submit the tested build for review with manual release
+      - run: gem install fastlane --version 2.241.2 --no-document
+      - name: Verify current candidate and completed TestFlight evidence
+        id: selected
+        env:
+          BUILD_RUN: ${{ inputs.build_run }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          test "$CONFIRM" = submit
+          python3 scripts/ios_evidence.py production
+      - name: Prepare frozen listing and owned draft
         working-directory: app/ios
         env:
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_API_KEY_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_B64 }}
-          APP_VERSION: ${{ steps.build.outputs.version }}
-          APP_STORE_PRODUCTION_SUBMISSION: 'true'
-          APP_BUILD_NUMBER: ${{ steps.build.outputs.build_number }}
-          APP_STORE_METADATA_PATH: ${{ github.workspace }}/.release-source/app/ios/fastlane/metadata
-          APP_STORE_SCREENSHOTS_PATH: ${{ github.workspace }}/.release-source/app/ios/fastlane/screenshots
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gem install fastlane --version 2.241.2 --no-document
-          SOURCE_JSON="$(cat ../../release.json)"
-          export SOURCE_JSON
-          python3 ../../scripts/release_control.py current
-          fastlane metadata
-          python3 ../../scripts/release_control.py current
-          fastlane release
-
-      - uses: actions/upload-artifact@v4
+          ASC_KEY_ID: ${{ secrets.IOS_PUBLISH_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_PUBLISH_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.IOS_PUBLISH_KEY_B64 }}
+          IOS_CONTENT_RIGHTS: ${{ vars.IOS_CONTENT_RIGHTS }}
+          IOS_REVIEW_NOTES_SHA256: ${{ vars.IOS_REVIEW_NOTES_SHA256 }}
+          MODE: ${{ inputs.mode }}
+        run: fastlane prepare_review
+      - name: Persist submission intent
+        uses: actions/upload-artifact@v4
         with:
-          name: appstore-submission-${{ github.run_attempt }}
-          path: release.json
+          name: ios-submit-intent-${{ steps.selected.outputs.apple_build }}
+          path: intent/release.json
           retention-days: 90
+          if-no-files-found: error
+      - name: Submit exact owned review
+        working-directory: app/ios
+        env:
+          ASC_KEY_ID: ${{ secrets.IOS_PUBLISH_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_PUBLISH_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.IOS_PUBLISH_KEY_B64 }}
+          IOS_CONTENT_RIGHTS: ${{ vars.IOS_CONTENT_RIGHTS }}
+          IOS_REVIEW_NOTES_SHA256: ${{ vars.IOS_REVIEW_NOTES_SHA256 }}
+        run: fastlane release
+      - name: Record submission
+        uses: actions/upload-artifact@v4
+        with:
+          name: appstore-submission-1
+          path: submitted/release.json
+          retention-days: 90
+          if-no-files-found: error

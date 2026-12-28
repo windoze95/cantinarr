@@ -75,7 +75,7 @@ Before each upload, the workflow checks the
 branch head and ownership again. TestFlight checks again after Apple processing, immediately
 before its external review submission and group assignment. An obsolete queued build cannot overwrite a newer source.
 If a freeze starts after a main mobile run begins, its remaining publishing steps are skipped
-with a notice and a workflow summary instead of failing the run. A skipped upload creates no
+at the upload gate. A late freeze blocks completion evidence too. A skipped upload creates no
 uploaded-build receipt and cannot start TestFlight distribution. Source changes, invalid release
 ownership, and unreadable ownership state still fail the publishing check.
 After deleting the release branch, main publishing resumes on its next relevant push or manual
@@ -158,9 +158,10 @@ gh workflow run docker.yml --ref release/X.Y.Z
 After server verification, manually dispatch the matching mobile builds and listings:
 
 ```bash
-gh workflow run testflight.yml --ref release/X.Y.Z
+gh workflow run testflight.yml --ref main -f candidate=release/X.Y.Z
 gh workflow run playstore.yml --ref release/X.Y.Z
-gh workflow run storelisting.yml --ref release/X.Y.Z -f platform=both
+gh workflow run storelisting.yml --ref main -f platform=ios -f ios_candidate=release/X.Y.Z
+gh workflow run storelisting.yml --ref release/X.Y.Z -f platform=android
 ```
 
 Run only the components being released. Candidate Android builds always go to both public testing
@@ -172,7 +173,7 @@ workflow still verifies exact-source CI and current branch ownership before publ
 
 ### 2. Test and record the exact combination
 
-Wait for **successful workflow completion and actual tester availability**. App Store/Play
+Wait for **successful workflow completion and actual tester availability**, including the separate **Complete TestFlight** run. App Store/Play
 processing or review can outlast an upload. Install the candidate image by digest on a test
 server, install the recorded mobile builds on real devices, and run the applicable
 [release and upgrade cases](testing/catalog/baseline-operations-release.md). Verify old app ↔ new
@@ -203,10 +204,10 @@ Then release the selected apps and promote that same candidate's server digest. 
 and propagation can delay availability; verify actual installs before announcing completion.
 
 From main, dispatch **Submit App Store Release** (`appstore-release.yml`) with the successful iOS
-candidate `build_run` and `confirm=submit`. It syncs listing content from that candidate SHA and
-submits its exact version/build with **manual release** and phased rollout enabled. It never
-selects the newest TestFlight build. Wait for Apple's approval and then release it in App Store
-Connect at the chosen rollout time.
+candidate **upload** `build_run` and `confirm=submit`. Confirm device acceptance, current declarations
+and reviewer access first. Choose `mode=MANUAL` for a coordinated launch; the default
+`AFTER_APPROVAL` starts release automatically on approval. Both use Apple's seven-day phased
+release for automatic updates. See [App Store release](#app-store-release) for status and release.
 
 Dispatch **Publish Play Production Release** (`playstore-release.yml`) from main with the Android
 candidate `build_run` and `confirm=publish`. It promotes that exact version code from alpha to
@@ -265,7 +266,7 @@ and image immutable.
 
 **Order by compatibility.** Ship additive server support first if old clients continue working.
 If a server change raises the minimum app version, make the new app available in both stores
-first, including Apple's approval and manual release, then release the server. Approval alone
+first, including Apple's approval and actual release, then release the server. Approval alone
 is insufficient. New clients must continue working with supported old servers during rollout;
 otherwise split the change into compatible stages. This keeps a self-hosted server upgrade from
 requiring a mobile update users cannot obtain.
@@ -295,9 +296,9 @@ All TestFlight uploads/submissions/listing writes share `testflight-deploy`; all
 and one pending member, so a later request can replace a pending request; inspect the selected
 run and dispatch again if it was cancelled. These are publishing locks, not a durable job queue.
 
-A TestFlight distribution failure after upload should use **Re-run failed jobs** so it reuses the
-uploaded build. Re-running the build job allocates a new number; test and record that new build.
-The same applies to a Play upload that reached alpha before a later promotion failed: a fresh
+For TestFlight retry **Complete TestFlight** only, with `producer` set to the original successful
+upload run ID. Never rerun the producer: only its first attempt is eligible. A new upload dispatch
+allocates a new number. Test and record that new build. For a Play upload that reached alpha before a later promotion failed: a fresh
 build run allocates a new version code, and only a fully successful run is eligible for production.
 Failed-job retries can use a receipt from an earlier successful job in that same run. Store
 submissions never silently substitute a different build. If branch ownership or source changed,
@@ -320,7 +321,7 @@ build-only artifact without store/signing credentials. Signed mobile previews ar
    connect it to the matching `pr-N` server image when testing coordinated changes.
 
 An iOS preview is exported with `testFlightInternalTestingOnly=true`; Apple prevents it from
-reaching external testers or the App Store. The external distribution job is skipped, and
+reaching external testers or the App Store. Completion writes its test notes but skips external distribution, and
 production selection also rejects preview receipts. Android previews upload only to `internal`;
 production selection accepts only successful candidate branch runs, never phone-preview runs.
 
@@ -496,9 +497,9 @@ unfrozen `main` touches those paths, or via manual dispatch with a platform pick
 the active `release/X.Y.Z` require manual dispatch.
 The same branch-ownership and exact CI gates apply, and writes share each store's publishing lock.
 Main listing changes wait during a candidate freeze. Play sync is skipped
-gracefully until `PLAY_SERVICE_ACCOUNT_JSON` exists; App Store sync uses the existing
-`APP_STORE_CONNECT_*` secrets (`fastlane listing` in `app/android`, `fastlane metadata` in
-`app/ios`).
+gracefully until `PLAY_SERVICE_ACCOUNT_JSON` exists; App Store sync runs `fastlane metadata` on protected main only.
+For a candidate use `platform=ios` with `ios_candidate` on main. Dispatch Play separately
+on the candidate branch.
 
 ### Screenshots
 
@@ -540,9 +541,12 @@ The iPhone Duo listing uses the two branded simulator captures in
 [`branding/storefront/ios-duo/en-US/`](../branding/storefront/ios-duo/en-US/README.md).
 Fastlane uploads them to one `APP_IPHONE_DUO` set, with `iphoneduo_01_outer_portrait.png`
 first and `iphoneduo_02_inner_landscape.png` second. The Play listing has only the phone and
-10" tablet galleries. The App Store production metadata lane uploads the gallery from the
-selected frozen candidate, using `APP_STORE_SCREENSHOTS_PATH`; the review submission step
-uses the same frozen path and skips screenshot uploads. Every iOS metadata sync checks the
+10" tablet galleries. Both iOS listing callers read the manifest and originals as regular Git
+blobs at the selected SHA. They skip matches and compare paginated ordered relationships
+with direct records, globally unique IDs, dimensions, sizes, names, completion and checksums.
+Stable drift must survive 100 seconds of fresh reads before targeted repair. Never blanket-retry
+an upload. Missing display sets (especially Duo), unexpected assets or ambiguous partial writes
+require reconciliation first. Every iOS metadata sync checks the
 complete reviewed `en-US` gallery before writing and stops if the editable version, or the
 live version a new editable version would inherit, has an unexpected screenshot set.
 After sync and again before submission, Fastlane verifies the selected editable version's
@@ -563,7 +567,7 @@ The Play 512 icon and the 1024×500 feature graphic derive from the committed 10
 ### Pipeline
 
 `.github/workflows/testflight.yml` auto-deploys to TestFlight from the public-beta owner for iOS-relevant `app/**`
-changes (tests, dev tooling, and markdown excluded). It opens with a `gate` job that waits for the
+changes on unfrozen main (tests, dev tooling, and markdown excluded). It opens with a `gate` job that waits for the
 `CI` run on that exact commit and fails if it isn't green, so no IPA is even built from a commit
 the suite hasn't passed — an upload is irreversible and burns a build number permanently.
 The `next_build_number` lane in `app/ios/fastlane/Fastfile` reads every page of iOS builds
@@ -589,50 +593,88 @@ a `PATCH` naming it answers `ENTITY_ERROR.ATTRIBUTE.NOT_ALLOWED` ("can not be in
 Turning it on for Public Beta would mean deleting and recreating the group, which destroys the
 public link every tester joined through and the README advertises — and Apple documents the
 setting only for internal testers, so it may not apply to external groups at all. The
-`distribute` job is the supported path, not a workaround.
+protected-main completion workflow handles this separately.
 
-The `distribute` job closes that gap for **Public Beta** — the group behind the public
-[TestFlight link](https://testflight.apple.com/join/bCPDwCsD) in the README — so every build cut
-from the public-beta owner reaches those testers without anyone opening App Store Connect;
-Internal Only PR builds skip this job. It runs
-`scripts/testflight_distribute.py` on a Linux runner rather than distributing inline from
-fastlane, because `distribute_external` requires `skip_waiting_for_build_processing: false` and
-would hold a 10x-billed macOS runner through Apple's processing. The script waits for the build
-to leave processing, submits it for Beta App Review if it still needs that, then adds it to the
-group; testers are notified, since `autoNotifyEnabled` is on.
+`testflight.yml` runs main policy. Before checkout of selected code it seals the source,
+version and allocated number as `ios-intent-1`. Pilot uploads on that same signing runner
+without a changelog, build edits or distribution. Never pass a Pilot changelog: even with
+`skip_waiting_for_build_processing`, Fastlane 2.241.2 would wait and edit the build.
+`ios-release-record-1` is upload evidence only. No IPA crosses jobs.
 
-Notes on the shape of that job:
+`testflight-complete.yml` on protected main verifies the successful run, exact attempt, deploy
+job, pre-checkout intent, upload step times and matching artifact digests. It checks CI, the
+current freeze or approved preview head and merge, and Apple app `6744379934`, iOS train,
+number, time, eligibility and audience. A fresh Linux runner renders What to Test from the
+selected text blob, including PR and merge identity for previews. Public builds alone use
+**Public Beta** (`c0601f06-139f-4d1d-b95a-210f717af8b7`). Pending beta review, an ingestion
+timeout (45 minutes), a missing audience or unavailable evidence blocks completion. Retry
+completion after processing or approval; the job reads existing notes, review and membership
+before writes. Check actual tester access too. Never rerun an already recorded completion.
 
-- The group is addressed by **id**, and its name is asserted against the id before anything is
-  distributed. A renamed or recreated group fails the run rather than pushing a build at an
-  audience nobody chose. Both live in the job's `env:` block.
-- Adding a build re-submits nothing when the marketing version is unchanged: Apple auto-approves
-  those (`betaReviewState: APPROVED`, `submittedDate: null`). The **first** build of a new
-  `pubspec.yaml` version does go through Beta App Review, so it reaches Public Beta whenever
-  Apple approves it, not at the end of the workflow run.
-- The wait is capped at 45 minutes. `testflight-deploy` concurrency holds for the whole
-  workflow, so an Apple-side ingestion stall fails this job instead of blocking the next merge's
-  build indefinitely; the build is still there and can be pushed by hand.
-- Re-running the failed distribution job is safe — a build already in the group is a no-op,
-  so testers are not notified twice. Re-running all jobs builds another binary.
-- Adding another external group is one more `distribute` job (or a matrix over group id/name).
-  Internal groups are rejected on purpose: they answer `422 Cannot add internal group to a
-  build`.
+Recording and production both require the original upload and its exact `ios-beta-<run>-1`
+completion. Old schema-1 receipts and combined records remain historical evidence; they do
+not authorize new iOS writes. Retain the artifacts. A changed main policy can invalidate a
+selection. Run full CI, not a partial rerun, when fresh checkout evidence is required.
 
-| Secret | Contents |
-|---|---|
-| `APP_STORE_CONNECT_KEY_ID` / `APP_STORE_CONNECT_ISSUER_ID` / `APP_STORE_CONNECT_API_KEY_B64` | App Store Connect API key (used for build numbers, uploads, and external distribution) |
-| `IOS_DIST_CERT_BASE64` / `IOS_DIST_CERT_PASSWORD` | Apple Distribution certificate (.p12) |
-| `IOS_PROVISIONING_PROFILE_BASE64` | App Store provisioning profile |
+### Owner cutover and rollback
+
+1. The Account Holder enables API access and accepts agreements. An Account Holder or Admin
+   provisions **distinct team keys**: **Developer** for numbering and upload (not upload-only),
+   **App Manager** for beta edits, listings, review and release. Confirm the Developer key can
+   list all iOS builds and upload with the pinned Pilot/Transporter. Team keys apply across the
+   team, not just this app. Individual keys inherit the user's app assignments and role and use
+   `sub=user` without a team issuer. Spaceship token support alone does not establish Transporter
+   support. This pipeline requires team issuer IDs throughout, including Python JWT signing;
+   do not substitute an individual key or a fabricated issuer.
+2. Pause publishing, drain queued runs and disable old dispatches before merging these workflow
+   changes (an unfrozen merge may trigger mobile builds and listings). Protect `main`, review
+   workflow changes and pre-create environments with selected **branch main only**, no tags,
+   no bypass. Do not rely on automatic environment creation. Use these environment secrets:
+
+   | Environment | Secrets |
+   |---|---|
+   | `ios-upload` and `mobile-preview` | `IOS_DEVELOPER_KEY_ID`, `IOS_DEVELOPER_ISSUER_ID`, `IOS_DEVELOPER_KEY_B64`, `IOS_DIST_CERT_BASE64`, `IOS_DIST_CERT_PASSWORD`, `IOS_PROVISIONING_PROFILE_BASE64` |
+   | `appstore-publishing` only | `IOS_PUBLISH_KEY_ID`, `IOS_PUBLISH_ISSUER_ID`, `IOS_PUBLISH_KEY_B64` |
+
+   Encode each original `.p8` once as base64. Keep the existing owner-only `mobile-preview`
+   approval (owner `windoze95`) and `MOBILE_PREVIEW_READY=true` after auditing audiences.
+   No extra reviewer for ordinary publishing. Set `IOS_CONTENT_RIGHTS` to the reviewed ASC enum
+   and `IOS_REVIEW_NOTES_SHA256` to the SHA-256 of the exact standing UTF-8 review notes in
+   `appstore-publishing`. Never put notes, contact details, demo credentials or key material in artifacts.
+3. Remove **all** repository, organization, inherited and other environment fallbacks for these
+   keys, signing secrets and readiness flags, including the old `APP_STORE_CONNECT_KEY_ID`,
+   `APP_STORE_CONNECT_ISSUER_ID` and `APP_STORE_CONNECT_API_KEY_B64`. Rotate previously exposed
+   keys. Audit every main workflow that can name the publishing environment. Test with dummy
+   values first: non-main and tag deployments must be denied; candidate/preview jobs must see
+   no publisher key, privileged jobs no signing key. Verify missing flags, missing issuer, stale
+   merge, forged receipt and upload-only selection fail closed. Never print secret values.
+4. Enable environment variables `IOS_UPLOAD_READY=true` in the two upload environments and
+   `IOS_PUBLISHING_READY=true` only in `appstore-publishing` after verification. Exercise an
+   authorized future build and readback. To roll back, clear readiness, stop new dispatches,
+   drain running jobs, reconcile existing Apple writes and revoke suspect credentials. Restore
+   only reviewed main policy; never restore broad secret access or replay an uncertain write.
+
+A compromised signing runner can misuse Developer and signing privileges or substitute different
+bytes under the same expected identity. Independent GitHub and Apple checks prove identity and
+timing, not binary origin. Review selected scripts and dependencies. Apple offers no cross-resource
+transaction: operator edits after the final read can race a write. Avoid concurrent console edits.
 
 ### App Store release
 
-Use the explicit candidate `build_run` procedure above. `APP_VERSION` and `APP_BUILD_NUMBER`
-come from that verified build receipt, not the workflow checkout's pubspec or the latest uploaded
-build. The release lane submits without a binary upload, with `automatic_release: false` and
-`phased_release: true`. Listing content is synced from the selected candidate SHA. The one-time
-App Store Connect steps below must be complete before the first submission; the account holder
-must also accept any pending Apple developer agreement in the console.
+The production workflow never rebuilds or selects latest. It uses the frozen content and the
+completed beta's exact build ID. Automatic work stops on a manual hold. The workflow verifies
+mode and inactive phasing after metadata and before submitting one owned draft item. Do not
+adopt or cancel another draft. `ios-submit-intent-<build-id>` precedes submission; the final
+`appstore-submission-1` records the verified submission ID, date, state, item and source.
+
+**Observe App Store review** (`appstore-status.yml`) reads the most recent retained intent every
+six hours, or accepts `submission_run` from main, even after the freeze ends. It only reads Apple.
+For a coordinated launch dispatch `appstore-coordinate.yml` on main with the same `build_run`,
+successful `submission_run` and `confirm=release` while the freeze still holds. This requires
+that exact approved item, manual Pending Developer Release, unchanged content and phase, and
+an eligible build. Never retry a release request after its intent was recorded. After lost
+responses inspect status and stop on uncertain identity; escalate ambiguous creates or a
+missing final receipt to the owner. Verify the public storefront and device availability.
 
 ### One-time App Store Connect setup (human)
 
@@ -640,8 +682,8 @@ must also accept any pending Apple developer agreement in the console.
    section → set contact first/last name, email, and **phone number** (Apple requires the phone;
    that's why it isn't committed to the repo — creating review details via the API without it
    fails, see fastlane#20538, so the listing sync deliberately leaves review details to the
-   console). Paste the standing note: the app is an open-source client for a self-hosted server,
-   and a demo server URL + connect link are provided before each submission.
+   console). Set standing tested instructions for the self-hosted client and reviewer demo,
+   with no account required. Confirm the exact reviewed note digest and phone are retained.
 2. App Privacy (App Store Connect → the app → App Privacy): **reassess this form before the next
    submission** against Apple's current [App privacy details](https://developer.apple.com/app-store/app-privacy-details/)
    definitions. Account for optional AI prompts/context, the self-hosted server's retained data,
@@ -656,13 +698,13 @@ must also accept any pending Apple developer agreement in the console.
    and catalog artwork/descriptions. Account for household issue messaging and server-enforced
    kids content controls. The app has no unrestricted web access, public social feed, advertising,
    or gambling. Do not reuse an all-None questionnaire or assume a fixed rating across operating
-   systems and regions. Review the calculated ratings before saving.
+   systems and regions. Verify **Parental Controls: No** and the calculated ratings before saving.
 4. Content rights: the app shows third-party content (TMDB metadata/artwork) → confirm you have
    the necessary permissions. **Settings > About** includes TMDB's approved logo and required
    notice; keep both with the app under [TMDB's attribution requirements](https://developer.themoviedb.org/docs/faq).
 5. App availability + price (free), and App Review notes: reviewers need a reachable Cantinarr
-   server — paste the demo server URL and a fresh connect link into the review notes before every
-   submission.
+   server. Test the standing demo instructions on a clean device before dispatch. Stop and
+   update the reviewed configuration if access or declarations change.
 
 ## Google Play — remaining console forms (human, one-time)
 

@@ -30,7 +30,6 @@ jobs:
     with:
       preview_pr: ${{ inputs.pr_number }}
       reviewed_sha: ${{ inputs.reviewed_sha }}
-    secrets: inherit
   android:
     if: inputs.platform == 'both' || inputs.platform == 'android'
     uses: ./.github/workflows/playstore.yml

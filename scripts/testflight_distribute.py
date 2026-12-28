@@ -1,37 +1,13 @@
-#!/usr/bin/env python3
-"""Distribute an uploaded TestFlight build to an external tester group.
+"""ASC beta operations used by protected-main ios_beta.py after producer validation."""
 
-`upload_to_testflight` hands the IPA to Apple and stops. Internal groups created with
-"Enable automatic distribution" pick the build up on their own; external groups never do —
-somebody has to add the build to the group, in the console or through the API. This script is
-that step, so the public-beta owner's builds reach external testers without a console step.
-
-It runs after the upload, off the macOS runner: fastlane can do this inline, but only with
-`skip_waiting_for_build_processing: false`, which parks a 10x-billed macOS runner for the whole
-of Apple's processing (and Apple's TestFlight ingestion has stalled for hours before).
-
-Order of operations mirrors fastlane's pilot: submit for beta review first if the build still
-needs it, then add it to the group.
-
-Usage:
-    testflight_distribute.py --group-id UUID --group-name NAME \
-        --app-version 0.1.0 --build-number 337 [--timeout-minutes 45]
-
-Reads APP_STORE_CONNECT_KEY_ID, APP_STORE_CONNECT_ISSUER_ID, APP_STORE_CONNECT_API_KEY_B64.
-"""
-
-import argparse
-import base64
 import json
 import os
-import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-import jwt
-from release_control import ReleaseError, ReleasePaused, current, report_pause
+from release_control import ReleaseError, ReleasePaused, current
 
 API = "https://api.appstoreconnect.apple.com"
 
@@ -73,6 +49,7 @@ class Client:
         self._token_expiry = 0.0
 
     def _bearer(self):
+        import jwt
         # ASC caps token lifetime at 20 minutes; mint a fresh one well before expiry so a long
         # poll doesn't start 401ing halfway through.
         now = time.time()
@@ -101,7 +78,7 @@ class Client:
             raw = e.read().decode(errors="replace")
             if e.code in allow_status:
                 return e.code, _try_json(raw)
-            raise ApiError(f"{method} {path} -> HTTP {e.code}: {raw[:1000]}") from None
+            raise ApiError(f"{method} {path} -> HTTP {e.code}") from None
 
     def get(self, path, allow_status=()):
         return self.request("GET", path, allow_status=allow_status)
@@ -111,10 +88,21 @@ class Client:
         returns an empty page."""
         out = []
         url = API + path
+        seen = set()
+        total = None
         while url:
+            if not url.startswith(API + "/v1/") or url in seen:
+                raise ApiError("Invalid ASC pagination")
+            seen.add(url)
             status, body = self.request("GET", url[len(API):])
-            out.extend(body.get("data", []))
+            n = body["meta"]["paging"]["total"]
+            if total is not None and total != n:
+                raise ApiError("Changed ASC pagination")
+            total = n
+            out.extend(body["data"])
             url = (body.get("links") or {}).get("next")
+        if len(out) != total or len({r["id"] for r in out}) != total:
+            raise ApiError("Incomplete ASC pagination")
         return out
 
 
@@ -139,14 +127,14 @@ def resolve_group(client, group_id, expected_name):
             f"beta group {group_id} is named {name!r}, expected {expected_name!r}. "
             "Refusing to distribute — reconcile the workflow with App Store Connect first."
         )
-    if attrs.get("isInternalGroup"):
+    if attrs.get("isInternalGroup") is not False:
         raise ApiError(
             f"beta group {name!r} is internal. Internal groups reject build adds by design "
             "(422 'Cannot add internal group to a build') and already receive every build when "
             "created with automatic distribution."
         )
     apps = [i for i in body.get("included", []) if i["type"] == "apps"]
-    if not apps:
+    if len(apps) != 1:
         raise ApiError(f"beta group {name!r} has no app relationship")
     return name, apps[0]["id"], apps[0]["attributes"].get("bundleId")
 
@@ -156,13 +144,14 @@ def find_build(client, app_id, app_version, build_number):
         {
             "filter[app]": app_id,
             "filter[preReleaseVersion.version]": app_version,
+            "filter[preReleaseVersion.platform]": "IOS",
             "filter[version]": build_number,
             "limit": 2,
         }
     )
     _, body = client.get(f"/v1/builds?{query}")
     data = body.get("data", [])
-    if len(data) > 1:
+    if len(data) > 1 or body.get("links", {}).get("next") or body.get("meta", {}).get("paging", {}).get("total") != len(data):
         raise ApiError(f"{len(data)} builds match {app_version} ({build_number}); expected one")
     return data[0]["id"] if data else None
 
@@ -263,57 +252,3 @@ def add_to_group(client, group_id, build_id):
         f"/v1/betaGroups/{urllib.parse.quote(group_id)}/relationships/builds",
         body={"data": [{"type": "builds", "id": build_id}]},
     )
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--group-id", required=True, help="App Store Connect beta group id")
-    parser.add_argument("--group-name", required=True, help="expected name of that group")
-    parser.add_argument("--app-version", required=True, help="marketing version, e.g. 0.1.0")
-    parser.add_argument("--build-number", required=True, help="build number, e.g. 337")
-    parser.add_argument("--timeout-minutes", type=int, default=45)
-    args = parser.parse_args()
-
-    # An empty build number would otherwise spend the whole timeout looking for a build that
-    # cannot exist, and report it as an Apple-side stall.
-    if not args.app_version.strip():
-        sys.exit("error: --app-version is empty (did the upload job's outputs get through?)")
-    if not args.build_number.strip().isdigit():
-        sys.exit(f"error: --build-number must be a number, got {args.build_number!r}")
-
-    try:
-        key_id = os.environ["APP_STORE_CONNECT_KEY_ID"]
-        issuer_id = os.environ["APP_STORE_CONNECT_ISSUER_ID"]
-        private_key = base64.b64decode(os.environ["APP_STORE_CONNECT_API_KEY_B64"]).decode()
-    except KeyError as e:
-        sys.exit(f"missing required secret: {e.args[0]}")
-
-    client = Client(key_id, issuer_id, private_key)
-    deadline = time.time() + args.timeout_minutes * 60
-
-    try:
-        name, app_id, bundle_id = resolve_group(client, args.group_id, args.group_name)
-        log(f"distributing to external group {name!r} ({bundle_id}, app {app_id})")
-
-        build_id = wait_for_build(client, app_id, args.app_version, args.build_number, deadline)
-
-        if already_in_group(client, args.group_id, build_id):
-            log(f"build {args.build_number} is already in {name!r}; nothing to do")
-            return
-
-        state = wait_for_processing(client, build_id, deadline)
-        if state == "READY_FOR_BETA_SUBMISSION":
-            submit_for_beta_review(client, build_id)
-
-        add_to_group(client, args.group_id, build_id)
-    except ReleasePaused:
-        report_pause()
-        return
-    except ApiError as e:
-        sys.exit(f"error: {e}")
-
-    log(f"added build {args.app_version} ({args.build_number}) to {args.group_name!r}")
-
-
-if __name__ == "__main__":
-    main()

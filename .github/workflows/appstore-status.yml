@@ -1,0 +1,42 @@
+name: Observe App Store review
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      submission_run:
+        description: Submission run ID (empty for most recent retained intent)
+        type: string
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  status:
+    if: github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-latest
+    environment: appstore-publishing
+    env:
+      IOS_READY: ${{ vars.IOS_PUBLISHING_READY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+      - run: gem install fastlane --version 2.241.2 --no-document
+      - id: selection
+        env:
+          SUBMISSION_RUN: ${{ inputs.submission_run }}
+        run: python3 scripts/ios_evidence.py status
+      - name: Observe retained submission
+        if: steps.selection.outputs.observe == 'true'
+        working-directory: app/ios
+        env:
+          ASC_KEY_ID: ${{ secrets.IOS_PUBLISH_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_PUBLISH_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.IOS_PUBLISH_KEY_B64 }}
+        run: fastlane review_status

@@ -172,7 +172,14 @@ def preview_source(pr, reviewed_sha):
 
 def prepare():
     number = os.environ.get("PREVIEW_PR", "")
-    if number:
+    if candidate := os.environ.get("IOS_CANDIDATE", ""):
+        if (number or os.environ["GITHUB_REF"] != "refs/heads/main"
+                or os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"):
+            raise ReleaseError("Select iOS candidates from main only")
+        release_branch_version(candidate)
+        sha = branch_state()[candidate]
+        source = {"sha": sha, "ci_head": sha, "ref": f"refs/heads/{candidate}", "channel": "candidate"}
+    elif number:
         if not number.isdigit() or int(number) <= 0:
             raise ReleaseError("PR number must be positive")
         if os.environ["GITHUB_REF"] != "refs/heads/main":
@@ -269,6 +276,9 @@ def validate_record(record, run, platform):
 
 
 def select_record(platform, run_id):
+    if platform == "ios":
+        from ios_evidence import completed
+        return completed(int(run_id))
     run = api(repo_path(f"actions/runs/{int(run_id)}"))
     record = artifact_json(run, f"{platform}-release-record-{run['run_attempt']}", "release.json")
     return validate_record(record, run, platform)

@@ -2,7 +2,7 @@ name: Deploy to TestFlight
 
 on:
   push:
-    branches: [main, 'release/**']
+    branches: [main]
     paths:
       - "app/**"
       - "!app/web/**"
@@ -30,6 +30,10 @@ on:
         type: string
         default: ''
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: 'Current release/X.Y.Z branch (empty for main beta); dispatch from main'
+        type: string
 
 # Serialize TestFlight runs. The build number is latest_testflight_build_number + 1,
 # so two concurrent runs compute the SAME number and the second upload is rejected
@@ -46,9 +50,10 @@ permissions:
 
 jobs:
   source:
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
     uses: ./.github/workflows/prepare-mobile.yml
     with:
+      ios_candidate: ${{ inputs.candidate || '' }}
       preview_pr: ${{ inputs.preview_pr || '' }}
       reviewed_sha: ${{ inputs.reviewed_sha || '' }}
 
@@ -71,41 +76,28 @@ jobs:
   deploy:
     needs: [source, gate]
     if: needs.source.outputs.enabled == 'true' && needs.gate.result == 'success'
-    environment: ${{ inputs.preview_pr && 'mobile-preview' || 'mobile-publishing' }}
+    environment: ${{ inputs.preview_pr && 'mobile-preview' || 'ios-upload' }}
     env:
+      IOS_READY: ${{ vars.IOS_UPLOAD_READY }}
       SOURCE_JSON: ${{ needs.source.outputs.source }}
       GH_TOKEN: ${{ github.token }}
     # This runner label is outside actionlint's built-in list.
     runs-on: ${{ 'xcode-27' }}
 
-    outputs:
-      version: ${{ steps.build_number.outputs.version }}
-      build_number: ${{ steps.build_number.outputs.build_number }}
-      uploaded: ${{ steps.upload.outcome == 'success' }}
-
     defaults:
       run:
-        working-directory: app
+        working-directory: selected/app
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
-          ref: ${{ needs.source.outputs.sha || github.sha }}
-          persist-credentials: false
-
-      - name: Checkout publishing tools from the workflow revision
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .release-policy
           persist-credentials: false
 
       - name: Verify preview audience was configured
         if: inputs.preview_pr != '' && inputs.preview_pr != null
         env:
           PREVIEW_READY: ${{ vars.MOBILE_PREVIEW_READY }}
+        working-directory: .
         run: test "$PREVIEW_READY" = 'true'
 
       - uses: ruby/setup-ruby@v1
@@ -114,16 +106,37 @@ jobs:
 
       - name: Calculate build number
         id: build_number
+        working-directory: app/ios
         env:
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_API_KEY_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_B64 }}
+          ASC_KEY_ID: ${{ secrets.IOS_DEVELOPER_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_DEVELOPER_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.IOS_DEVELOPER_KEY_B64 }}
         run: |
-          VERSION=$(grep '^version:' pubspec.yaml | sed 's/version: //' | sed 's/+.*//')
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          cd ios
+          test "$IOS_READY" = true
+          test -n "$ASC_KEY_ID" && test -n "$ASC_ISSUER_ID" && test -n "$ASC_KEY_B64" || exit 1
           gem install fastlane --version 2.241.2 --no-document
-          APP_VERSION=$VERSION fastlane next_build_number
+          fastlane next_build_number
+
+      - name: Bind source before running selected code
+        id: intent
+        working-directory: .
+        env:
+          BUILD_NUMBER: ${{ steps.build_number.outputs.build_number }}
+        run: python3 scripts/ios_evidence.py intent
+
+      - name: Seal intent
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-intent-${{ github.run_attempt }}
+          path: release.json
+          if-no-files-found: error
+
+      - name: Checkout selected source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: selected
+          persist-credentials: false
 
       - name: Setup Xcode 27.2
         uses: maxim-lobanov/setup-xcode@v1
@@ -226,30 +239,20 @@ jobs:
           </plist>
           EOF
 
-      - name: Prepare this build's test notes
-        env:
-          BUILD_CHANNEL: ${{ needs.source.outputs.channel }}
-          PREVIEW_PR: ${{ inputs.preview_pr }}
-          BUILD_SHA: ${{ needs.source.outputs.sha }}
-          APP_VERSION: ${{ steps.build_number.outputs.version }}
-          APP_BUILD_NUMBER: ${{ steps.build_number.outputs.build_number }}
-        run: |
-          python3 ../.release-policy/scripts/mobile_release_notes.py \
-            --platform ios --source-root .. \
-            --version "$APP_VERSION" --build "$APP_BUILD_NUMBER" \
-            --channel "$BUILD_CHANNEL" --pr "$PREVIEW_PR" --sha "$BUILD_SHA" \
-            --output "$RUNNER_TEMP/testflight-notes.txt"
-
       - name: Build IPA
         run: |
           flutter build ipa --no-pub \
             --build-number=${{ steps.build_number.outputs.build_number }} \
-            --build-name=${{ steps.build_number.outputs.version }} \
+            --build-name=${{ steps.intent.outputs.version }} \
             --export-options-plist=ios/ExportOptions.plist
 
       - name: Verify exported IPA device SDK
+        env:
+          APP_VERSION: ${{ steps.intent.outputs.version }}
+          BUILD_NUMBER: ${{ steps.build_number.outputs.build_number }}
         run: |
           python3 - <<'PY'
+          import os
           import plistlib
           import re
           import zipfile
@@ -273,93 +276,43 @@ jobs:
           print(f"{ipa}: DTSDKName={sdk!r}")
           if sdk != "iphoneos27.2":
               raise SystemExit("Expected the exported app DTSDKName to be iphoneos27.2.")
+          if (info.get("CFBundleIdentifier") != "codes.julian.cantinarr"
+                  or info.get("CFBundleVersion") != os.environ["BUILD_NUMBER"]
+                  or info.get("CFBundleShortVersionString") != os.environ["APP_VERSION"]):
+              raise SystemExit("Exported IPA does not match sealed intent")
           PY
 
       - name: Recheck source before upload
         id: publish
-        run: python3 ../.release-policy/scripts/release_control.py current --skip-paused
+        working-directory: .
+        run: python3 scripts/release_control.py current --skip-paused
+
+      - name: Recheck protected policy and CI after signing
+        if: steps.publish.outputs.enabled == 'true'
+        working-directory: .
+        run: python3 scripts/ios_evidence.py guard
 
       - name: Upload to TestFlight
         id: upload
         if: steps.publish.outputs.enabled == 'true'
         env:
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_API_KEY_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_B64 }}
+          ASC_KEY_ID: ${{ secrets.IOS_DEVELOPER_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_DEVELOPER_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.IOS_DEVELOPER_KEY_B64 }}
         run: |
-          cd ios
-          export BUILD_TEST_NOTES="$(cat "$RUNNER_TEMP/testflight-notes.txt")"
+          cd ../../app/ios
           fastlane beta
 
-      - name: Record uploaded build identity
-        id: record
+      - name: Record upload
+        uses: actions/upload-artifact@v4
         if: steps.upload.outcome == 'success'
-        working-directory: .
-        env:
-          BUILD_VERSION: ${{ steps.build_number.outputs.version }}
-          BUILD_NUMBER: ${{ steps.build_number.outputs.build_number }}
-        run: python3 .release-policy/scripts/release_control.py record --platform ios
-
-      - uses: actions/upload-artifact@v4
-        if: steps.record.outcome == 'success'
         with:
           name: ios-release-record-${{ github.run_attempt }}
           path: release.json
-          retention-days: 90
+          if-no-files-found: error
 
       - name: Cleanup keychain
         if: always()
+        working-directory: .
         run: |
           security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" 2>/dev/null || true
-
-  # The upload alone reaches nobody outside the team. The internal group was created with
-  # automatic distribution and picks every build up on its own; external groups never do, so
-  # without this job each build waits on someone opening App Store Connect to push it.
-  #
-  # It's a separate Linux job on purpose: fastlane can distribute inline, but only with
-  # `skip_waiting_for_build_processing: false`, which holds a 10x-billed macOS runner for the
-  # whole of Apple's processing. The tradeoff is that the `testflight-deploy` concurrency group
-  # now stays held while this waits, so the poll is capped rather than open-ended — a stalled
-  # Apple ingestion fails this job instead of blocking the next merge's build indefinitely.
-  distribute:
-    needs: [source, deploy]
-    if: needs.deploy.outputs.uploaded == 'true' && needs.source.outputs.channel != 'preview'
-    runs-on: ubuntu-latest
-    timeout-minutes: 50
-
-    env:
-      SOURCE_JSON: ${{ needs.source.outputs.source }}
-      GH_TOKEN: ${{ github.token }}
-      # The id addresses the group; the name is asserted against it before anything is
-      # distributed, so a rename or a recreated group fails loudly instead of shipping a build
-      # to an audience nobody chose.
-      BETA_GROUP_ID: c0601f06-139f-4d1d-b95a-210f717af8b7
-      BETA_GROUP_NAME: Public Beta
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Install dependencies
-        run: |
-          pip install --quiet --only-binary=:all: "pyjwt[crypto]==2.15.1" "cryptography==50.0.2"
-
-      - name: Recheck public beta ownership
-        id: publish
-        run: python3 scripts/release_control.py current --skip-paused
-
-      - name: Distribute to external testers
-        if: steps.publish.outputs.enabled == 'true'
-        env:
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_API_KEY_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_B64 }}
-        run: |
-          python3 scripts/testflight_distribute.py \
-            --group-id "$BETA_GROUP_ID" \
-            --group-name "$BETA_GROUP_NAME" \
-            --app-version "${{ needs.deploy.outputs.version }}" \
-            --build-number "${{ needs.deploy.outputs.build_number }}" \
-            --timeout-minutes 45

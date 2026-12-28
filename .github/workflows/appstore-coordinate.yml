@@ -1,0 +1,76 @@
+name: Release approved coordinated App Store build
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful candidate upload run ID with completed beta
+        required: true
+        type: string
+      submission_run:
+        description: Successful coordinated submission run ID
+        required: true
+        type: string
+      confirm:
+        description: 'Type release to confirm tested candidate, privacy, rights, export, no IDFA, Parental Controls No and working reviewer demo'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: testflight-deploy
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: appstore-publishing
+    env:
+      IOS_READY: ${{ vars.IOS_PUBLISHING_READY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+      - run: gem install fastlane --version 2.241.2 --no-document
+      - name: Verify current candidate and completed TestFlight evidence
+        id: selected
+        env:
+          BUILD_RUN: ${{ inputs.build_run }}
+          CONFIRM: ${{ inputs.confirm }}
+          SUBMISSION_RUN: ${{ inputs.submission_run }}
+        run: |
+          test "$CONFIRM" = release
+          python3 scripts/ios_evidence.py coordinate
+      - name: Verify exact pending approval
+        working-directory: app/ios
+        env:
+          ASC_KEY_ID: ${{ secrets.IOS_PUBLISH_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_PUBLISH_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.IOS_PUBLISH_KEY_B64 }}
+          IOS_CONTENT_RIGHTS: ${{ vars.IOS_CONTENT_RIGHTS }}
+          IOS_REVIEW_NOTES_SHA256: ${{ vars.IOS_REVIEW_NOTES_SHA256 }}
+        run: fastlane prepare_coordinated
+      - name: Persist release intent
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-release-intent-${{ steps.selected.outputs.apple_build }}
+          path: intent/release.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: Release this approval once
+        working-directory: app/ios
+        env:
+          ASC_KEY_ID: ${{ secrets.IOS_PUBLISH_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_PUBLISH_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.IOS_PUBLISH_KEY_B64 }}
+          IOS_CONTENT_RIGHTS: ${{ vars.IOS_CONTENT_RIGHTS }}
+          IOS_REVIEW_NOTES_SHA256: ${{ vars.IOS_REVIEW_NOTES_SHA256 }}
+        run: fastlane release_coordinated
