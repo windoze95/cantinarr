@@ -5,6 +5,8 @@ sidebar:
   order: 6
 ---
 
+Complete [first setup](/start/quickstart/#create-your-administrator-account) privately before allowing public or untrusted access through a reverse proxy, tunnel, or port forwarding.
+
 Choose how users will reach Cantinarr outside your home: a private-network connection they join, or a public HTTPS address routed through your reverse proxy. Use a dedicated hostname, such as `media.example.com`, rather than placing the app under an extra URL path.
 
 Do not expose the library managers just to make Cantinarr work. The Cantinarr server can keep reaching them through internal addresses.

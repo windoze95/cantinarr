@@ -193,6 +193,10 @@ func (s *Service) tvRepairPreview(adminID, id int64) (*TVRepairPreview, error) {
 		p.Message = "Denied requests are not revived by a TV correction."
 		return p, nil
 	}
+	if r.userID == 0 {
+		p.Message = "The original requester was deleted. Submit a new request if work is still needed."
+		return p, nil
+	}
 	if r.instanceID == "" {
 		p.Message = "The original library was not recorded. Choose a library and submit a new request from the title page."
 		return p, nil

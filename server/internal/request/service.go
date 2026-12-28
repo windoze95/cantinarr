@@ -3536,7 +3536,7 @@ func (s *Service) GetRequests(userID int64) ([]RequestLog, error) {
 		   FROM request_log r
 		   JOIN book_request_waiters bw ON bw.request_id = r.id
 		   WHERE bw.user_id = ?
-		     AND r.user_id <> ?
+		     AND r.user_id IS NOT ?
 		     AND r.media_type = 'book'
 		     AND (r.status = ? OR EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id))
 		 )
@@ -4040,7 +4040,7 @@ func (s *Service) loadRequest(requestID int64) (*resolvedRequest, string, error)
 	var r resolvedRequest
 	var status string
 	err := s.db.QueryRow(
-		"SELECT user_id, tmdb_id, COALESCE(tvdb_id, 0), COALESCE(foreign_id, ''), COALESCE(book_format, ''), COALESCE(instance_id, ''), media_type, title, status, COALESCE(season_scope, ''), COALESCE(quality_profile_id, 0), COALESCE(search_term, ''), COALESCE(park_reason,''), movie_profile_pinned, tv_profile_pinned FROM request_log WHERE id = ?",
+		"SELECT COALESCE(user_id,0), tmdb_id, COALESCE(tvdb_id, 0), COALESCE(foreign_id, ''), COALESCE(book_format, ''), COALESCE(instance_id, ''), media_type, title, status, COALESCE(season_scope, ''), COALESCE(quality_profile_id, 0), COALESCE(search_term, ''), COALESCE(park_reason,''), movie_profile_pinned, tv_profile_pinned FROM request_log WHERE id = ?",
 		requestID,
 	).Scan(&r.userID, &r.tmdbID, &r.tvdbID, &r.foreignID, &r.bookFormat, &r.instanceID, &r.mediaType, &r.title, &status, &r.seasonScope, &r.qualityProfileID, &r.searchTerm, &r.parkReason, &r.movieProfilePinned, &r.tvProfilePinned)
 	if err == sql.ErrNoRows {
@@ -4388,12 +4388,11 @@ func (s *Service) fulfillPendingRequest(actorID, requestID int64, override *Deci
 		musicLock.Lock()
 		defer musicLock.Unlock()
 	}
-	// The administrator may override request options. The original requester
-	// must still have access to the saved destination at every mutation.
-	if system {
-		r.actorID = r.userID
-	} else {
-		r.actorID = actorID
+	// The administrator authorizes this legacy decision once. All provider
+	// calls use the original requester's still-live grant to the pinned library.
+	// A removed approver cannot start a decision or interrupt one already admitted.
+	if !system && !s.userIsAdmin(actorID) {
+		return nil, ErrTVMatchAdmin
 	}
 	if override != nil {
 		// An admin choosing a coarse scope replaces any explicit season list the
@@ -4426,19 +4425,25 @@ func (s *Service) fulfillPendingRequest(actorID, requestID int64, override *Deci
 			}
 		}
 	}
-	tx, err := s.db.Begin()
+	tx, err := requestquota.Begin(s.db)
 	if err != nil {
 		return nil, fmt.Errorf("begin request approval: %w", err)
 	}
 	defer tx.Rollback()
 	// A system completion has no approver; NULL preserves "nobody decided this"
 	// for history, and the fulfilled row sheds its park marker either way.
-	approvedBy := sql.NullInt64{Int64: actorID, Valid: actorID != 0}
+	// If deletion followed the final mutation guard while the provider call
+	// was already in flight, record its outcome with historical attribution.
+	var approvedBy, deletedApprover sql.NullInt64
+	if err := tx.QueryRow(`SELECT (SELECT id FROM users WHERE id=?1), (SELECT id FROM deleted_users WHERE id=?1)`, actorID).
+		Scan(&approvedBy, &deletedApprover); err != nil {
+		return nil, fmt.Errorf("load legacy request decision attribution: %w", err)
+	}
 	res, err := tx.Exec(
 		// The add just succeeded, so whatever failed before is history: the row
 		// sheds both its park marker and its failure note.
-		"UPDATE request_log SET status = ?, title = ?, tvdb_id = ?, book_format = ?, book_record_id = ?, instance_id = ?, season_scope = ?, quality_profile_id = ?, approved_by = ?, park_reason = NULL, add_failure_reason = NULL, decided_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ?",
-		primaryStatus, title, sqlNullInt(r.tvdbID), sqlNullStr(primaryFormat), sqlNullInt(r.bookRecordIDs[primaryFormat]), sqlNullStr(r.instanceID), sqlNullStr(r.seasonScope), sqlNullInt(r.qualityProfileID), approvedBy, requestID, StatusPending,
+		"UPDATE request_log SET status = ?, title = ?, tvdb_id = ?, book_format = ?, book_record_id = ?, instance_id = ?, season_scope = ?, quality_profile_id = ?, approved_by = ?, deleted_approved_by = ?, park_reason = NULL, add_failure_reason = NULL, decided_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ?",
+		primaryStatus, title, sqlNullInt(r.tvdbID), sqlNullStr(primaryFormat), sqlNullInt(r.bookRecordIDs[primaryFormat]), sqlNullStr(r.instanceID), sqlNullStr(r.seasonScope), sqlNullInt(r.qualityProfileID), approvedBy, deletedApprover, requestID, StatusPending,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update request: %w", err)
@@ -4454,9 +4459,9 @@ func (s *Service) fulfillPendingRequest(actorID, requestID int64, override *Deci
 				continue
 			}
 			_, err = tx.Exec(
-				`INSERT INTO request_log (user_id, tmdb_id, foreign_id, book_format, book_record_id, instance_id, media_type, title, status, approved_by, decided_at)
-				 VALUES (?, 0, ?, ?, ?, ?, 'book', ?, ?, ?, CURRENT_TIMESTAMP)`,
-				r.userID, r.foreignID, format, sqlNullInt(r.bookRecordIDs[format]), sqlNullStr(r.instanceID), title, formatStatus, approvedBy,
+				`INSERT INTO request_log (user_id, tmdb_id, foreign_id, book_format, book_record_id, instance_id, media_type, title, status, approved_by, deleted_approved_by, decided_at)
+				 VALUES (?, 0, ?, ?, ?, ?, 'book', ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+				r.userID, r.foreignID, format, sqlNullInt(r.bookRecordIDs[format]), sqlNullStr(r.instanceID), title, formatStatus, approvedBy, deletedApprover,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("store approved book format: %w", err)
@@ -4478,9 +4483,9 @@ func (s *Service) fulfillPendingRequest(actorID, requestID int64, override *Deci
 					continue
 				}
 				if _, insertErr := tx.Exec(
-					`INSERT INTO request_log (user_id, tmdb_id, foreign_id, book_format, book_record_id, instance_id, media_type, title, status, approved_by, decided_at)
-					 VALUES (?, 0, ?, ?, ?, ?, 'book', ?, ?, ?, CURRENT_TIMESTAMP)`,
-					subscriber.UserID, r.foreignID, format, sqlNullInt(r.bookRecordIDs[format]), sqlNullStr(r.instanceID), title, formatStatus, approvedBy,
+					`INSERT INTO request_log (user_id, tmdb_id, foreign_id, book_format, book_record_id, instance_id, media_type, title, status, approved_by, deleted_approved_by, decided_at)
+					 VALUES (?, 0, ?, ?, ?, ?, 'book', ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+					subscriber.UserID, r.foreignID, format, sqlNullInt(r.bookRecordIDs[format]), sqlNullStr(r.instanceID), title, formatStatus, approvedBy, deletedApprover,
 				); insertErr != nil {
 					return nil, fmt.Errorf("store subscriber book format: %w", insertErr)
 				}

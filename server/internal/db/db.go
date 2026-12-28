@@ -130,6 +130,13 @@ CREATE TABLE IF NOT EXISTS users (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Historical attribution only. These IDs never identify an account, grant or
+-- notification recipient. Retain only the local display name.
+CREATE TABLE IF NOT EXISTS deleted_users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS request_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER REFERENCES users(id),
@@ -157,7 +164,9 @@ CREATE TABLE IF NOT EXISTS request_log (
     decided_at DATETIME,
     deny_reason TEXT,
     requested_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    completed_at DATETIME
+    completed_at DATETIME,
+    deleted_user_id INTEGER REFERENCES deleted_users(id),
+    deleted_approved_by INTEGER REFERENCES deleted_users(id)
 );
 
 -- Users sharing one library may subscribe to the same pending book mutation.
@@ -167,6 +176,13 @@ CREATE TABLE IF NOT EXISTS book_request_waiters (
     request_id INTEGER NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     book_format TEXT NOT NULL DEFAULT 'both',
+    PRIMARY KEY (request_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS deleted_book_request_waiters (
+    request_id INTEGER NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES deleted_users(id),
+    book_format TEXT NOT NULL,
     PRIMARY KEY (request_id, user_id)
 );
 
@@ -746,7 +762,8 @@ CREATE TABLE IF NOT EXISTS issues (
     reopened_at DATETIME,                       -- manual review owns a reopened issue
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    closed_at DATETIME
+    closed_at DATETIME,
+    deleted_reporter_id INTEGER REFERENCES deleted_users(id)
 );
 -- At most one OPEN issue per dedupe_key, so the poller can INSERT ... WHERE NOT
 -- EXISTS exactly like createPending. This partial unique index is the SOLE
@@ -927,7 +944,8 @@ CREATE TABLE IF NOT EXISTS issue_messages (
     author_kind TEXT NOT NULL,                  -- 'user' | 'agent' | 'admin' | 'system'
     author_id INTEGER REFERENCES users(id),     -- set for user/admin; NULL for agent/system
     body TEXT NOT NULL DEFAULT '',              -- UNTRUSTED when author_kind='user'
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    deleted_author_id INTEGER REFERENCES deleted_users(id)
 );
 CREATE INDEX IF NOT EXISTS idx_issue_messages_issue ON issue_messages(issue_id, id);
 
@@ -994,7 +1012,8 @@ CREATE TABLE IF NOT EXISTS agent_actions (
     executed_at DATETIME,
     target_download_id TEXT,                     -- arr download id this action actually acted on, proven live at dispatch; NULL when the action targets no single download. Keyed on by the repeat guard, so a remedy is never auto-repeated against a release it already failed on
     result_text TEXT,                            -- execution outcome, mirrored back into agent_steps + transcript
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    deleted_decided_by INTEGER REFERENCES deleted_users(id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_actions_fingerprint ON agent_actions(fingerprint);
 CREATE INDEX IF NOT EXISTS idx_agent_actions_status ON agent_actions(status);
@@ -1025,7 +1044,9 @@ CREATE TABLE IF NOT EXISTS agent_approval_rules (
     last_approved_at DATETIME,
     last_resolved_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    deleted_created_by INTEGER REFERENCES deleted_users(id),
+    rearmed_by INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_approval_rules_key
     ON agent_approval_rules(problem_kind, action_kind, action_facet);
@@ -1223,6 +1244,13 @@ func Open(dbPath string) (*sql.DB, error) {
 	// are ignored). Backfill statements run only when the column is first added
 	// so they execute exactly once per database.
 	migrations := []schemaMigration{
+		{alter: "ALTER TABLE request_log ADD COLUMN deleted_user_id INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE request_log ADD COLUMN deleted_approved_by INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE issues ADD COLUMN deleted_reporter_id INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE issue_messages ADD COLUMN deleted_author_id INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE agent_actions ADD COLUMN deleted_decided_by INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE agent_approval_rules ADD COLUMN deleted_created_by INTEGER REFERENCES deleted_users(id)"},
+		{alter: "ALTER TABLE agent_approval_rules ADD COLUMN rearmed_by INTEGER REFERENCES users(id) ON DELETE SET NULL"},
 		{alter: "ALTER TABLE user_ai_settings ADD COLUMN model_fallback_enabled BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN auto_add_users BOOLEAN NOT NULL DEFAULT 0"},
 		{alter: "ALTER TABLE service_instances ADD COLUMN tag_requests BOOLEAN NOT NULL DEFAULT 0"},

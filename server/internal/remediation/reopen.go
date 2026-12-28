@@ -81,7 +81,7 @@ func (s *Service) ReopenIssueByAdmin(ctx context.Context, adminID, issueID int64
 		WHERE original.id = ? AND (
 		 (original.dedupe_key IS NOT NULL AND candidate.dedupe_key = original.dedupe_key)
 		 OR (original.source = 'user' AND candidate.source = 'user'
-		  AND candidate.reporter_id = original.reporter_id
+		  AND COALESCE(candidate.reporter_id,candidate.deleted_reporter_id) = COALESCE(original.reporter_id,original.deleted_reporter_id)
 		  AND candidate.instance_id = original.instance_id AND candidate.media_type = original.media_type
 		  AND ((original.tmdb_id > 0 AND candidate.tmdb_id = original.tmdb_id)
 		    OR (original.tvdb_id > 0 AND candidate.tvdb_id = original.tvdb_id)

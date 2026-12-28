@@ -9,6 +9,10 @@ Use the Linux archive attached to the [Cantinarr release](https://github.com/win
 
 The archive contains the server with its web app, the pinned `codex-app-server` helper, and license notices. It is extracted from the published image build rather than built independently for the archive.
 
+:::caution[Keep first setup private]
+The first person to finish setup becomes the administrator. Restrict access to yourself or a trusted network until you create that account. Wait until then to allow public or untrusted access through a reverse proxy, tunnel, or port forwarding. If a fresh install shows a sign-in screen instead of setup, stop and investigate before entering credentials or connecting services.
+:::
+
 ## Check and unpack
 
 Download both the archive and its `.sha256` file into the same directory. This example uses AMD64; substitute the ARM64 filenames for an ARM64 machine:

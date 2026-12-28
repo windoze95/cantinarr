@@ -114,6 +114,10 @@ func (h *Handler) ArmRule(w http.ResponseWriter, r *http.Request) {
 	}
 	ruleID, err := h.service.ArmRuleFromCatalog(claims.UserID, body.ProblemKind, body.ActionKind, body.ActionFacet)
 	if err != nil {
+		if errors.Is(err, errRuleAdminRequired) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
@@ -566,13 +570,22 @@ func (h *Handler) PauseApprovalRule(w http.ResponseWriter, r *http.Request) {
 // ResumeApprovalRule handles POST /api/admin/agent-approval-rules/{id}/resume
 // (PermissionRemediationManage). Idempotent; returns the updated rule.
 func (h *Handler) ResumeApprovalRule(w http.ResponseWriter, r *http.Request) {
+	claims := auth.GetClaims(r.Context())
+	if claims == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid rule id"})
 		return
 	}
-	rule, err := h.service.ResumeApprovalRule(id)
+	rule, err := h.service.ResumeApprovalRule(claims.UserID, id)
 	if err != nil {
+		if errors.Is(err, errRuleAdminRequired) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}

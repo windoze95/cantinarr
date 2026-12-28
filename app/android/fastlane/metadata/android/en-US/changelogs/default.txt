@@ -1,5 +1,1 @@
-Pick an allowed folder for a new movie or series when folder choice is enabled. Admins can set a default per library.
-
-If a requested folder is unavailable, approval requires an admin to choose an allowed replacement in the same library. Cantinarr won't switch folders automatically.
-
-When season status is available, only the requested TV seasons show Pending.
+With Cantinarr server 1.4.2, admins can remove users whose requests are settled. If unfinished work blocks removal, the app explains what to review before trying again. Request and issue history keep the user's name and mark it as deleted.

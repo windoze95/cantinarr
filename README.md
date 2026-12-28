@@ -50,6 +50,8 @@ Cantinarr lets your household and friends browse and request movies, TV shows, e
 
 ## Getting started
 
+**Keep first setup private.** The first person to finish setup becomes the administrator. Restrict access to yourself or a trusted network until you create that account. Wait until then to allow public or untrusted access through a reverse proxy, tunnel, or port forwarding. If a fresh install shows a sign-in screen instead of setup, stop and investigate before entering credentials or connecting services.
+
 Run the server with [Docker](https://docs.cantinarr.com/install/docker/), [Unraid](https://docs.cantinarr.com/install/platforms/), or a [Linux binary](https://docs.cantinarr.com/install/linux/), then follow the [setup guide](https://docs.cantinarr.com/start/quickstart/) to connect your services and invite your household.
 
 The web app is included. Mobile apps connect to your server. Install the iPhone and iPad app from the App Store or the Android app from Google Play:

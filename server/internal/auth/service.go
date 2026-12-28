@@ -16,6 +16,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/windoze95/cantinarr-server/internal/mediaserver"
+	"github.com/windoze95/cantinarr-server/internal/requestquota"
 	"github.com/windoze95/cantinarr-server/internal/secrets"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -1036,7 +1037,7 @@ func (s *Service) DeleteUser(actorID, userID int64) error {
 		return ErrCannotDeleteSelf
 	}
 
-	tx, err := s.db.Begin()
+	tx, err := requestquota.Begin(s.db)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
@@ -1061,6 +1062,17 @@ func (s *Service) DeleteUser(actorID, userID int64) error {
 		if adminCount <= 1 {
 			return ErrLastAdmin
 		}
+	}
+
+	var permitted bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND role='admin')`, actorID).Scan(&permitted); err != nil {
+		return fmt.Errorf("check deletion authority: %w", err)
+	}
+	if !permitted {
+		return errDeleteUserForbidden
+	}
+	if err := prepareUserDeletion(tx, userID); err != nil {
+		return err
 	}
 
 	// Clear references that lack ON DELETE CASCADE before removing the user.

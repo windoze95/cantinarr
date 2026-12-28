@@ -11,7 +11,8 @@ import (
 func loadRequestAlert(db reader, id int64) (requestAlert, error) {
 	a := requestAlert{}
 	a.Subject.RequestID = id
-	err := db.QueryRow(`SELECT r.title,r.media_type,u.username,r.user_id,COALESCE(r.book_format,''),r.tmdb_id,COALESCE(r.tvdb_id,0),COALESCE(r.foreign_id,''),COALESCE(r.instance_id,''),COALESCE(i.name,'') FROM request_log r JOIN users u ON u.id=r.user_id LEFT JOIN service_instances i ON i.id=r.instance_id WHERE r.id=?`, id).Scan(&a.Title, &a.MediaType, &a.Username, &a.UserID, &a.BookFormat, &a.Subject.TmdbID, &a.TvdbID, &a.Subject.ForeignID, &a.Subject.InstanceID, &a.Subject.Library)
+	err := db.QueryRow(`SELECT r.title,r.media_type,COALESCE(u.username,''),COALESCE(u.id,0),COALESCE(r.book_format,''),r.tmdb_id,COALESCE(r.tvdb_id,0),COALESCE(r.foreign_id,''),COALESCE(r.instance_id,''),COALESCE(i.name,'') FROM request_log r LEFT JOIN users u ON u.id=r.user_id LEFT JOIN service_instances i ON i.id=r.instance_id
+		WHERE r.id=? AND (u.id IS NOT NULL OR (r.media_type='book' AND EXISTS(SELECT 1 FROM book_request_waiters w WHERE w.request_id=r.id)))`, id).Scan(&a.Title, &a.MediaType, &a.Username, &a.UserID, &a.BookFormat, &a.Subject.TmdbID, &a.TvdbID, &a.Subject.ForeignID, &a.Subject.InstanceID, &a.Subject.Library)
 	a.Subject.Title, a.Subject.MediaType = a.Title, a.MediaType
 	return a, err
 }
@@ -84,6 +85,9 @@ func (s *Service) NotifyUser(_ int64, kind string, data map[string]interface{}) 
 		return
 	}
 	a, err := loadRequestAlert(s.db, id)
+	if err == sql.ErrNoRows {
+		return
+	}
 	if err != nil {
 		s.recordError(err)
 		return
@@ -98,10 +102,16 @@ func (s *Service) NotifyUser(_ int64, kind string, data map[string]interface{}) 
 		} else {
 			return
 		}
-		_ = s.db.QueryRow(`SELECT COALESCE(approved_by,0) FROM request_log WHERE id=?`, id).Scan(&a.ActorID)
+		var reviewed bool
+		err = s.db.QueryRow(`SELECT COALESCE(approved_by,0), COALESCE(approved_by,deleted_approved_by) IS NOT NULL
+			FROM request_log WHERE id=?`, id).Scan(&a.ActorID, &reviewed)
+		if err != nil {
+			s.recordError(err)
+			return
+		}
 		// Legacy parked-book completion can refresh a subscriber using the
 		// decision event without any human decision. It is not an approval.
-		if a.Kind == RequestApproved && a.ActorID == 0 {
+		if a.Kind == RequestApproved && !reviewed {
 			return
 		}
 		s.recordError(s.queueEvent(fmt.Sprintf("decision:%d:%s", id, a.Kind), a))
@@ -137,7 +147,8 @@ func (s *Service) ReportChanged(kind string, id, actorID, occurrence int64) {
 	}
 	a := requestAlert{Kind: kind, IssueID: id, ActorID: actorID}
 	a.Subject.IssueID = id
-	err := s.db.QueryRow(`SELECT i.title,i.media_type,COALESCE(i.tmdb_id,0),COALESCE(i.instance_id,''),i.reporter_id,u.username FROM issues i JOIN users u ON u.id=i.reporter_id WHERE i.id=? AND i.source='user'`, id).Scan(&a.Title, &a.MediaType, &a.Subject.TmdbID, &a.Subject.InstanceID, &a.UserID, &a.Username)
+	err := s.db.QueryRow(`SELECT i.title,i.media_type,COALESCE(i.tmdb_id,0),COALESCE(i.instance_id,''),COALESCE(u.id,0),COALESCE(u.username,'')
+		FROM issues i LEFT JOIN users u ON u.id=i.reporter_id WHERE i.id=? AND i.source='user'`, id).Scan(&a.Title, &a.MediaType, &a.Subject.TmdbID, &a.Subject.InstanceID, &a.UserID, &a.Username)
 	if err == sql.ErrNoRows {
 		return
 	}
