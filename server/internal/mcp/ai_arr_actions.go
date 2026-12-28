@@ -91,11 +91,12 @@ func prepareReleaseAction(reader settingsReader, raw json.RawMessage) (preparedA
 	lc, _ := reader.(*lidarr.Client)
 	var plan preparedAIAction
 	err := resolveScopedRelease(rc, sc, cc, lc, input, func(target string, identity any, candidate ReleaseCandidate, guid string) error {
-		if candidate.Reference == "" || candidate.Title == "" {
+		if candidate.Reference != input.GUID || candidate.Title == "" {
 			return fmt.Errorf("could not verify the selected release")
 		}
 		diff := []string{
 			fmt.Sprintf("Send %q to the download client for %q.", candidate.Title, target),
+			"Release reference: " + candidate.Reference,
 			fmt.Sprintf("Indexer: %s (#%d). Quality: %s. Protocol: %s. Size: %d bytes.",
 				candidate.Indexer, candidate.IndexerID, candidate.Quality, candidate.Protocol, candidate.Size),
 		}
@@ -243,6 +244,20 @@ func prepareQueueAction(reader settingsReader, kind string, raw json.RawMessage)
 	}))
 }
 
+func libraryReviewTitle(title string, libraryID, year int) string {
+	if year > 0 {
+		title += fmt.Sprintf(" (%d)", year)
+	}
+	return fmt.Sprintf("%s · library ID #%d", title, libraryID)
+}
+
+func mediaReleaseYear(date *time.Time) int {
+	if date == nil || date.IsZero() {
+		return 0
+	}
+	return date.Year()
+}
+
 func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage) (preparedAIAction, error) {
 	var input aiMediaAction
 	if err := decodeStrictToolInput(raw, &input); err != nil {
@@ -305,10 +320,7 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 				return preparedAIAction{}, fmt.Errorf("could not verify the book in this library")
 			}
 			title, identity, scope = book.Title, []any{book.ID, book.ForeignBookID, book.AuthorID, book.MediaType, book.Monitored}, "this book"
-			libraryID = book.ID
-			if book.ReleaseDate != nil && !book.ReleaseDate.IsZero() {
-				year = book.ReleaseDate.Year()
-			}
+			libraryID, year = book.ID, mediaReleaseYear(book.ReleaseDate)
 			run = func() error { return c.TriggerBookSearch([]int{book.ID}) }
 			break
 		}
@@ -340,10 +352,7 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 				return preparedAIAction{}, fmt.Errorf("could not verify the album in this library")
 			}
 			title, identity, scope = album.Title, []any{album.ID, album.ForeignAlbumID, album.ArtistID, album.Monitored}, "this album"
-			libraryID = album.ID
-			if album.ReleaseDate != nil && !album.ReleaseDate.IsZero() {
-				year = album.ReleaseDate.Year()
-			}
+			libraryID, year = album.ID, mediaReleaseYear(album.ReleaseDate)
 			run = func() error { return c.TriggerAlbumSearch([]int{album.ID}) }
 			break
 		}
@@ -369,10 +378,7 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 	if title == "" || libraryID <= 0 || run == nil {
 		return preparedAIAction{}, fmt.Errorf("the selected library target could not be verified")
 	}
-	if year > 0 {
-		title += fmt.Sprintf(" (%d)", year)
-	}
-	title += fmt.Sprintf(" · library ID #%d", libraryID)
+	title = libraryReviewTitle(title, libraryID, year)
 	diff := []string{fmt.Sprintf("Start an automatic search for %s (%q). Matching releases may download.", scope, title)}
 	execute := reviewedDispatch(run)
 	if importPass != nil {

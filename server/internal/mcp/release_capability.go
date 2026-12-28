@@ -188,7 +188,8 @@ func resolveScopedRelease(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.Cli
 			return err
 		}
 		movie := matchingMovies[0]
-		return resolved(safeReleaseText(movie.Title, capabilities), movie,
+		target := libraryReviewTitle(safeReleaseText(movie.Title, capabilities), movie.ID, movie.Year)
+		return resolved(target, movie,
 			exactReleaseCandidate(releases, capabilities, guid, params.IndexerID, radarrReleaseCandidates), guid)
 
 	case "tv":
@@ -243,11 +244,12 @@ func resolveScopedRelease(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.Cli
 		if err != nil {
 			return err
 		}
-		target := fmt.Sprintf("%s, season %d", series.Title, *params.SeasonNumber)
+		target := libraryReviewTitle(safeReleaseText(series.Title, capabilities), series.ID, series.Year)
+		target += fmt.Sprintf(", season %d", *params.SeasonNumber)
 		if params.EpisodeNumber != nil {
-			target += fmt.Sprintf(", episode %d", *params.EpisodeNumber)
+			target += fmt.Sprintf(", episode %d (episode ID #%d)", *params.EpisodeNumber, episodeID)
 		}
-		return resolved(safeReleaseText(target, capabilities),
+		return resolved(target,
 			[]any{series.ID, series.TmdbID, series.TvdbID, series.QualityProfileID, episodeID},
 			exactReleaseCandidate(releases, capabilities, guid, params.IndexerID, sonarrReleaseCandidates), guid)
 
@@ -271,7 +273,8 @@ func resolveScopedRelease(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.Cli
 		if err != nil {
 			return err
 		}
-		return resolved(safeReleaseText(book.Title, capabilities), []any{book.ID, book.ForeignBookID, book.MediaType, book.AuthorID},
+		target := libraryReviewTitle(safeReleaseText(book.Title, capabilities), book.ID, mediaReleaseYear(book.ReleaseDate))
+		return resolved(target, []any{book.ID, book.ForeignBookID, book.MediaType, book.AuthorID},
 			exactReleaseCandidate(releases, capabilities, guid, params.IndexerID, chaptarrReleaseCandidates), guid)
 
 	case "music":
@@ -294,7 +297,8 @@ func resolveScopedRelease(rc *radarr.Client, sc *sonarr.Client, cc *chaptarr.Cli
 		if err != nil {
 			return err
 		}
-		return resolved(safeReleaseText(album.Title, capabilities), []any{album.ID, album.ForeignAlbumID, album.ArtistID},
+		target := libraryReviewTitle(safeReleaseText(album.Title, capabilities), album.ID, mediaReleaseYear(album.ReleaseDate))
+		return resolved(target, []any{album.ID, album.ForeignAlbumID, album.ArtistID},
 			exactReleaseCandidate(releases, capabilities, guid, params.IndexerID, lidarrReleaseCandidates), guid)
 
 	default:
