@@ -120,7 +120,7 @@ type aiQueueIdentity struct {
 
 type queueActionClient interface {
 	RemoveQueueItem(id int, removeFromClient, blocklist, skipRedownload, changeCategory bool) error
-	GetFailedDownloadPolicy() (bool, error)
+	GetFailedDownloadPolicySetting() (*bool, error)
 	GetPostImportCategory(name string) (string, error)
 }
 
@@ -207,6 +207,7 @@ func prepareQueueAction(reader settingsReader, kind string, raw json.RawMessage)
 	blocklist := operation == "blocklist_search" || operation == "blocklist_only"
 	skipRedownload := operation == "blocklist_only"
 	var category string
+	var autoReplace *bool
 	switch operation {
 	case "change_category":
 		var err error
@@ -220,18 +221,24 @@ func prepareQueueAction(reader settingsReader, kind string, raw json.RawMessage)
 	case "blocklist_only":
 		diff = append(diff, "Remove the queue entry, delete the download and blocklist the release without starting a replacement search.")
 	case "blocklist_search":
-		autoReplace, err := client.GetFailedDownloadPolicy()
-		if err != nil {
+		var err error
+		autoReplace, err = client.GetFailedDownloadPolicySetting()
+		if err != nil || autoReplace == nil {
 			return preparedAIAction{}, fmt.Errorf("could not verify the service's failed-download settings")
 		}
 		diff = append(diff, "Remove the queue entry, delete the download and blocklist the release.")
-		if autoReplace {
+		if *autoReplace {
 			diff = append(diff, "This service is configured to look for a replacement.")
 		} else {
 			diff = append(diff, "This service is not configured to look for a replacement.")
 		}
 	}
-	return aiActionPlan(identity.Title, diff, []any{identity, operation, category}, reviewedDispatch(func() error {
+	witness := []any{identity, operation, category}
+	if autoReplace != nil {
+		// Older previews could not distinguish an absent setting from false.
+		witness = append(witness, *autoReplace)
+	}
+	return aiActionPlan(identity.Title, diff, witness, reviewedDispatch(func() error {
 		return client.RemoveQueueItem(identity.QueueID, !keepDownload, blocklist, skipRedownload, keepDownload)
 	}))
 }
@@ -250,6 +257,7 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 		return preparedAIAction{}, fmt.Errorf("invalid season or episode scope")
 	}
 	var title, scope string
+	var libraryID, year int
 	var identity any
 	var run, importPass func() error
 	switch c := reader.(type) {
@@ -262,6 +270,7 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 			return preparedAIAction{}, fmt.Errorf("could not verify the movie in this library")
 		}
 		title, identity, scope = movie.Title, movie, "this movie"
+		libraryID, year = movie.ID, movie.Year
 		run = func() error { return c.TriggerMoviesSearch([]int{movie.ID}) }
 		if rescan {
 			run = func() error { return c.RescanMovie(movie.ID) }
@@ -276,6 +285,7 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 			return preparedAIAction{}, fmt.Errorf("could not verify the series in this library")
 		}
 		title, identity, scope = series.Title, []any{series.ID, series.TvdbID, series.TmdbID, series.QualityProfileID, series.RootFolderPath}, "this series"
+		libraryID, year = series.ID, series.Year
 		if rescan {
 			run = func() error { return c.RescanSeries(series.ID) }
 			importPass = c.ProcessMonitoredDownloads
@@ -295,6 +305,10 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 				return preparedAIAction{}, fmt.Errorf("could not verify the book in this library")
 			}
 			title, identity, scope = book.Title, []any{book.ID, book.ForeignBookID, book.AuthorID, book.MediaType, book.Monitored}, "this book"
+			libraryID = book.ID
+			if book.ReleaseDate != nil && !book.ReleaseDate.IsZero() {
+				year = book.ReleaseDate.Year()
+			}
 			run = func() error { return c.TriggerBookSearch([]int{book.ID}) }
 			break
 		}
@@ -303,6 +317,7 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 			return preparedAIAction{}, fmt.Errorf("could not verify the author in this library")
 		}
 		title, identity, scope = author.AuthorName, author, "all monitored books by this author"
+		libraryID = author.ID
 		run = func() error { return c.TriggerAuthorSearch(author.ID) }
 		if rescan {
 			scope = "this author"
@@ -325,6 +340,10 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 				return preparedAIAction{}, fmt.Errorf("could not verify the album in this library")
 			}
 			title, identity, scope = album.Title, []any{album.ID, album.ForeignAlbumID, album.ArtistID, album.Monitored}, "this album"
+			libraryID = album.ID
+			if album.ReleaseDate != nil && !album.ReleaseDate.IsZero() {
+				year = album.ReleaseDate.Year()
+			}
 			run = func() error { return c.TriggerAlbumSearch([]int{album.ID}) }
 			break
 		}
@@ -333,6 +352,7 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 			return preparedAIAction{}, fmt.Errorf("could not verify the artist in this library")
 		}
 		title, identity, scope = artist.ArtistName, artist, "all monitored albums by this artist"
+		libraryID = artist.ID
 		run = func() error { return c.TriggerArtistSearch(artist.ID) }
 		if rescan {
 			scope = "this artist"
@@ -346,9 +366,13 @@ func prepareMediaAction(reader settingsReader, kind string, raw json.RawMessage)
 			identity = []any{artist, albums}
 		}
 	}
-	if title == "" || run == nil {
+	if title == "" || libraryID <= 0 || run == nil {
 		return preparedAIAction{}, fmt.Errorf("the selected library target could not be verified")
 	}
+	if year > 0 {
+		title += fmt.Sprintf(" (%d)", year)
+	}
+	title += fmt.Sprintf(" · library ID #%d", libraryID)
 	diff := []string{fmt.Sprintf("Start an automatic search for %s (%q). Matching releases may download.", scope, title)}
 	execute := reviewedDispatch(run)
 	if importPass != nil {

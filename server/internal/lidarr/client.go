@@ -1143,11 +1143,17 @@ func (c *Client) MarkHistoryFailed(historyID int64) error {
 // GetFailedDownloadPolicy reports autoRedownloadFailed: whether Lidarr itself
 // searches for a replacement when a grab is marked failed.
 func (c *Client) GetFailedDownloadPolicy() (autoRedownloadFailed bool, err error) {
+	setting, err := c.GetFailedDownloadPolicySetting()
+	return setting != nil && *setting, err
+}
+
+// GetFailedDownloadPolicySetting preserves missing or null as unknown for action reviews.
+func (c *Client) GetFailedDownloadPolicySetting() (*bool, error) {
 	var config struct {
-		AutoRedownloadFailed bool `json:"autoRedownloadFailed"`
+		AutoRedownloadFailed *bool `json:"autoRedownloadFailed"`
 	}
 	if err := c.do("GET", "/api/v1/config/downloadclient", nil, &config); err != nil {
-		return false, fmt.Errorf("lidarr download client config: %w", err)
+		return nil, fmt.Errorf("lidarr download client config: %w", err)
 	}
 	return config.AutoRedownloadFailed, nil
 }
