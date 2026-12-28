@@ -12,6 +12,7 @@ from unittest.mock import patch
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import ios_beta
 import testflight_distribute as td  # noqa: E402
 
 
@@ -45,7 +46,7 @@ class FakeClient:
         if path.startswith("/v1/betaGroups/"):
             return 200, self.group
         if path.startswith("/v1/builds?"):
-            return 200, {"data": self.builds}
+            return 200, {"data": self.builds, "meta": {"paging": {"total": len(self.builds)}}}
         if "/buildBetaDetail" in path:
             return 200, {"data": {"attributes": {"externalBuildState": self.beta_state}}}
         raise AssertionError(f"unexpected request {method} {path}")
@@ -122,17 +123,15 @@ class DistributionTests(unittest.TestCase):
         source = {"sha": "a" * 40, "ref": "refs/heads/main", "channel": "beta"}
         client = FakeClient()
         output = io.StringIO()
-        environment = {
-            "SOURCE_JSON": json.dumps(source), "APP_STORE_CONNECT_KEY_ID": "test",
-            "APP_STORE_CONNECT_ISSUER_ID": "test", "APP_STORE_CONNECT_API_KEY_B64": "dGVzdA==",
-            "GITHUB_STEP_SUMMARY": "",
-        }
-        argv = ["testflight_distribute.py", "--group-id", GROUP_ID, "--group-name", "Public Beta",
-                "--app-version", "0.1.0", "--build-number", "432"]
-        with patch.dict(os.environ, environment), patch.object(sys, "argv", argv), \
-                patch.object(td, "Client", return_value=client), \
+        source.update(version="2.0.0", build_number="600")
+        notes = [{"type": "betaBuildLocalizations", "id": "notes", "attributes": {"locale": "en-US", "whatsNew": "tested"}}]
+        with patch.dict(os.environ, {"SOURCE_JSON": json.dumps(source)}), \
+                patch.object(ios_beta, "verify"), patch.object(client, "get_all", side_effect=[notes, notes, []]), \
                 patch("release_control.branch_state", side_effect=branches), redirect_stdout(output):
-            td.main()
+            try:
+                ios_beta.finish(client, source, "tested", 0, lambda: None)
+            except td.ReleasePaused:
+                print("::notice::Publishing paused")
         return client, output.getvalue()
 
     def test_freeze_after_processing_exits_cleanly_without_review_or_distribution(self):
@@ -150,7 +149,7 @@ class DistributionTests(unittest.TestCase):
         self.assertNotIn("added build", log)
 
     def test_changed_source_still_fails_distribution(self):
-        with self.assertRaises(SystemExit) as error:
+        with self.assertRaises(td.ApiError) as error:
             self.run_distribution([{"main": "b" * 40}])
         self.assertIn("superseded", str(error.exception))
 

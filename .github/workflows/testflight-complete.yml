@@ -1,0 +1,51 @@
+name: Complete TestFlight
+on:
+  workflow_run:
+    workflows: [Deploy to TestFlight, Test a PR on my phone]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      producer:
+        description: Successful upload run ID (retry completion only)
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+concurrency:
+  group: testflight-deploy
+  cancel-in-progress: false
+jobs:
+  complete:
+    if: github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    environment: appstore-publishing
+    timeout-minutes: 55
+    env:
+      PRODUCER: ${{ inputs.producer || github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt || 1 }}
+      IOS_READY: ${{ vars.IOS_PUBLISHING_READY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          python3 -m pip install --no-cache-dir --only-binary=:all: "pyjwt[crypto]==2.15.1" "cryptography==50.0.2"
+      - name: Verify upload, publish test notes and verify audience
+        id: beta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASC_KEY_ID: ${{ secrets.IOS_PUBLISH_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_PUBLISH_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.IOS_PUBLISH_KEY_B64 }}
+        run: python3 scripts/ios_beta.py
+      - name: Record completion
+        if: steps.beta.outputs.completed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-beta-${{ env.PRODUCER }}-${{ env.ATTEMPT }}
+          path: release.json
+          if-no-files-found: error

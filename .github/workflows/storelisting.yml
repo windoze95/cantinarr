@@ -12,6 +12,9 @@ on:
       - ".github/workflows/storelisting.yml"
   workflow_dispatch:
     inputs:
+      ios_candidate:
+        description: Current release/X.Y.Z for iOS only (dispatch on main with platform ios)
+        type: string
       platform:
         description: "Which store listing to push"
         type: choice
@@ -29,6 +32,9 @@ permissions:
 jobs:
   source:
     uses: ./.github/workflows/prepare-mobile.yml
+
+    with:
+      ios_candidate: ${{ inputs.platform == 'ios' && inputs.ios_candidate || '' }}
 
   gate:
     needs: [source]
@@ -90,34 +96,32 @@ jobs:
 
   appstore-listing:
     needs: [source, gate]
-    if: needs.source.outputs.enabled == 'true' && (github.event_name == 'push' || inputs.platform == 'both' || inputs.platform == 'ios')
+    if: github.ref == 'refs/heads/main' && github.ref_protected && needs.source.outputs.enabled == 'true' && (github.event_name == 'push' || inputs.platform == 'both' || inputs.platform == 'ios')
     concurrency:
       group: testflight-deploy
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: app/ios
+    environment: appstore-publishing
+    env:
+      IOS_READY: ${{ vars.IOS_PUBLISHING_READY }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
-
-      - name: Set up Ruby
-        uses: ruby/setup-ruby@v1
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.3"
-
-      - name: Push metadata and screenshots
+          ruby-version: '3.3'
+      - run: gem install fastlane --version 2.241.2 --no-document
+      - name: Read selected listing as data
         env:
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_API_KEY_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_B64 }}
-          GH_TOKEN: ${{ github.token }}
           SOURCE_JSON: ${{ needs.source.outputs.source }}
-        run: |
-          VERSION=$(grep '^version:' ../pubspec.yaml | sed 's/version: //' | sed 's/+.*//')
-          gem install fastlane --version 2.241.2 --no-document
-          python3 ../../scripts/release_control.py current
-          APP_VERSION=$VERSION fastlane metadata
+        run: python3 scripts/ios_evidence.py listing
+      - name: Reconcile editable listing
+        working-directory: app/ios
+        env:
+          ASC_KEY_ID: ${{ secrets.IOS_PUBLISH_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.IOS_PUBLISH_ISSUER_ID }}
+          ASC_KEY_B64: ${{ secrets.IOS_PUBLISH_KEY_B64 }}
+        run: fastlane metadata
