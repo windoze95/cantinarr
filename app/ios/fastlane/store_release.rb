@@ -152,6 +152,7 @@ class StoreRelease
     end
     reviews!
     version!(EDIT)
+    check(current_phase == @phase) if defined?(@phase)
   end
 
   def text(name)
@@ -196,7 +197,7 @@ class StoreRelease
     categories = { "primaryCategory" => ref("appCategories", primary), "secondaryCategory" => ref("appCategories", secondary) }
     unless categories.all? { |k, v| link(row, k) == v }
       check(write && EDIT.include?(attrs(row)["state"]))
-      patch("appInfos", @info, {}, categories) { editable!(edit_info: true) }
+      patch_listing("appInfos", @info, {}, categories)
     end
     [["appInfoLocalizations", info_id, info], ["appStoreVersionLocalizations", copy_id, copy],
      ["appStoreVersions", @vid, { "copyright" => copyright }]].each do |type, key, expected|
@@ -205,8 +206,24 @@ class StoreRelease
       changed = expected.reject { |k, v| attrs(remote)[k] == v }
       next if changed.empty?
       check(write && (type != "appInfoLocalizations" || EDIT.include?(attrs(row)["state"])))
-      patch(type, key, changed) { editable!(edit_info: type == "appInfoLocalizations") }
+      patch_listing(type, key, changed)
     end
+  end
+
+  # Only an immediate loss across a confirmed edit can authorize repair.
+  # Pin absence for subsequent edits and restore once after the copy readback.
+  def patch_listing(type, key, attributes, relationships = {})
+    result = patch(type, key, attributes, relationships) do
+      editable!(edit_info: %w[appInfos appInfoLocalizations].include?(type), attaching: relationships["build"])
+    end
+    after = current_phase
+    return if after == @phase
+
+    check(@phase && after.nil? && result && id(result, type) == key)
+    check(attributes.all? { |name, value| attrs(result)[name] == value })
+    check(relationships.all? { |name, value| link(result, name) == value })
+    @phase = nil
+    @repair_phase = true
   end
 
   def listing(mode = "AFTER_APPROVAL", production: false)
@@ -236,7 +253,7 @@ class StoreRelease
     @mode = attrs(v)["releaseType"]
     check(@mode == mode || (@mode == "AFTER_APPROVAL" && mode == "MANUAL"))
     editable!
-    phase! if get("appStoreVersions/#{@vid}/relationships/appStoreVersionPhasedRelease")
+    @phase = current_phase
     gallery(@vid, repair: true)
     copy!(write: true)
     editable!
@@ -244,11 +261,11 @@ class StoreRelease
     gallery(@vid)
     editable!
     if mode != @mode
-      patch("appStoreVersions", @vid, "releaseType" => mode)
+      patch_listing("appStoreVersions", @vid, "releaseType" => mode)
       @mode = mode
       editable!
     end
-    phase!(true) if @phase || production
+    phase!(true) if @phase || @repair_phase || production
   end
 
   def build!
@@ -271,21 +288,30 @@ class StoreRelease
     ref("builds", bid)
   end
 
-  def phase!(create_missing = false)
-    rel = get("appStoreVersions/#{@vid}/relationships/appStoreVersionPhasedRelease")
-    if !rel && create_missing
-      created = create("appStoreVersionPhasedReleases", { "phasedReleaseState" => "INACTIVE" },
-                       "appStoreVersion" => ref("appStoreVersions", @vid)) do
-        editable! { check(get("appStoreVersions/#{@vid}/relationships/appStoreVersionPhasedRelease").nil?) }
-      end
-      @phase = id(created, "appStoreVersionPhasedReleases")
-      return phase!
-    end
+  def current_phase
+    path = "appStoreVersions/#{@vid}/relationships/appStoreVersionPhasedRelease"
+    rel = get(path)
+    return nil if rel.nil?
+
     pid = id(rel, "appStoreVersionPhasedReleases")
     row = get("appStoreVersions/#{@vid}/appStoreVersionPhasedRelease")
-    check((!@phase || @phase == pid) && id(row, "appStoreVersionPhasedReleases") == pid &&
-          attrs(row)["phasedReleaseState"] == "INACTIVE" && !attrs(row)["startDate"])
-    @phase = pid
+    check(id(row, "appStoreVersionPhasedReleases") == pid && attrs(row)["phasedReleaseState"] == "INACTIVE" &&
+          !attrs(row)["startDate"] && get(path) == rel)
+    pid
+  end
+
+  def phase!(create_missing = false)
+    check(current_phase == @phase)
+    if @phase.nil? && create_missing
+      created = create("appStoreVersionPhasedReleases", { "phasedReleaseState" => "INACTIVE" },
+                       "appStoreVersion" => ref("appStoreVersions", @vid)) do
+        editable! { check(current_phase.nil?) }
+      end
+      @phase = id(created, "appStoreVersionPhasedReleases")
+      @repair_phase = false
+      check(current_phase == @phase)
+    end
+    check(@phase)
   end
 
   def readiness!
@@ -347,9 +373,7 @@ class StoreRelease
     readiness!
     attached = get("appStoreVersions/#{@vid}/relationships/build")
     if attached.nil?
-      patch("appStoreVersions", @vid, {}, "build" => target) do
-        editable!(attaching: target)
-      end
+      patch_listing("appStoreVersions", @vid, {}, "build" => target)
     end
     check(get("appStoreVersions/#{@vid}/relationships/build") == target)
     phase!(true)

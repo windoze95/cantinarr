@@ -58,7 +58,22 @@ class StoreRelease
       end
     end
     check(sets.keys.sort == COUNTS.keys.sort)
+    if version == @vid
+      membership = sets.transform_values(&:first)
+      @gallery_sets ||= membership
+      check(@gallery_sets == membership)
+    end
     sets
+  end
+
+  # Child endpoints can still serve a detached set. Re-read the complete
+  # parent mapping after the child reads, including for each upload part.
+  def gallery_write!(&inventory_check)
+    editable!(&inventory_check)
+    rows = all("appStoreVersionLocalizations/#{@gallery_locale}/appScreenshotSets")
+    current = rows.to_h { |set| [attrs(set).fetch("screenshotDisplayType"), id(set, "appScreenshotSets")] }
+    check(rows.size == current.size && current == @gallery_sets)
+    check(locales("appStoreVersions/#{@vid}", "appStoreVersionLocalizations").fetch("en-US") == @gallery_locale)
   end
 
   def drift(sets)
@@ -97,7 +112,7 @@ class StoreRelease
       end
       check(repair && change && change.first != :wait && !attempted.include?(change))
       attempted << change
-      guard = -> { editable! { check(inventory(version) == first) } }
+      guard = -> { gallery_write! { check(inventory(version) == first) } }
       kind, target, value = change
       case kind
       when :order
@@ -117,24 +132,17 @@ class StoreRelease
     shot = create("appScreenshots", asset.slice("fileName", "fileSize"), { "appScreenshotSet" => ref("appScreenshotSets", sid) }, &guard)
     aid = id(shot, "appScreenshots")
     check(attrs(shot).slice("fileName", "fileSize") == asset.slice("fileName", "fileSize"))
-    # A reservation may not be visible yet. Its parent set must still be linked.
-    linked = lambda do
-      editable! do
-        sets = all("appStoreVersionLocalizations/#{@gallery_locale}/appScreenshotSets")
-        check(sets.count { |set| id(set, "appScreenshotSets") == sid } == 1)
-      end
-    end
     offset = 0
     attrs(shot).fetch("uploadOperations").each do |op|
       check(op["method"] == "PUT" && URI(op["url"]).scheme == "https" && op["offset"] == offset &&
             op["length"].positive? && offset + op["length"] <= bytes.size)
       headers = op.fetch("requestHeaders").to_h { |h| [h.fetch("name"), h.fetch("value")] }
-      linked.call
+      gallery_write!
       response = Spaceship::ConnectAPI::FileUploader.client.put(op["url"], bytes.byteslice(offset, op["length"]), headers)
       check(response.status.between?(200, 299))
       offset += op["length"]
     end
     check(offset == bytes.size)
-    patch("appScreenshots", aid, { "uploaded" => true, "sourceFileChecksum" => asset["sourceFileChecksum"] }, &linked)
+    patch("appScreenshots", aid, { "uploaded" => true, "sourceFileChecksum" => asset["sourceFileChecksum"] }) { gallery_write! }
   end
 end
