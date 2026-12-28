@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/windoze95/cantinarr-server/internal/auth"
 	"github.com/windoze95/cantinarr-server/internal/chaptarr"
 	"github.com/windoze95/cantinarr-server/internal/db"
@@ -50,6 +54,204 @@ func TestAllReleaseRenderersHideOpaqueAndSignedCapabilities(t *testing.T) {
 			if len(test.candidates) != 1 || test.candidates[0].Reference != releaseGUIDReference(test.rawGUID) ||
 				!strings.Contains(test.text, releaseGUIDReference(test.rawGUID)) {
 				t.Fatalf("canonical reference missing: text=%q candidates=%+v", test.text, test.candidates)
+			}
+		})
+	}
+}
+
+func TestGrabReleaseReviewDistinguishesIdenticalSonarrCandidates(t *testing.T) {
+	guids := []string{"opaque-fixture-capability", "https://indexer.invalid/signed-fixture-path?token=fixture-secret"}
+	var searches atomic.Int32
+	var dropFirst atomic.Bool
+	writes := &callRecorder{}
+	arr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			writes.record(r)
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		switch r.URL.RequestURI() {
+		case "/api/v3/series":
+			fmt.Fprint(w, `[{"id":3,"tmdbId":42,"title":"Test Show","year":2026}]`)
+		case "/api/v3/episode?seriesId=3&seasonNumber=2":
+			fmt.Fprint(w, `[{"id":55,"seriesId":3,"seasonNumber":2,"episodeNumber":7}]`)
+		case "/api/v3/release?episodeId=55":
+			searches.Add(1)
+			var releases []map[string]any
+			for i, guid := range guids {
+				if i == 0 && dropFirst.Load() {
+					continue
+				}
+				releases = append(releases, map[string]any{
+					"guid": guid, "title": "Test.Show.S02E07", "indexerId": 9, "indexer": "Test Indexer",
+					"size": 4096, "protocol": "usenet", "quality": map[string]any{"quality": map[string]string{"name": "HDTV"}},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(releases)
+		default:
+			t.Errorf("unexpected read: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(arr.Close)
+	server := newSettingsToolServer(t, []*instance.Instance{{
+		ServiceType: "sonarr", Name: "Shows", URL: arr.URL, APIKey: "fixture", IsDefault: true,
+	}})
+	sessions := auth.NewService(server.profileProposals.db, "isolated test signing key")
+	session, err := sessions.Setup("admin", "synthetic-test-password", "Test app", "test-installation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, _, err := sessions.AuthenticateToken(session.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.SetCallAuthorizer(func(ctx context.Context, c CallContext) (string, error) {
+		return sessions.AuthorizeInteractiveToolCall(ctx, c.UserID, c.DeviceID, c.RequireSharedAI)
+	})
+	caller := CallContext{UserID: claims.UserID, DeviceID: claims.DeviceID, Origin: OriginInteractiveChat, InteractiveTurnID: "chat"}
+	review := NewProfileProposalHandler(server)
+	router := chi.NewRouter()
+	router.Use(sessions.AuthMiddleware, auth.RequirePermission(auth.PermissionInstancesManage))
+	router.Get("/proposals/{id}", review.Get)
+	router.Post("/proposals/{id}/approve", review.Approve)
+	assertSafe := func(text string) {
+		t.Helper()
+		for _, sentinel := range []string{guids[0], "signed-fixture-path", "fixture-secret"} {
+			if strings.Contains(text, sentinel) {
+				t.Fatal("raw release capability escaped the server")
+			}
+		}
+	}
+	request := func(method string, id int64, token string, want int) ProfileChangeProposal {
+		t.Helper()
+		url := fmt.Sprintf("/proposals/%d", id)
+		if method == "POST" {
+			url += "/approve"
+		}
+		r := httptest.NewRequest(method, url+"?review=1", nil)
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		assertSafe(w.Body.String())
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, url, w.Code, want, w.Body)
+		}
+		var proposal ProfileChangeProposal
+		if want == 200 {
+			if err := json.Unmarshal(w.Body.Bytes(), &proposal); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return proposal
+	}
+
+	ctx := context.Background()
+	const scope = `"media_type":"tv","tmdb_id":42,"season_number":2,"episode_number":7`
+	search, err := server.ExecuteTool(ctx, "search_releases", json.RawMessage(`{`+scope+`}`), caller)
+	if err != nil || len(search.ReleaseCandidates) != 2 || searches.Load() != 1 {
+		t.Fatalf("search failed: %v, searches=%d", err, searches.Load())
+	}
+	assertSafe(search.Text)
+	var reviews [2]ProfileChangeProposal
+	for i, candidate := range search.ReleaseCandidates {
+		if candidate.Reference != releaseGUIDReference(guids[i]) || !strings.Contains(search.Text, candidate.Reference) || candidate.IndexerID != 9 {
+			t.Fatal("search did not return the exact one-way reference and indexer")
+		}
+		input := fmt.Sprintf(`{%s,"guid":%q,"indexer_id":%d}`, scope, candidate.Reference, candidate.IndexerID)
+		p, err := server.ExecuteTool(ctx, "grab_release", json.RawMessage(input), caller)
+		if err != nil || p.PendingApproval <= 0 {
+			t.Fatalf("grab preview %d: %v", i, err)
+		}
+		assertSafe(p.Text)
+		reviews[i] = request("GET", p.PendingApproval, session.AccessToken, 200)
+		diff := strings.Join(reviews[i].Diff, "\n")
+		if !strings.Contains(diff, candidate.Reference) || strings.Contains(diff, search.ReleaseCandidates[1-i].Reference) ||
+			!strings.Contains(p.Text, candidate.Reference) || !strings.Contains(diff, "Indexer: Test Indexer (#9). Quality: HDTV. Protocol: usenet. Size: 4096 bytes.") {
+			t.Errorf("candidate %d: want its exact reference %q in the review, got %q", i, candidate.Reference, diff)
+		}
+	}
+	if reviews[0].ID == reviews[1].ID || slices.Equal(reviews[0].Diff, reviews[1].Diff) {
+		t.Error("identical release metadata produced indistinguishable reviews")
+	}
+	request("POST", reviews[1].ID, "", 401)
+	if len(writes.all()) != 0 || searches.Load() != 3 {
+		t.Fatalf("before approval: writes=%d searches=%d", len(writes.all()), searches.Load())
+	}
+	approved := request("POST", reviews[1].ID, session.AccessToken, 200)
+	if approved.Status != profileProposalStatusApplied || searches.Load() != 4 || len(writes.all()) != 1 {
+		t.Fatalf("approval: status=%s searches=%d writes=%d", approved.Status, searches.Load(), len(writes.all()))
+	}
+	request("POST", reviews[1].ID, session.AccessToken, 409)
+	dropFirst.Store(true)
+	request("POST", reviews[0].ID, session.AccessToken, 409)
+	calls := writes.all()
+	if len(calls) != 1 || calls[0].Method != "POST" || calls[0].URI != "/api/v3/release" || searches.Load() != 5 {
+		t.Fatalf("expected one grab and fresh searches on decisions: writes=%d searches=%d", len(calls), searches.Load())
+	}
+	body := decodeBody(t, calls[0].Body)
+	if len(body) != 2 || body["guid"] != guids[1] || body["indexerId"] != float64(9) {
+		t.Fatal("grab did not dispatch the chosen GUID/indexer tuple exactly")
+	}
+}
+
+func TestGrabReleaseReviewIdentifiesSameTitleLibraryTargets(t *testing.T) {
+	const title = "Same Title (2026) · library ID #%d"
+	for _, tc := range []struct{ name, service, scope, target string }{
+		{"movie", "radarr", `"media_type":"movie","tmdb_id":50%d`, title},
+		{"season", "sonarr", `"media_type":"tv","tmdb_id":50%d,"season_number":2`, title + ", season 2"},
+		{"episode", "sonarr", `"media_type":"tv","tmdb_id":50%d,"season_number":2,"episode_number":7`, title + ", season 2, episode 7 (episode ID #5%[1]d)"},
+		{"book", "chaptarr", `"media_type":"book","book_id":%d`, title},
+		{"album", "lidarr", `"media_type":"music","album_id":%d`, title},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const records = `[{"id":7,"tmdbId":507,"title":"Same Title","year":2026},{"id":8,"tmdbId":508,"title":"Same Title","year":2026}]`
+			const releases = `[{"guid":"private-capability","title":"Same Release","indexerId":9}]`
+			writes := &callRecorder{}
+			arr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" {
+					writes.record(r)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/v3/movie", "/api/v3/series":
+					fmt.Fprint(w, records)
+				case "/api/v3/episode":
+					fmt.Fprintf(w, `[{"id":5%[1]s,"seriesId":%[1]s,"seasonNumber":2,"episodeNumber":7}]`, r.URL.Query().Get("seriesId"))
+				case "/api/v1/book/7", "/api/v1/book/8", "/api/v1/album/7", "/api/v1/album/8":
+					fmt.Fprintf(w, `{"id":%s,"title":"Same Title","releaseDate":"2026-02-01T00:00:00Z"}`, path.Base(r.URL.Path))
+				case "/api/v3/release", "/api/v1/release":
+					fmt.Fprint(w, releases)
+				default:
+					t.Errorf("unexpected read: %s", r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(arr.Close)
+			server := newDefaultInstanceToolServer(t, map[string]string{tc.service: arr.URL})
+			ctx := context.Background()
+			caller := externalProfileCallContext()
+			for _, id := range []int{7, 8} {
+				scope := fmt.Sprintf(tc.scope, id)
+				search, err := server.ExecuteTool(ctx, "search_releases", json.RawMessage(`{`+scope+`}`), caller)
+				if err != nil || len(search.ReleaseCandidates) != 1 {
+					t.Fatalf("release search for #%d: %v", id, err)
+				}
+				ref := search.ReleaseCandidates[0].Reference
+				raw := json.RawMessage(fmt.Sprintf(`{%s,"guid":%q,"indexer_id":9}`, scope, ref))
+				p, err := server.ExecuteTool(ctx, "grab_release", raw, caller)
+				if err != nil || p.PendingApproval <= 0 || len(writes.all()) != 0 {
+					t.Fatalf("preview for #%d: err=%v writes=%d", id, err, len(writes.all()))
+				}
+				stored, err := server.profileProposals.get(p.PendingApproval)
+				want := fmt.Sprintf(tc.target, id)
+				diff := strings.Join(stored.Diff, "\n")
+				if err != nil || stored.ProfileName != want || !strings.Contains(diff, want) || !strings.Contains(diff, ref) ||
+					!strings.Contains(p.Text, want) || strings.Contains(diff+p.Text, "private-capability") {
+					t.Errorf("want target %q and safe reference, got %q, %v", want, diff, err)
+				}
 			}
 		})
 	}
