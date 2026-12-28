@@ -1,7 +1,1 @@
-When enabled, pick a folder for a new movie or series. Admins can set a default per library.
-
-If a folder is unavailable, an admin must pick another allowed folder in that library before approval.
-
-When season status is available, only requested TV seasons show Pending.
-
-Admins can remove users with settled requests. History labels deleted users. If removal is blocked, the app explains what to do.
+With Cantinarr server 1.4.2, admins can remove users whose requests are settled. If unfinished work blocks removal, the app explains what to review before trying again. Request and issue history keep the user's name and mark it as deleted.
