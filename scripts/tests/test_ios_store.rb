@@ -62,6 +62,7 @@ class IOSStoreTest < Minitest::Test
     when "reviewSubmissions/r"
       raise unless data.fetch("attributes") == { "submitted" => true }
       @review["attributes"].merge!("state" => "WAITING_FOR_REVIEW", "submittedDate" => Time.now.utc.iso8601)
+      @after_submit&.call
       raise IOError if @lost
       @review
     when "appStoreVersionPhasedReleases"
@@ -171,6 +172,170 @@ class IOSStoreTest < Minitest::Test
     ENV.replace(@env)
     Dir.chdir(@cwd)
     FileUtils.remove_entry(@root)
+  end
+
+  def test_expiration_during_inherited_gallery_blocks_version_creation
+    @versions.shift
+    @on_read = lambda do |path|
+      @build["attributes"]["expired"] = true if path == "appStoreVersionLocalizations/old/appScreenshotSets"
+    end
+    assert_raises(Failure) { store.prepare("AFTER_APPROVAL") }
+    assert @build["attributes"]["expired"]
+    assert_empty @writes.map { |method, path,| [method, path] }
+  end
+
+  def test_version_creation_with_eligible_build_and_without_build_for_listing
+    [false, true].each do |production|
+      @versions.delete(@version)
+      @writes.clear
+      if production
+        store.prepare("AFTER_APPROVAL")
+      else
+        @on_read = ->(path) { flunk "Listing requested a build" if path == BUILD }
+        store(@source.except("apple_build", "build_number")).listing
+        @on_read = nil
+      end
+      assert_equal [:post, "appStoreVersions", { "type" => "appStoreVersions",
+        "attributes" => { "platform" => "IOS", "versionString" => "2.0.0", "releaseType" => "AFTER_APPROVAL" },
+        "relationships" => { "app" => { "data" => @app } } }], @writes.first
+      assert_equal 1, @writes.count { |method, path,| method == :post && path == "appStoreVersions" }
+    end
+  end
+
+  %i[listing production].product(%i[info version]).each do |caller, target|
+    define_method("test_relinked_#{target}_blocks_stale_patch_for_#{caller}") do
+      record, parent, field = target == :info ? [@info, INFOS, "name"] :
+        [@copy, "#{VERSION}/appStoreVersionLocalizations", "whatsNew"]
+      path = "#{record['type']}/#{record['id']}"
+      replacement = record.merge("id" => "new", "attributes" => record["attributes"].dup)
+      @db["#{record['type']}/new"] = replacement
+      @db["appStoreVersionLocalizations/new/appScreenshotSets"] = @db[@sets]
+      record["attributes"][field] = "Old copy"
+      @on_read = ->(key) { @db[parent] = [replacement] if key == path }
+      stopped = begin
+        caller == :production ? store.prepare("AFTER_APPROVAL") : store(@source.except("apple_build")).listing
+        false
+      rescue Failure
+        true
+      end
+      assert_same replacement, @db[parent].first
+      assert_empty @writes.map { |method, key,| [method, key] }
+      assert stopped
+    end
+  end
+
+  def test_current_localizations_allow_only_the_intended_patches
+    [false, true].each do |production|
+      @writes.clear
+      @info["attributes"]["name"] = @copy["attributes"]["whatsNew"] = "Old copy"
+      production ? store.prepare("AFTER_APPROVAL") : store(@source.except("apple_build")).listing
+      expected = [[@info, "name", @store.content[0]], [@copy, "whatsNew", @store.content[1]]].map do |record, key, values|
+        [:patch, "#{record['type']}/#{record['id']}", record.slice("type", "id").merge("attributes" => values.slice(key))]
+      end
+      assert_equal expected, @writes.select { |_, path,| path.include?("Localizations/") }
+    end
+  end
+
+  %w[WAITING_FOR_REVIEW IN_REVIEW COMPLETE].each do |state|
+    define_method("test_unattempted_#{state.downcase}_cannot_grant_release_authority") do
+      plan = store.prepare("MANUAL")
+      original = File.read("intent/release.json")
+      @writes.clear
+      @review["attributes"].merge!("state" => state, "submittedDate" => Time.now.utc.iso8601)
+      @version["attributes"]["appVersionState"] = state == "COMPLETE" ? "PENDING_DEVELOPER_RELEASE" : state
+      @item["attributes"]["state"] = "APPROVED" if state == "COMPLETE"
+      assert_equal state, store.status(plan)["state"]
+      stopped = begin
+        receipt = store.submit(plan)
+        store.release(store.coordinate(receipt)) if state == "COMPLETE"
+        false
+      rescue Failure
+        true
+      end
+      effects = [File.exist?("submitted/release.json"), original != File.read("intent/release.json"),
+                 @writes.map { |method, path,| [method, path] }]
+      assert_equal [false, false, []], effects, "receipt, release intent, serialized mutations"
+      assert stopped
+      observation = plan.merge(store.status(plan).slice("state", "submittedDate"))
+      assert_raises(Failure) { store.coordinate(observation) }
+      assert_equal original, File.read("intent/release.json")
+    end
+  end
+
+  def test_lost_manual_submission_reuses_exact_receipt_then_releases_once
+    plan = store.prepare("MANUAL")
+    @writes.clear
+    @lost = true
+    receipt = store.submit(plan)
+    @lost = false
+    assert_equal receipt, store.submit(plan)
+    @version["attributes"]["appVersionState"] = "PENDING_DEVELOPER_RELEASE"
+    @review["attributes"]["state"] = "COMPLETE"
+    @item["attributes"]["state"] = "APPROVED"
+    intent = store.coordinate(receipt)
+    store.release(intent)
+    assert_raises(Errno::EEXIST) { store.release(intent) }
+    assert_equal [
+      [:patch, "reviewSubmissions/r", { "type" => "reviewSubmissions", "id" => "r", "attributes" => { "submitted" => true } }],
+      [:post, "appStoreVersionReleaseRequests", { "type" => "appStoreVersionReleaseRequests",
+        "relationships" => { "appStoreVersion" => { "data" => @store.ref("appStoreVersions", "v") } } }]
+    ], @writes
+  end
+
+  def test_lost_submit_with_replaced_item_cannot_issue_receipt_or_repeat
+    plan = store.prepare("MANUAL")
+    @writes.clear
+    @lost = true
+    @after_submit = -> { @item["id"] = "other" }
+    assert_raises(Failure) { store.submit(plan) }
+    @item["id"] = "i"
+    assert_raises(Failure) { store.submit(plan) }
+    assert_equal "WAITING_FOR_REVIEW", store.status(plan)["state"]
+    refute File.exist?("submitted/release.json")
+    assert_equal [[:patch, "reviewSubmissions/r"]], @writes.map { |method, path,| [method, path] }
+  end
+
+  def test_rejected_submit_cannot_claim_a_concurrent_transition
+    plan = store.prepare("MANUAL")
+    @writes.clear
+    @after_submit = -> { raise Failure }
+    assert_raises(Failure) { store.submit(plan) }
+    refute File.exist?("submitted/release.json")
+    assert_equal 1, @writes.size
+  end
+
+  def test_same_draft_submitted_during_final_build_read_stops_before_patch
+    plan = store.prepare("MANUAL")
+    @writes.clear
+    @on_read = lambda do |path|
+      next unless path == BUILD
+      @review["attributes"].merge!("state" => "IN_REVIEW", "submittedDate" => Time.now.utc.iso8601)
+    end
+    assert_raises(Failure) { store.submit(plan) }
+    assert_empty @writes
+    refute File.exist?("submitted/release.json")
+  end
+
+  def test_gallery_parent_replaced_during_source_guard_blocks_reorder
+    @db[ordered(2)].reverse!
+    guard = lambda do
+      next if @elapsed.zero?
+      @db["#{VERSION}/appStoreVersionLocalizations"] = [@copy.merge("id" => "other")]
+      @db["appStoreVersionLocalizations/other/appScreenshotSets"] = @db[@sets]
+    end
+    client = StoreRelease.new(self, @source, @root, guard, pause: ->(seconds) { @elapsed += seconds })
+    assert_raises(Failure) { client.listing }
+    assert_empty @writes
+  end
+
+  def test_phase_creation_rechecks_eligibility_after_absence_read
+    @on_read = lambda do |path|
+      next unless path == @phase
+      @phase_reads = @phase_reads.to_i + 1
+      @build["attributes"]["expired"] = true if @phase_reads == 3
+    end
+    assert_raises(Failure) { store.prepare("AFTER_APPROVAL") }
+    assert_empty @writes
   end
 
   def test_both_callers_stop_on_intervening_hold_even_if_a_patch_would_reset_it

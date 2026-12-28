@@ -31,6 +31,10 @@ class StoreRelease
     sets = {}
     seen = {}
     locs = locales("appStoreVersions/#{version}", "appStoreVersionLocalizations")
+    if version == @vid
+      @gallery_locale ||= locs.fetch("en-US")
+      check(@gallery_locale == locs.fetch("en-US"))
+    end
     locs.each do |language, loc|
       all("appStoreVersionLocalizations/#{loc}/appScreenshotSets").each do |set|
         display = attrs(set).fetch("screenshotDisplayType")
@@ -93,37 +97,44 @@ class StoreRelease
       end
       check(repair && change && change.first != :wait && !attempted.include?(change))
       attempted << change
-      check(inventory(version) == first)
+      guard = -> { editable! { check(inventory(version) == first) } }
       kind, target, value = change
       case kind
       when :order
         mutate(:patch, "appScreenshotSets/#{target}/relationships/appScreenshots",
-               value.map { |aid| ref("appScreenshots", aid) })
+               value.map { |aid| ref("appScreenshots", aid) }, &guard)
       when :delete
-        mutate(:delete, "appScreenshots/#{target}", nil)
+        mutate(:delete, "appScreenshots/#{target}", nil, &guard)
       when :upload
-        upload(target, value)
+        upload(target, value, &guard)
       end
     end
   end
 
-  def upload(sid, asset)
+  def upload(sid, asset, &guard)
     bytes = File.binread("#{@root}/screenshots/en-US/#{asset.fetch('fileName')}")
     check(Digest::MD5.hexdigest(bytes) == asset["sourceFileChecksum"])
-    shot = create("appScreenshots", asset.slice("fileName", "fileSize"), "appScreenshotSet" => ref("appScreenshotSets", sid))
+    shot = create("appScreenshots", asset.slice("fileName", "fileSize"), { "appScreenshotSet" => ref("appScreenshotSets", sid) }, &guard)
     aid = id(shot, "appScreenshots")
     check(attrs(shot).slice("fileName", "fileSize") == asset.slice("fileName", "fileSize"))
+    # A reservation may not be visible yet. Its parent set must still be linked.
+    linked = lambda do
+      editable! do
+        sets = all("appStoreVersionLocalizations/#{@gallery_locale}/appScreenshotSets")
+        check(sets.count { |set| id(set, "appScreenshotSets") == sid } == 1)
+      end
+    end
     offset = 0
     attrs(shot).fetch("uploadOperations").each do |op|
       check(op["method"] == "PUT" && URI(op["url"]).scheme == "https" && op["offset"] == offset &&
             op["length"].positive? && offset + op["length"] <= bytes.size)
       headers = op.fetch("requestHeaders").to_h { |h| [h.fetch("name"), h.fetch("value")] }
-      editable!
+      linked.call
       response = Spaceship::ConnectAPI::FileUploader.client.put(op["url"], bytes.byteslice(offset, op["length"]), headers)
       check(response.status.between?(200, 299))
       offset += op["length"]
     end
     check(offset == bytes.size)
-    patch("appScreenshots", aid, "uploaded" => true, "sourceFileChecksum" => asset["sourceFileChecksum"])
+    patch("appScreenshots", aid, { "uploaded" => true, "sourceFileChecksum" => asset["sourceFileChecksum"] }, &linked)
   end
 end

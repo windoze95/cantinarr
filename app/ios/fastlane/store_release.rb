@@ -1,5 +1,6 @@
 require "json"
 require "time"
+require "timeout"
 require_relative "gallery"
 
 class StoreRelease
@@ -113,6 +114,9 @@ class StoreRelease
   end
 
   def version!(states, mode = @mode)
+    linked = only(versions.select { |row| attrs(row)["versionString"] == @version })
+    check(id(linked, "appStoreVersions") == @vid && states.include?(attrs(linked)["appVersionState"]) &&
+          attrs(linked)["releaseType"] == mode)
     v = get("appStoreVersions/#{@vid}?include=app")
     a = attrs(v)
     check(id(v, "appStoreVersions") == @vid && link(v, "app") == ref("apps", APP) &&
@@ -133,12 +137,18 @@ class StoreRelease
     review
   end
 
-  def editable!
+  def editable!(edit_info: false, attaching: nil)
     @guard.call
+    yield if block_given?
+    if @localizations
+      copy_links!(edit_info: edit_info)
+    elsif @gallery_locale
+      check(locales("appStoreVersions/#{@vid}", "appStoreVersionLocalizations").fetch("en-US") == @gallery_locale)
+    end
     if @source.key?("apple_build")
-      target = build!
       current = get("appStoreVersions/#{@vid}/relationships/build")
-      check(current.nil? || current == target)
+      target = build!
+      check(attaching ? (current.nil? && target == attaching) : (current.nil? || current == target))
     end
     reviews!
     version!(EDIT)
@@ -161,29 +171,41 @@ class StoreRelease
     end
   end
 
-  def copy!(write: false)
-    info, copy, copyright, primary, secondary = content
+  # A detached localization can still answer its direct GET. Pin the parent's
+  # current en-US links and repeat that lookup inside the mutation guard.
+  def copy_links!(edit_info: false)
     infos = all("apps/#{APP}/appInfos?include=primaryCategory,secondaryCategory")
     current = infos.reject { |r| %w[READY_FOR_DISTRIBUTION REPLACED_WITH_NEW_INFO].include?(attrs(r)["state"]) }
     row = only(current.empty? ? infos.select { |r| attrs(r)["state"] == "READY_FOR_DISTRIBUTION" } : current)
     iid = id(row, "appInfos")
     check(!@info || @info == iid)
+    check(EDIT.include?(attrs(row)["state"])) if edit_info
     @info = iid
     info_id = locales("appInfos/#{iid}", "appInfoLocalizations").fetch("en-US")
     copy_id = locales("appStoreVersions/#{@vid}", "appStoreVersionLocalizations").fetch("en-US")
+    check(!@gallery_locale || @gallery_locale == copy_id)
+    @localizations ||= [info_id, copy_id]
+    check(@localizations == [info_id, copy_id])
+    row
+  end
+
+  def copy!(write: false)
+    info, copy, copyright, primary, secondary = content
+    row = copy_links!
+    info_id, copy_id = @localizations
     categories = { "primaryCategory" => ref("appCategories", primary), "secondaryCategory" => ref("appCategories", secondary) }
     unless categories.all? { |k, v| link(row, k) == v }
       check(write && EDIT.include?(attrs(row)["state"]))
-      patch("appInfos", iid, {}, categories)
+      patch("appInfos", @info, {}, categories) { editable!(edit_info: true) }
     end
     [["appInfoLocalizations", info_id, info], ["appStoreVersionLocalizations", copy_id, copy],
      ["appStoreVersions", @vid, { "copyright" => copyright }]].each do |type, key, expected|
       remote = get("#{type}/#{key}")
-      check(id(remote, type) == key && (key == @vid || attrs(remote)["locale"] == "en-US"))
+      check(id(remote, type) == key && (type == "appStoreVersions" || attrs(remote)["locale"] == "en-US"))
       changed = expected.reject { |k, v| attrs(remote)[k] == v }
       next if changed.empty?
       check(write && (type != "appInfoLocalizations" || EDIT.include?(attrs(row)["state"])))
-      patch(type, key, changed)
+      patch(type, key, changed) { editable!(edit_info: type == "appInfoLocalizations") }
     end
   end
 
@@ -205,6 +227,7 @@ class StoreRelease
         @guard.call
         reviews!
         check(versions == rows)
+        build! if production || @source.key?("apple_build")
       end
     else
       v = only(pending)
@@ -231,10 +254,12 @@ class StoreRelease
   def build!
     number = @source.fetch("build_number")
     check(number.match?(/\A[1-9]\d*\z/) && number.to_i > 459 && @source["channel"] == "candidate")
+    intended = @source.fetch("apple_build")
+    check(intended.match?(/\A[\w-]+\z/))
+    train = get("builds/#{intended}/preReleaseVersion")
     row = only(all("builds?filter[app]=#{APP}&filter[preReleaseVersion.platform]=IOS&filter[preReleaseVersion.version]=#{@version}&filter[version]=#{number}&include=app,preReleaseVersion"))
     bid = id(row, "builds")
     check(bid == @source.fetch("apple_build") && link(row, "app") == ref("apps", APP))
-    train = get("builds/#{bid}/preReleaseVersion")
     check(link(row, "preReleaseVersion") == ref("preReleaseVersions", id(train, "preReleaseVersions")) &&
           attrs(train)["platform"] == "IOS" && attrs(train)["version"] == @version)
     a = attrs(row)
@@ -251,8 +276,7 @@ class StoreRelease
     if !rel && create_missing
       created = create("appStoreVersionPhasedReleases", { "phasedReleaseState" => "INACTIVE" },
                        "appStoreVersion" => ref("appStoreVersions", @vid)) do
-        editable!
-        check(get("appStoreVersions/#{@vid}/relationships/appStoreVersionPhasedRelease").nil?)
+        editable! { check(get("appStoreVersions/#{@vid}/relationships/appStoreVersionPhasedRelease").nil?) }
       end
       @phase = id(created, "appStoreVersionPhasedReleases")
       return phase!
@@ -288,6 +312,7 @@ class StoreRelease
     gallery(@vid)
     readiness!
     @guard.call
+    copy_links!
     r = reviews!
     if @review
       if approved
@@ -295,7 +320,11 @@ class StoreRelease
         item!(["APPROVED"])
       else
         check(attrs(r)["state"] == "READY_FOR_REVIEW" && !attrs(r)["submittedDate"])
-        item!(["READY_FOR_REVIEW"]) if @item
+        if @item
+          item!(["READY_FOR_REVIEW"])
+        else
+          check(all("reviewSubmissions/#{@review}/items?include=appStoreVersion").empty?)
+        end
       end
     end
     phase!
@@ -319,8 +348,7 @@ class StoreRelease
     attached = get("appStoreVersions/#{@vid}/relationships/build")
     if attached.nil?
       patch("appStoreVersions", @vid, {}, "build" => target) do
-        editable!
-        check(!get("appStoreVersions/#{@vid}/relationships/build") && build! == target)
+        editable!(attaching: target)
       end
     end
     check(get("appStoreVersions/#{@vid}/relationships/build") == target)
@@ -328,10 +356,7 @@ class StoreRelease
     draft = create("reviewSubmissions", { "platform" => "IOS" }, "app" => ref("apps", APP)) { final! }
     @review = id(draft, "reviewSubmissions")
     item = create("reviewSubmissionItems", {}, "reviewSubmission" => ref("reviewSubmissions", @review),
-                  "appStoreVersion" => ref("appStoreVersions", @vid)) do
-      final!
-      check(all("reviewSubmissions/#{@review}/items?include=appStoreVersion").empty?)
-    end
+                  "appStoreVersion" => ref("appStoreVersions", @vid)) { final! }
     @item = id(item, "reviewSubmissionItems")
     final!
     checkpoint("intent", { "source" => @source, "mode" => @mode, "version" => @vid, "review" => @review,
@@ -345,10 +370,15 @@ class StoreRelease
     @date = plan["submittedDate"]
   end
 
-  def status(plan)
-    @vid, @review, @item = %w[version review item].map { |k| plan.fetch(k) }
+  def direct_review!
     r = get("reviewSubmissions/#{@review}?include=app")
     check(id(r, "reviewSubmissions") == @review && link(r, "app") == ref("apps", APP) && attrs(r)["platform"] == "IOS")
+    r
+  end
+
+  def status(plan)
+    @vid, @review, @item = %w[version review item].map { |k| plan.fetch(k) }
+    r = direct_review!
     item!(%w[READY_FOR_REVIEW ACCEPTED APPROVED REJECTED])
     v = get("appStoreVersions/#{@vid}?include=app")
     check(id(v, "appStoreVersions") == @vid && link(v, "app") == ref("apps", APP) &&
@@ -363,24 +393,58 @@ class StoreRelease
   def submit(plan)
     restore(plan)
     check(!@date)
-    if status(plan)["state"] == "READY_FOR_REVIEW"
-      final!
-      begin
-        patch("reviewSubmissions", @review, { "submitted" => true }) { true }
-      rescue StandardError
-        # Only an exact positive readback can resolve an ambiguous response.
-      end
+    observed = status(plan)
+    # A retry can return our existing receipt, never create one from status.
+    # An empty directory means the earlier attempt was not reconciled.
+    if Dir.exist?("submitted")
+      check(File.file?("submitted/release.json"))
+      receipt = JSON.parse(File.read("submitted/release.json"))
+      check(receipt.except("attemptedAt", "state", "submittedDate") == plan)
+      confirmed!(receipt)
+      check(REVIEW.include?(observed["state"]) && observed["submittedDate"] == receipt["submittedDate"] &&
+            observed["mode"] == @mode && attrs(reviews!)["submittedDate"] == receipt["submittedDate"])
+      copy!
+      gallery(@vid)
+      return receipt
     end
-    result = status(plan)
-    check(REVIEW.include?(result["state"]) && result["mode"] == @mode &&
-          Time.iso8601(result.fetch("submittedDate")).between?(Time.iso8601(plan.fetch("intent")), Time.now + 60))
+    check(observed["mode"] == @mode && observed["state"] == "READY_FOR_REVIEW" && !observed["submittedDate"])
+    attempted = nil
+    begin
+      response = patch("reviewSubmissions", @review, { "submitted" => true }) do
+        final!
+        draft = attrs(direct_review!)
+        check(draft["state"] == "READY_FOR_REVIEW" && !draft["submittedDate"])
+        Dir.mkdir("submitted")
+        attempted = Time.now.utc.iso8601
+      end
+    rescue StandardError => error
+      # Only reconcile a lost transport response, never a guard failure or
+      # explicit rejection (another actor may have won a submission race).
+      raise unless attempted && (error.is_a?(IOError) || error.is_a?(Timeout::Error) ||
+        (defined?(Faraday::TimeoutError) && error.is_a?(Faraday::TimeoutError)) ||
+        (defined?(Faraday::ConnectionFailed) && error.is_a?(Faraday::ConnectionFailed)))
+    end
+    check(!response || id(response, "reviewSubmissions") == @review)
     copy!
     gallery(@vid)
-    checkpoint("submitted", plan.merge(result.slice("submittedDate", "state")))
+    copy_links!
+    result = status(plan)
+    check(result["mode"] == @mode && attrs(reviews!).slice("state", "submittedDate") == result.slice("state", "submittedDate"))
+    receipt = plan.merge(result.slice("submittedDate", "state"), "attemptedAt" => attempted)
+    confirmed!(receipt)
+    checkpoint("submitted", receipt)
+  end
+
+  def confirmed!(receipt)
+    check(REVIEW.include?(receipt["state"]) && receipt["attemptedAt"] && receipt["submittedDate"])
+    submitted = Time.iso8601(receipt["submittedDate"])
+    check(Time.iso8601(receipt["attemptedAt"]).between?(Time.iso8601(receipt.fetch("intent")), submitted) &&
+          submitted <= Time.now + 60)
   end
 
   def coordinate(plan)
     restore(plan)
+    confirmed!(plan)
     check(@mode == "MANUAL" && @date && status(plan)["state"] == "COMPLETE")
     final!(approved: true)
     checkpoint("intent", plan.merge("releaseIntent" => Time.now.utc.iso8601))
@@ -388,9 +452,12 @@ class StoreRelease
 
   def release(plan)
     restore(plan)
+    confirmed!(plan)
     check(@mode == "MANUAL" && @date && plan.fetch("releaseIntent") && status(plan)["state"] == "COMPLETE")
     create("appStoreVersionReleaseRequests", {}, "appStoreVersion" => ref("appStoreVersions", @vid)) do
       final!(approved: true)
+      check(JSON.parse(File.read("intent/release.json")) == plan)
+      File.open("intent/.release-attempt", "wx") {}
     end
   end
 end
