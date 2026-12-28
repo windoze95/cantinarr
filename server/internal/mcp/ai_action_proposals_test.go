@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -135,6 +138,171 @@ func TestAIQueueProposalCannotBeSubstitutedOrReplayed(t *testing.T) {
 			}
 			if _, err := s.approveProfileProposal(ctx, result.PendingApproval, initiatingDecision()); !errors.Is(err, errProfileProposalNotPending) || len(recorder.all()) != 1 {
 				t.Fatalf("replay = %v, writes = %+v", err, recorder.all())
+			}
+		})
+	}
+}
+
+func TestAIBlocklistReviewRequiresExplicitReplacementPolicy(t *testing.T) {
+	const (
+		missing = `{}`
+		null    = `{"autoRedownloadFailed":null}`
+		off     = `{"autoRedownloadFailed":false,"autoRedownloadFailedFromInteractiveSearch":true}`
+		on      = `{"autoRedownloadFailed":true,"autoRedownloadFailedFromInteractiveSearch":false}`
+	)
+	for _, service := range []struct{ name, media, api string }{
+		{"radarr", "movie", "/api/v3"}, {"sonarr", "tv", "/api/v3"},
+		{"chaptarr", "book", "/api/v1"}, {"lidarr", "music", "/api/v1"},
+	} {
+		for _, tc := range []struct{ name, preview, approval string }{
+			{"missing", missing, ""}, {"null", null, ""}, {"not boolean", `{"autoRedownloadFailed":"false"}`, ""},
+			{"false to missing", off, missing}, {"false to null", off, null},
+			{"false to true", off, on}, {"true to false", on, off},
+			{"enabled", on, on}, {"disabled", off, off},
+		} {
+			t.Run(service.name+"/"+tc.name, func(t *testing.T) {
+				var policy atomic.Value
+				policy.Store(tc.preview)
+				recorder := &callRecorder{}
+				arr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != "GET" {
+						recorder.record(r)
+						return
+					}
+					switch r.URL.Path {
+					case service.api + "/queue":
+						fmt.Fprint(w, `{"totalRecords":1,"records":[{"id":42,"seriesId":3,"episodeId":55,"title":"Release","downloadClient":"Client","downloadId":"dl-42"}]}`)
+					case service.api + "/episode":
+						fmt.Fprint(w, `[{"id":55,"seriesId":3,"seasonNumber":1,"episodeNumber":1,"airDateUtc":"2000-01-01T00:00:00Z"}]`)
+					case service.api + "/history":
+						fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+					case service.api + "/config/downloadclient":
+						fmt.Fprint(w, policy.Load())
+					default:
+						t.Errorf("unexpected read: %s", r.URL)
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(arr.Close)
+				server := newDefaultInstanceToolServer(t, map[string]string{service.name: arr.URL})
+				ctx := context.Background()
+				input := json.RawMessage(`{"media_type":"` + service.media + `","queue_id":42,"action":"blocklist_search"}`)
+				caller := interactiveActionTestCaller()
+				p, err := server.ExecuteTool(ctx, "remediate_queue_item", input, caller)
+				if writes := recorder.all(); len(writes) != 0 {
+					t.Fatalf("preview wrote: %+v", writes)
+				}
+				if tc.approval == "" {
+					pending, listErr := server.profileProposals.listFor("pending", caller.UserID, true)
+					if err == nil || !strings.Contains(err.Error(), "failed-download settings") || len(pending) != 0 || listErr != nil {
+						t.Fatalf("unknown policy: preview=%+v err=%v pending=%d listErr=%v", p, err, len(pending), listErr)
+					}
+					return
+				}
+				if err != nil || p.PendingApproval <= 0 {
+					t.Fatalf("preview=%+v err=%v", p, err)
+				}
+				consequence := "This service is not configured to look for a replacement."
+				if tc.preview == on {
+					consequence = "This service is configured to look for a replacement."
+				}
+				want := []string{`Queue item #42: "Release" (Client)`, "Remove the queue entry, delete the download and blocklist the release.", consequence}
+				stored, err := server.profileProposals.get(p.PendingApproval)
+				if err != nil || !slices.Equal(stored.Diff, want) || !strings.HasSuffix(p.Text, strings.Join(want, "\n")) {
+					t.Fatalf("review=%q preview=%q err=%v", stored.Diff, p.Text, err)
+				}
+				policy.Store(tc.approval)
+				decision, err := server.approveProfileProposal(ctx, p.PendingApproval, initiatingDecision())
+				writes := recorder.all()
+				if tc.preview != tc.approval {
+					if !errors.Is(err, errProfileProposalStale) || len(writes) != 0 {
+						t.Fatalf("changed or unknown policy: status=%s err=%v writes=%+v", decision.Status, err, writes)
+					}
+					return
+				}
+				deleteCall := upstreamCall{Method: "DELETE", URI: service.api + "/queue/42?removeFromClient=true&blocklist=true&skipRedownload=false&changeCategory=false"}
+				if err != nil || decision.Status != profileProposalStatusApplied || len(writes) != 1 || writes[0] != deleteCall {
+					t.Fatalf("status=%s err=%v writes=%+v, want only %+v", decision.Status, err, writes, deleteCall)
+				}
+			})
+		}
+	}
+}
+
+func TestAIMediaReviewDistinguishesSameTitleRecords(t *testing.T) {
+	const movies = `{"media_type":"movie","tmdb_id":50%d}`
+	const shows = `{"media_type":"tv","tmdb_id":50%d}`
+	for _, tc := range []struct{ service, tool, input, year, body string }{
+		{"radarr", "trigger_search", movies, " (2026)", `{"name":"MoviesSearch","movieIds":[8]}`},
+		{"radarr", "rescan_media", movies, " (2026)", `{"name":"RescanMovie","movieId":8}`},
+		{"sonarr", "trigger_search", shows, " (2026)", `{"name":"SeriesSearch","seriesId":8}`},
+		{"sonarr", "rescan_media", shows, " (2026)", `{"name":"RescanSeries","seriesId":8}`},
+		{"chaptarr", "trigger_search", `{"media_type":"book","book_id":%d}`, " (2026)", `{"name":"BookSearch","bookIds":[8]}`},
+		{"chaptarr", "rescan_media", `{"media_type":"book","author_id":%d}`, "", `{"name":"RescanFolders","authorIds":[8]}`},
+		{"lidarr", "trigger_search", `{"media_type":"music","album_id":%d}`, " (2026)", `{"name":"AlbumSearch","albumIds":[8]}`},
+		{"lidarr", "rescan_media", `{"media_type":"music","artist_id":%d}`, "", `{"name":"RescanFolders","artistIds":[8]}`},
+	} {
+		t.Run(tc.service+"/"+tc.tool, func(t *testing.T) {
+			api := "/api/v3"
+			if tc.service == "chaptarr" || tc.service == "lidarr" {
+				api = "/api/v1"
+			}
+			recorder := &callRecorder{}
+			arr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" {
+					recorder.record(r)
+					w.WriteHeader(http.StatusCreated)
+					fmt.Fprint(w, `{}`)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/v3/movie":
+					id := strings.TrimPrefix(r.URL.Query().Get("tmdbId"), "50")
+					fmt.Fprintf(w, `[{"id":%s,"tmdbId":50%s,"title":"Same Title","year":2026,"path":"/private/movie"}]`, id, id)
+				case "/api/v3/series":
+					fmt.Fprint(w, `[{"id":7,"tmdbId":507,"title":"Same Title","year":2026},{"id":8,"tmdbId":508,"title":"Same Title","year":2026}]`)
+				case "/api/v3/episode":
+					fmt.Fprintf(w, `[{"id":55,"seriesId":%s,"seasonNumber":1,"episodeNumber":1}]`, r.URL.Query().Get("seriesId"))
+				case "/api/v1/book/7", "/api/v1/book/8", "/api/v1/album/7", "/api/v1/album/8":
+					fmt.Fprintf(w, `{"id":%s,"title":"Same Title","releaseDate":"2026-02-01T00:00:00Z"}`, path.Base(r.URL.Path))
+				case "/api/v1/author/7", "/api/v1/author/8", "/api/v1/artist/7", "/api/v1/artist/8":
+					fmt.Fprintf(w, `{"id":%s,"authorName":"Same Title","artistName":"Same Title"}`, path.Base(r.URL.Path))
+				default:
+					t.Errorf("unexpected read: %s", r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(arr.Close)
+			server := newDefaultInstanceToolServer(t, map[string]string{tc.service: arr.URL})
+			ctx := context.Background()
+			var selected int64
+			for _, id := range []int{7, 8} {
+				p, err := server.ExecuteTool(ctx, tc.tool, json.RawMessage(fmt.Sprintf(tc.input, id)), interactiveActionTestCaller())
+				if err != nil || p.PendingApproval <= 0 || len(recorder.all()) != 0 {
+					t.Fatalf("preview=%+v err=%v writes=%v", p, err, recorder.all())
+				}
+				stored, err := server.profileProposals.get(p.PendingApproval)
+				want := fmt.Sprintf("Same Title%s · library ID #%d", tc.year, id)
+				if err != nil || stored.ProfileName != want || !strings.Contains(strings.Join(stored.Diff, "\n"), want) ||
+					!strings.Contains(p.Text, want) || strings.Contains(p.Text, "/private/") {
+					t.Errorf("want %q; review=%q diff=%q err=%v", want, stored.ProfileName, stored.Diff, err)
+				}
+				selected = p.PendingApproval
+			}
+			decision, err := server.approveProfileProposal(ctx, selected, initiatingDecision())
+			calls := recorder.all()
+			bodies := []string{tc.body}
+			if tc.tool == "rescan_media" {
+				bodies = append(bodies, `{"name":"ProcessMonitoredDownloads"}`)
+			}
+			if err != nil || decision.Status != profileProposalStatusApplied || len(calls) != len(bodies) {
+				t.Fatalf("decision=%+v err=%v writes=%+v", decision, err, calls)
+			}
+			for i, want := range bodies {
+				if calls[i].Method != "POST" || calls[i].URI != api+"/command" ||
+					!reflect.DeepEqual(decodeBody(t, calls[i].Body), decodeBody(t, want)) {
+					t.Fatalf("command %d = %+v, want POST %s/command %s", i, calls[i], api, want)
+				}
 			}
 		})
 	}

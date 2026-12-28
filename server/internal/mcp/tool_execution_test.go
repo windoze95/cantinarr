@@ -785,7 +785,7 @@ func TestRemediateQueueItemBlocklistSearchLeavesReplacementToTheService(t *testi
 		t.Fatalf("remediate_queue_item: %v", err)
 	}
 	if !strings.Contains(result.Text, "blocklist the release") ||
-		!strings.Contains(result.Text, "configured to look for a replacement") {
+		!strings.HasSuffix(result.Text, "\nThis service is configured to look for a replacement.") {
 		t.Fatalf("result = %q", result.Text)
 	}
 
@@ -1035,7 +1035,7 @@ func TestTriggerSearchDispatchesScopedCommands(t *testing.T) {
 		if err != nil {
 			t.Fatalf("trigger_search: %v", err)
 		}
-		if !strings.Contains(result.Text, `automatic search for this movie ("Scoped Movie")`) {
+		if !strings.Contains(result.Text, `automatic search for this movie ("Scoped Movie (2026) · library ID #7")`) {
 			t.Fatalf("result = %q", result.Text)
 		}
 		mutations := recorder.mutations()
