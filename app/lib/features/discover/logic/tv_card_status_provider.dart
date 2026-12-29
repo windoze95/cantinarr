@@ -117,6 +117,7 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
   final TVCardStatusLoader load;
   final DateTime Function() _now;
   final _entries = <int, _TVCardEntry>{};
+  final _lastKnown = <int, LibraryStatus?>{};
   final _queue = Queue<_TVCardEntry>();
   final _running = <_TVCardEntry>{};
   bool _disposed = false;
@@ -125,7 +126,9 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
   TVCardStatusCache({required this.load, DateTime Function()? now})
       : _now = now ?? DateTime.now;
 
-  LibraryStatus? peek(int id) => _entries[id]?.value;
+  /// The last answer for this session and library, even when it is due for a
+  /// refresh. Cards show it while the next read runs instead of going blank.
+  LibraryStatus? peek(int id) => _lastKnown[id];
 
   Duration remainingFreshness(int id) {
     final fetched = _entries[id]?.fetchedAt;
@@ -155,6 +158,9 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
       if (_entries.length <= maxCached) break;
       if (_entries[key]!.fetchedAt != null) _entries.remove(key);
     }
+    while (_lastKnown.length > maxCached) {
+      _lastKnown.remove(_lastKnown.keys.first);
+    }
   }
 
   void _pump() {
@@ -174,8 +180,9 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
       value = unknownTVLibraryStatus;
     }
     if (!_disposed && identical(_entries[entry.id], entry)) {
-      entry.value = value;
       entry.fetchedAt = _now();
+      _lastKnown.remove(entry.id);
+      _lastKnown[entry.id] = value;
       _trim();
     }
     if (!entry.result.isCompleted) entry.result.complete(value);
@@ -185,6 +192,7 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Both mutations and read-only correction changes invalidate projections.
   /// Cancel and fence old reads before listeners can request the new mapping.
+  /// The last known answers stay readable until their replacements arrive.
   void invalidate() {
     if (_disposed) return;
     _clear();
@@ -212,6 +220,7 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
   void dispose() {
     _disposed = true;
     _clear();
+    _lastKnown.clear();
     super.dispose();
   }
 }
@@ -221,6 +230,5 @@ class _TVCardEntry {
   final cancelToken = CancelToken();
   final result = Completer<LibraryStatus?>();
   DateTime? fetchedAt;
-  LibraryStatus? value;
   _TVCardEntry(this.id);
 }

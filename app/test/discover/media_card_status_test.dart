@@ -10,6 +10,7 @@ import 'package:cantinarr/core/providers/realtime_provider.dart';
 import 'package:cantinarr/features/auth/logic/auth_provider.dart';
 import 'package:cantinarr/features/discover/data/tmdb_models.dart';
 import 'package:cantinarr/features/discover/logic/media_card_status_provider.dart';
+import 'package:cantinarr/features/discover/logic/tv_card_status_provider.dart';
 import 'package:cantinarr/features/discover/ui/catalog_status_builder.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -168,7 +169,96 @@ void main() {
       expect(find.text('Status unknown'), findsNothing);
       await _dispose(tester, h);
     });
+
+    testWidgets('$type going back to a page shows its badges without rereading',
+        (tester) async {
+      final h = await _harness(tester, type);
+      h.adapter.pending.single.complete(_available);
+      await tester.pumpAndSettle();
+      await _openTitle(tester);
+      expect(find.text('Available'), findsNothing);
+      h.labels.clear();
+      await _goBack(tester);
+      expect(h.labels, isNotEmpty);
+      expect(h.labels, everyElement('Available'));
+      expect(h.adapter.pending, hasLength(1));
+      await _dispose(tester, h);
+    });
+
+    testWidgets('$type an expired badge stays up while its refresh runs',
+        (tester) async {
+      final h = await _harness(tester, type);
+      h.adapter.pending.single.complete(_available);
+      await tester.pumpAndSettle();
+      await _openTitle(tester);
+      await tester.pump(const Duration(seconds: 31));
+      expect(h.adapter.pending, hasLength(1));
+      h.labels.clear();
+      await _goBack(tester);
+      expect(h.adapter.pending, hasLength(2));
+      expect(h.labels, everyElement('Available'));
+      h.adapter.pending.last.complete(_body(known: true));
+      await tester.pumpAndSettle();
+      expect(find.text('No badge'), findsOneWidget);
+      await _dispose(tester, h);
+    });
+
+    testWidgets('$type switching apps keeps badges up while they refresh',
+        (tester) async {
+      final h = await _harness(tester, type);
+      h.adapter.pending.single.complete(_available);
+      await tester.pumpAndSettle();
+      h.labels.clear();
+      final cache = h.container.read(mediaCardStatusCacheProvider(type));
+      cache.didChangeAppLifecycleState(AppLifecycleState.inactive);
+      await tester.pumpAndSettle();
+      expect(find.text('Available'), findsOneWidget);
+      cache.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      for (var n = 0; n < 6; n++) {
+        await tester.pump(const Duration(milliseconds: 1));
+      }
+      expect(h.adapter.pending, hasLength(2));
+      expect(h.labels, everyElement('Available'));
+      h.adapter.pending.last.complete(_body(known: true));
+      await tester.pumpAndSettle();
+      expect(find.text('No badge'), findsOneWidget);
+      await _dispose(tester, h);
+    });
+
+    testWidgets('$type a kept badge never reaches another account',
+        (tester) async {
+      final h = await _harness(tester, type);
+      h.adapter.pending.single.complete(_available);
+      await tester.pumpAndSettle();
+      await _openTitle(tester);
+      h.auth.switchTo(_state.copyWith(
+          user: const UserProfile(id: 2, username: 'other', role: 'user')));
+      await tester.pumpAndSettle();
+      h.labels.clear();
+      await _goBack(tester);
+      expect(h.adapter.pending, hasLength(2));
+      expect(h.labels, everyElement(isNull));
+      await _dispose(tester, h);
+    });
   }
+}
+
+const _available = {
+  'status': 'available',
+  'status_known': true,
+  'availability': {'status': 'available', 'status_known': true},
+};
+
+/// Covers the catalog the way opening a title does.
+Future<void> _openTitle(WidgetTester tester) async {
+  unawaited(tester.state<NavigatorState>(find.byType(Navigator)).push(
+      MaterialPageRoute<void>(builder: (_) => const Text('Title details'))));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _goBack(WidgetTester tester) async {
+  tester.state<NavigatorState>(find.byType(Navigator)).pop();
+  await tester.pumpAndSettle();
 }
 
 Map<String, Object> _body({required bool known}) => {
@@ -242,6 +332,7 @@ Future<_Harness> _harness(WidgetTester tester, MediaType type) async {
         Dio(BaseOptions(baseUrl: 'http://localhost'))
           ..httpClientAdapter = adapter),
     libraryChangedEventsProvider.overrideWith((_) => events.stream),
+    tvCardStatusClockProvider.overrideWithValue(tester.binding.clock.now),
   ]);
   await container.read(authProvider.future);
   await tester.pumpWidget(UncontrolledProviderScope(

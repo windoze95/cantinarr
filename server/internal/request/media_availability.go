@@ -125,6 +125,15 @@ func (s *Service) canonicalEpisodes(tmdbID int, selected []int, fresh bool) ([]C
 	if err != nil {
 		return nil, err
 	}
+	return s.canonicalEpisodesFrom(details, selected, fresh)
+}
+
+// canonicalEpisodesFrom lists the episodes of an already read TMDB title.
+func (s *Service) canonicalEpisodesFrom(details *tmdb.TVDetails, selected []int, fresh bool) ([]CanonicalEpisode, error) {
+	if s.bridge == nil || s.bridge.TMDB() == nil {
+		return nil, tvMatchFailure("tv_metadata_unavailable")
+	}
+	tmdbID := details.ID
 	chosen := map[int]bool{}
 	for _, n := range selected {
 		chosen[n] = true
@@ -284,7 +293,15 @@ func (s *Service) attachMediaAvailability(ctx context.Context, userID int64, tmd
 			a.Is4K = out.Is4K || (result.Movie && result.Is4K)
 		}
 	} else {
-		canonical, e := s.canonicalEpisodes(tmdbID, nil, false)
+		// The live status just read this title's metadata. Library state is
+		// still read again below; only the metadata is reused.
+		var canonical []CanonicalEpisode
+		var e error
+		if out.Match != nil && out.Match.source != nil {
+			canonical, e = s.canonicalEpisodesFrom(out.Match.source, nil, false)
+		} else {
+			canonical, e = s.canonicalEpisodes(tmdbID, nil, false)
+		}
 		if e != nil {
 			a.StatusKnown = false
 			a.StatusUnknownReason = "tv_metadata_unavailable"

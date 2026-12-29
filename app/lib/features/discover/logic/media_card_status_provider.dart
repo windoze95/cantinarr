@@ -13,8 +13,10 @@ import 'tv_card_status_provider.dart';
 
 /// Both media types use the server projection on scan-capable servers.
 /// Reuses the bounded visible-card cache without copying its scheduling logic.
-final mediaCardStatusCacheProvider = ChangeNotifierProvider.autoDispose
-    .family<TVCardStatusCache, MediaType>((ref, type) {
+/// It outlives its cards: opening a title covers every card, and going back
+/// must not read the whole page again.
+final mediaCardStatusCacheProvider =
+    ChangeNotifierProvider.family<TVCardStatusCache, MediaType>((ref, type) {
   final auth = ref.watch(authProvider);
   final connection = auth.valueOrNull?.connection;
   final show4K = ref.watch(cover4KBadgesProvider);

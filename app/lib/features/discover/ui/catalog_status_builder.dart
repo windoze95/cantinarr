@@ -51,8 +51,11 @@ class _MediaStatusBuilder extends ConsumerWidget {
           ModalRoute.of(context)?.isCurrent == false) return builder(null);
       final status =
           ref.watch(mediaCardStatusProvider((item.mediaType, item.id)));
-      return builder(
-          status.hasError ? unknownTVLibraryStatus : status.valueOrNull);
+      return builder(_shownStatus(
+          status,
+          () => ref
+              .read(mediaCardStatusCacheProvider(item.mediaType))
+              .peek(item.id)));
     }
     return item.mediaType == MediaType.tv
         ? _TVStatusBuilder(
@@ -82,7 +85,16 @@ class _TVStatusBuilder extends ConsumerWidget {
       return builder(null);
     }
     final status = ref.watch(tvCardStatusProvider(tmdbId));
-    return builder(
-        status.hasError ? unknownTVLibraryStatus : status.valueOrNull);
+    return builder(_shownStatus(
+        status, () => ref.read(tvCardStatusCacheProvider).peek(tmdbId)));
   }
+}
+
+/// A card that comes back on screen shows its last known status until the
+/// refreshed one arrives. The cache is replaced with the account, its grants
+/// and its libraries, so an answer never crosses into another scope.
+LibraryStatus? _shownStatus(
+    AsyncValue<LibraryStatus?> status, LibraryStatus? Function() lastKnown) {
+  if (status.hasError) return unknownTVLibraryStatus;
+  return status.hasValue ? status.value : lastKnown();
 }

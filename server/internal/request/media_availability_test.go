@@ -180,6 +180,8 @@ type missingTVFixture struct {
 	commands            [][]int
 	uncertain           bool
 	externalCalls       int
+	detailCalls         int
+	seriesReads         int
 }
 
 func newMissingTVFixture(t *testing.T) (*Service, int64, *missingTVFixture, *fakeMediaAvailability) {
@@ -198,6 +200,7 @@ func newMissingTVFixture(t *testing.T) (*Service, int64, *missingTVFixture, *fak
 		}
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v3/series":
+			f.seriesReads++
 			if f.exists {
 				json.NewEncoder(w).Encode([]any{series()})
 			} else {
@@ -319,6 +322,7 @@ func newMissingTVFixture(t *testing.T) (*Service, int64, *missingTVFixture, *fak
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/tv/200":
+			f.detailCalls++
 			json.NewEncoder(w).Encode(map[string]any{"id": 200, "name": "Show", "first_air_date": "2020-01-01", "seasons": []map[string]int{{"season_number": 1, "episode_count": f.count}, {"season_number": 2, "episode_count": 1}}})
 		case strings.HasPrefix(r.URL.Path, "/find/"):
 			f.findCalls++
@@ -779,6 +783,33 @@ func TestTVUnknownDatesRecheckEmptyLibraryAfterInitialStatus(t *testing.T) {
 				t.Fatalf("verified episode files must remain partial: %+v", out.Availability)
 			}
 		})
+	}
+}
+
+// Every catalog card asks for its own status, so a repeated metadata read is
+// paid once per poster. Library state must still be read again for coverage.
+func TestTVStatusReadsTitleMetadataOnce(t *testing.T) {
+	s, uid, f, source := newMissingTVFixture(t)
+	f.exists = true
+	f.files[1] = true
+	source.set(knownMedia(1))
+	for read := 1; read <= 2; read++ {
+		out, err := s.GetUserStatus(uid, 200, "tv", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Status != StatusPartial || out.Availability == nil || out.Availability.Status != StatusPartial {
+			t.Fatalf("partial show misreported: %+v", out)
+		}
+		f.mu.Lock()
+		details, series := f.detailCalls, f.seriesReads
+		f.mu.Unlock()
+		if details != read {
+			t.Fatalf("after %d status reads TMDB served the title %d times", read, details)
+		}
+		if series < 2*read {
+			t.Fatalf("coverage reused an earlier library read: %d reads after %d statuses", series, read)
+		}
 	}
 }
 
