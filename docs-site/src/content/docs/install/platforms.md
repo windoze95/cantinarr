@@ -46,7 +46,7 @@ Use your platform's current application entry when available. Review its image v
 | --- | --- | --- |
 | Portainer templates | [lissy93/portainer-templates](https://github.com/lissy93/portainer-templates) | Tracks the stable image channel |
 | CasaOS | [CasaOS-AppStore](https://github.com/IceWhaleTech/CasaOS-AppStore) | Tracks the stable image channel |
-| BigBear | [big-bear-universal-apps](https://github.com/bigbeartechworld/big-bear-universal-apps/tree/main/apps/cantinarr) | Uses a pinned version updated by its catalog |
+| BigBear | Check your local catalog for Cantinarr; the previous public entry is unavailable. | An installed catalog entry uses a pinned version. If the entry is missing, use the [Docker setup](/install/docker/). |
 | TrueNAS | [truenas/apps](https://github.com/truenas/apps) | Uses a pinned version updated by its catalog |
 | Umbrel | [umbrel-apps](https://github.com/getumbrel/umbrel-apps) | Uses a version and image digest updated through a catalog PR |
 
