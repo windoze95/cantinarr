@@ -60,6 +60,8 @@ func deliveryMessage(state, code string) string {
 		return "Your album is saved. Waiting for its track list before the first search."
 	case "music_target_changed":
 		return "The selected album changed in the library. Check its identity and monitoring, then retry."
+	case "book_search_uncertain":
+		return "The first book search could not be confirmed. Check the library before requesting another search."
 	case "music_search_uncertain":
 		return "The album was added to your requests, but its first search could not be confirmed. Retry checks for the original search without starting another. Ask an administrator to check the album in Lidarr."
 	case "tv_match_changed":

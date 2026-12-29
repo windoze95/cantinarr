@@ -984,6 +984,10 @@ type resolvedRequest struct {
 	// (overrides seasonScope). It round-trips through the approval flow by
 	// being JSON-encoded into the season_scope column.
 	seasonNumbers []int
+
+	// Only a durable, authorized dispatch may start a missing monitored book.
+	beforeMonitoredBookSearch func(bookID int) (bool, error)
+	afterMonitoredBookSearch  func(bookID int) error
 }
 
 // noteBookRecord captures the live Chaptarr record backing one fulfilled
@@ -1652,6 +1656,30 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 		case available:
 			r.bookFormats[mediaType] = StatusAvailable
 		case monitored:
+			// The global monitor flag alone is not evidence a file has ever
+			// been requested for acquisition. Only the ordinary durable
+			// request worker can provide an exact, at-most-once claim.
+			if len(records) == 1 && best.Monitored && r.beforeMonitoredBookSearch != nil &&
+				r.afterMonitoredBookSearch != nil && bookFirstSearchEligible(books, best) {
+				queued, err := client.HasBookQueueEntry(best.ID)
+				if err != nil {
+					return "", "", err
+				}
+				if !queued {
+					claimed, err := r.beforeMonitoredBookSearch(best.ID)
+					if err != nil {
+						return "", "", err
+					}
+					if claimed {
+						if err := client.TriggerBookSearch([]int{best.ID}); err != nil {
+							return "", "", errBookFirstSearchUncertain
+						}
+						if err := r.afterMonitoredBookSearch(best.ID); err != nil {
+							return "", "", errBookFirstSearchUncertain
+						}
+					}
+				}
+			}
 			r.bookFormats[mediaType] = StatusRequested
 		default:
 			if err := client.SetBookMonitored(ids, true); err != nil {
