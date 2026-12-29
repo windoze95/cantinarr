@@ -275,9 +275,8 @@ requiring a mobile update users cannot obtain.
 
 Verify the GHCR digests, GitHub Release assets, store availability, and the recorded versions on
 real installations. On the public App Store, verify both the version and its What’s New text.
-Update the Umbrel catalog's version and `tag@<multi-arch digest>` in a small
-PR; the other catalogs either follow stable `latest` or have tag-update bots (details in
-`AGENTS.md`). If the release branch gained fixes, merge it back to main through a PR using
+Update [Umbrel](#app-catalogs) for the stable release. If the release branch gained fixes,
+merge it back to main through a PR using
 **Create a merge commit**. This retains the released commit and its tag in main's history,
 so `git describe` on subsequent edge builds recognizes the release. Verify the candidate SHA
 is an ancestor of main before deleting the release branch. Then dispatch
@@ -303,6 +302,30 @@ build run allocates a new version code, and only a fully successful run is eligi
 Failed-job retries can use a receipt from an earlier successful job in that same run. Store
 submissions never silently substitute a different build. If branch ownership or source changed,
 dispatch the current source instead of retrying an obsolete one.
+
+## App catalogs
+
+Image channels publish an amd64 and arm64 index, except `pr-N` previews, which are amd64.
+The stable release determines when the catalog entries need a version update:
+
+| Catalog | Release action |
+|---|---|
+| [Unraid Community Applications](https://github.com/windoze95/cantinarr-unraid), [Portainer](https://github.com/lissy93/portainer-templates), [CasaOS](https://github.com/IceWhaleTech/CasaOS-AppStore) | None; these track stable `latest`. |
+| [TrueNAS](https://github.com/truenas/apps/tree/master/ix-dev/community/cantinarr) | Its catalog bot updates the required version pin. |
+| BigBear | Its required version pin was updated by a catalog bot. The last known entry was `apps/cantinarr/` in `bigbeartechworld/big-bear-universal-apps`; verify the current upstream entry before relying on it. |
+| [Umbrel](https://github.com/getumbrel/umbrel-apps) (`cantinarr/`) | Open a small PR for each stable release updating `version` and the image `tag@<multi-arch index digest>`. Read the digest with `docker buildx imagetools inspect ghcr.io/windoze95/cantinarr:<tag>`. Keep `releaseNotes` empty while the [initial listing PR](https://github.com/getumbrel/umbrel-apps/pull/5998) is unmerged. |
+
+When a change affects the published port, `/config` volume contract, or an environment variable
+offered to admins, update the separate Unraid template and open matching PRs for the other five
+catalogs as part of that change. Note the companion changes and any unavailable upstream in the
+Cantinarr PR because its CI does not check those repositories. For a TrueNAS variable rename,
+change the question label and emitted environment variable while preserving the `variable:` key
+that stores existing answers. Get the Cantinarr maintainer's approval for the text before
+commenting on an external catalog PR.
+
+The Unraid template lives separately because the Community Applications scanner walks every `*.xml`
+and would flag Flutter's Android resources as `not_unraid_application`. The catalog rereads the
+template independently of Cantinarr releases.
 
 ## Test a PR on a phone
 
@@ -411,8 +434,8 @@ the next console submission.
 
 The keystore is only the Play **upload key** — Google Play App Signing holds the actual app
 signing key, so a lost upload key is recoverable (Play Console → "Request upload key reset").
-The `.jks` and password live outside the repo (dev machine `~/Projects/Cantinarr/release-keys/`;
-back them up to a password manager). Never commit either; `app/android/.gitignore` already
+The `.jks` and password live outside the repo; back them up to a password manager.
+Never commit either; `app/android/.gitignore` already
 ignores `key.properties` and `*.jks`.
 
 ### One-time Play Console setup (human)
@@ -567,7 +590,9 @@ The Play 512 icon and the 1024×500 feature graphic derive from the committed 10
 ### Pipeline
 
 `.github/workflows/testflight.yml` auto-deploys to TestFlight from the public-beta owner for iOS-relevant `app/**`
-changes on unfrozen main (tests, dev tooling, and markdown excluded). It opens with a `gate` job that waits for the
+changes on unfrozen main (web, Android, desktop, tests, dev tooling, Markdown, and store-listing
+metadata/screenshots are excluded). Listing copy syncs separately via `storelisting.yml`.
+It opens with a `gate` job that waits for the
 `CI` run on that exact commit and fails if it isn't green, so no IPA is even built from a commit
 the suite hasn't passed — an upload is irreversible and burns a build number permanently.
 The `next_build_number` lane in `app/ios/fastlane/Fastfile` reads every page of iOS builds
