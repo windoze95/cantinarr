@@ -397,6 +397,73 @@ func TestOIDCGroupsAndUserInfo(t *testing.T) {
 		})
 	}
 }
+func TestOIDCPlexClaim(t *testing.T) {
+	cases := []struct {
+		name        string
+		field       string
+		claim, info any
+		mode        string
+		want        int64
+	}{
+		{"digits", "plex_id", "42", nil, "", 42}, {"number", "plex_id", 42, nil, "", 42},
+		{"UserInfo", "plex_id", nil, "42", "", 42}, {"signed claim wins", "plex_id", "42", "43", "", 42},
+		{"off", "", "42", nil, "", 0}, {"absent", "plex_id", nil, nil, "", 0},
+		{"UserInfo offline", "plex_id", nil, nil, "userinfo_failure", 0},
+		{"email", "plex_id", "viewer@example.com", nil, "", 0}, {"negative", "plex_id", "-42", nil, "", 0},
+		{"fraction", "plex_id", 4.2, nil, "", 0}, {"list", "plex_id", []string{"42"}, nil, "", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOIDCFixture(t)
+			var gotUser, got int64
+			f.s.SetPlexClaimObserver(func(userID, plexAccountID int64) { gotUser, got = userID, plexAccountID })
+			f.update(t, func(c *OIDCConfig) { c.AutoCreate = true; c.PlexClaim = tc.field })
+			f.p.mode = tc.mode
+			if tc.claim != nil {
+				f.p.claims["plex_id"] = tc.claim
+			}
+			if tc.info != nil {
+				f.p.info["plex_id"] = tc.info
+			}
+			out, err := f.complete(t, "login", nil, "")
+			if err != nil {
+				t.Fatalf("the Plex claim denied sign-in: %v", err)
+			}
+			if got != tc.want || (tc.want > 0 && gotUser != out.(*TokenResponse).User.ID) {
+				t.Fatalf("observed user %d, Plex account %d, want %d", gotUser, got, tc.want)
+			}
+		})
+	}
+	t.Run("test sign-in links nothing", func(t *testing.T) {
+		f := newOIDCFixture(t)
+		f.s.SetPlexClaimObserver(func(int64, int64) { t.Error("test sign-in reached the observer") })
+		f.update(t, func(c *OIDCConfig) { c.PlexClaim = "plex_id" })
+		f.p.claims["plex_id"] = "42"
+		if _, err := f.complete(t, "test", f.admin, ""); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// Servers upgraded from a version without the Plex claim must not lose their
+// successful test, or administrators could not save settings under SSO-only.
+func TestOIDCPlexClaimKeepsTestedFingerprint(t *testing.T) {
+	f := newOIDCFixture(t)
+	if _, err := f.complete(t, "test", f.admin, ""); err != nil {
+		t.Fatal(err)
+	}
+	c, err := f.s.oidcConfiguration()
+	if err != nil || !c.Tested {
+		t.Fatal(c.Tested, err)
+	}
+	if raw, _ := json.Marshal(c.OIDCConfig); strings.Contains(string(raw), "plex_claim") {
+		t.Fatalf("an unused Plex claim changes the stored configuration: %s", raw)
+	}
+	f.update(t, func(c *OIDCConfig) { c.PlexClaim = " plex_id " })
+	if c, err = f.s.oidcConfiguration(); err != nil || c.Tested || c.PlexClaim != "plex_id" {
+		t.Fatal("setting the Plex claim must require a new test", c.Tested, c.PlexClaim, err)
+	}
+}
 func TestOIDCConfigChangesAndExpiryInvalidateAttempts(t *testing.T) {
 	f := newOIDCFixture(t)
 	flow := f.start(t, "test", f.admin, "")

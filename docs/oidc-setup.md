@@ -39,15 +39,34 @@ An identity is the pair `(issuer, subject)`. Usernames, email addresses and Plex
 
 Existing users sign in with their current Cantinarr method, open **Settings > Account > Linked sign-in**, and choose **Link with [provider]**. The initiating Cantinarr session must still be permitted when the link commits. Linking preserves the account's role, requests, kids policy and service grants. Each account can have only one identity for a given issuer; a provider identity can belong to only one account. Users and administrators can inspect the link; administrators use **Users > account menu > Linked sign-in**.
 
-**Create accounts automatically** defaults off. When enabled, an unlinked identity creates an ordinary user with the same password/passkey, included-AI and service-grant defaults as a newly invited user. A provider name is only a suggested username; collisions receive a unique suffix and never join accounts. Cantinarr continues to manage roles and all access grants. Each new account receives the automation instances with **Automatically add new users** enabled. Identity linking and later sign-ins do not assign instances or restore removed access. Allowed groups control sign-in eligibility, not library assignments.
+**Create accounts automatically** defaults off. When enabled, an unlinked identity creates an ordinary user with the same password/passkey, included-AI and service-grant defaults as a newly invited user. A provider name is only a suggested username; collisions receive a unique suffix and never join accounts. Cantinarr continues to manage roles and all access grants. Each new account receives the automation instances with **Automatically add new users** enabled. Identity linking and later sign-ins do not assign automation instances or restore removed access; a [Plex account claim](#link-plex-servers-at-sign-in) can add missing Plex servers. Allowed groups control sign-in eligibility, not library assignments.
 
 **Allowed groups** accepts one exact group name per line. **Group claim** defaults to `groups` and names a top-level claim, not a dotted JSON path. When restrictions are configured, the claim must be an array of nonempty strings and contain at least one configured name. Matching is case-sensitive. Missing or malformed required groups deny sign-in. UserInfo can supply missing claims only after its subject matches the verified ID token; it never overrides a signed claim.
+
+### Link Plex servers at sign-in
+
+Providers such as Authentik can let people sign in with Plex. **Plex account claim** uses that to link their Plex servers in Cantinarr, instead of an administrator linking each account by hand. It is empty (off) by default. Enter the name of a top-level claim that holds the user's **numeric Plex account ID**, as a number or a string of digits. Email addresses and usernames are ignored.
+
+After a successful sign-in or account link, Cantinarr asks Plex which accounts each configured server is shared with. For a server with an accepted share for that ID (or owned by it), the user receives access to the instance, a linked media account without access management, and the matching Plex sign-in identity. This happens in the background, so a slow or unreachable Plex never holds up sign-in; the next sign-in tries again. A missing or malformed claim links nothing and never denies sign-in.
+
+The claim only adds missing links. It never changes sharing in Plex, replaces an existing link, takes over a Plex account linked to someone else, or restores a media account an administrator unlinked. **Test sign-in** does not link anything; check the result under **Users > User access** after a normal sign-in.
+
+Cantinarr trusts the provider for this number. If people can edit the source of the claim at the provider, they could name another person's Plex account and be linked to it in Cantinarr when that account is not linked yet. This gives them no access to Plex itself.
+
+In Authentik, create a **Scope Mapping** with scope name `plex` and this expression, add it to the provider's selected scopes, add `plex` to **Additional scopes** in Cantinarr, and set **Plex account claim** to `plex_id`:
+
+```python
+from authentik.sources.plex.models import UserPlexSourceConnection
+
+link = UserPlexSourceConnection.objects.filter(user=request.user).first()
+return {"plex_id": link.identifier} if link else {}
+```
 
 In SSO-only mode, **every invitation requires both the link and successful SSO**, including an invitation for an administrator. Redeeming the link first returns an SSO-required continuation without consuming it or issuing local credentials. The app opens the provider; after successful checks the server atomically consumes the invitation, links the intended account and creates its SSO session. An identity linked to another account, or an invitation attempting to replace an existing link, is refused without consuming the invitation. Automatic account creation is not required for an invited account.
 
 ## Requiring SSO and recovering access
 
-Before saving **Require single sign-on**, complete **Test sign-in** with the current configuration and ensure at least one administrator has a usable local password. A provider, secret, scope, group, signup, proxy or external-address change requires another successful test. Turn off the requirement before changing those settings, save and test, then enable it again.
+Before saving **Require single sign-on**, complete **Test sign-in** with the current configuration and ensure at least one administrator has a usable local password. A provider, secret, scope, group, Plex claim, signup, proxy or external-address change requires another successful test. Turn off the requirement before changing those settings, save and test, then enable it again.
 
 Saving SSO-only mode revokes regular users' local and Plex device sessions, pending Plex attempts, and local/Plex MCP grants. Password, passkey, Plex, invitation, refresh, MCP token exchange and authoritative session checks enforce the policy. Local administrator password/passkey sign-in remains available for recovery; the sign-in screen keeps those controls visible. Cantinarr refuses to demote or delete the last administrator with a usable local password while the policy is active.
 

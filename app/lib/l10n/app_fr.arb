@@ -3092,6 +3092,8 @@
   "settingsGroupClaim": "Attribut des groupes",
   "settingsAllowedGroups": "Groupes autorisés",
   "settingsOptionalOneExactGroupNamePerLineA": "Facultatif. Un nom de groupe exact par ligne. Un utilisateur doit appartenir à au moins un groupe ; l’absence de groupes ou un format invalide empêche la connexion.",
+  "settingsPlexAccountClaim": "Attribut du compte Plex",
+  "settingsPlexAccountClaimHelp": "Facultatif. Nom d’un attribut contenant l’identifiant numérique du compte Plex de l’utilisateur. La connexion associe alors les serveurs Plex partagés avec ce compte. Les associations existantes ne changent jamais.",
   "settingsCreateAccountsAutomatically": "Créer les comptes automatiquement",
   "settingsOffByDefaultNewIdentitiesBecomeOrdinaryUsers": "Désactivé par défaut. Les nouvelles identités deviennent des utilisateurs ordinaires. Les comptes existants doivent être liés explicitement.",
   "settingsUseOutboundProxy": "Utiliser le proxy sortant",

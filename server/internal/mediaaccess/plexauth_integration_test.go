@@ -3,14 +3,23 @@ package mediaaccess
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	jose "github.com/go-jose/go-jose/v4"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/windoze95/cantinarr-server/internal/auth"
+	"github.com/windoze95/cantinarr-server/internal/secrets"
 	"golang.org/x/oauth2"
 )
 
@@ -190,5 +199,222 @@ func TestPlexLegacyPINRequiresInitiatingSessionAndAdminImportsRecordIdentity(t *
 	rows, err = e.svc.ImportAccounts(context.Background(), claims.UserID, instanceID, "http://localhost", []string{"different@example.com"})
 	if err != nil || len(rows) != 1 || rows[0].Error != "username_conflict" {
 		t.Fatal("import took over a namesake", rows, err)
+	}
+}
+
+// An OIDC provider names a Plex account by number. Only Plex's own accepted
+// shares turn that into a link, and nothing that already exists changes.
+func TestPlexClaimLinksOnlyAcceptedShares(t *testing.T) {
+	const (
+		accepted = `<SharedServer id="5" userID="2" email="Rey@Example.com" username="rey" accepted="1"/>`
+		pending  = `<SharedServer id="5" userID="2" email="Rey@Example.com" username="rey" accepted="0"/>`
+	)
+	setup := func(t *testing.T, shares string) (*env, *fakePlexTV, *Handler, string, *int) {
+		e := newEnv(t)
+		tv, server := newFakePlexTV(t)
+		tv.shares = shares
+		instanceID := e.plexServer("Test Plex", server.URL)
+		e.svc.SetPlexAuth(auth.NewService(e.db, "simulation-secret"))
+		h := NewHandler(e.svc, nil)
+		changes := 0
+		h.SetConfigChangedObserver(func() { changes++ })
+		return e, tv, h, instanceID, &changes
+	}
+	identity := func(e *env, userID int64) (id int64) {
+		e.db.QueryRow("SELECT plex_account_id FROM plex_identities WHERE user_id=?", userID).Scan(&id)
+		return id
+	}
+	unchanged := func(t *testing.T, tv *fakePlexTV) {
+		t.Helper()
+		if tv.count("POST /api/v2/shared_servers") != 0 || tv.count("DELETE /api/servers") != 0 || tv.count("PUT /api/servers") != 0 {
+			t.Fatal("a claim changed Plex sharing", tv.requests)
+		}
+	}
+
+	t.Run("accepted share", func(t *testing.T) {
+		e, tv, h, instanceID, changes := setup(t, accepted)
+		friend := e.user("friend")
+		h.OnPlexClaim(friend, 2)
+		row := e.row(friend, instanceID)
+		if row == nil || row.RemoteUserID != "rey@example.com" || row.ManageAccess || row.CreatedByCantinarr {
+			t.Fatalf("link = %+v", row)
+		}
+		var grants int
+		e.db.QueryRow("SELECT COUNT(*) FROM user_instance_grants WHERE user_id=? AND instance_id=?", friend, instanceID).Scan(&grants)
+		if grants != 1 || identity(e, friend) != 2 || *changes != 1 {
+			t.Fatalf("grants=%d identity=%d changes=%d", grants, identity(e, friend), *changes)
+		}
+		// Later sign-ins have nothing left to do and do not ask Plex again.
+		before := tv.count("GET ")
+		h.OnPlexClaim(friend, 2)
+		if tv.count("GET ") != before || *changes != 1 {
+			t.Fatal("a linked user's sign-in called Plex again")
+		}
+		unchanged(t, tv)
+	})
+	t.Run("no accepted share", func(t *testing.T) {
+		for _, shares := range []string{"", pending} {
+			e, tv, h, instanceID, changes := setup(t, shares)
+			friend := e.user("friend")
+			h.OnPlexClaim(friend, 2)
+			if e.row(friend, instanceID) != nil || identity(e, friend) != 0 || *changes != 0 {
+				t.Fatalf("linked without an accepted share: %q", shares)
+			}
+			unchanged(t, tv)
+		}
+	})
+	t.Run("account of another user", func(t *testing.T) {
+		e, tv, h, instanceID, changes := setup(t, accepted)
+		friend, other := e.user("friend"), e.user("other")
+		h.OnPlexClaim(friend, 2)
+		h.OnPlexClaim(other, 2)
+		if e.row(other, instanceID) != nil || identity(e, other) != 0 || identity(e, friend) != 2 || *changes != 1 {
+			t.Fatal("a claim took over another user's Plex account")
+		}
+		unchanged(t, tv)
+	})
+	t.Run("different linked identity", func(t *testing.T) {
+		e, tv, h, instanceID, _ := setup(t, accepted)
+		friend := e.user("friend")
+		if _, err := e.db.Exec("INSERT INTO plex_identities(plex_account_id,user_id,email,username) VALUES (9,?,'','')", friend); err != nil {
+			t.Fatal(err)
+		}
+		h.OnPlexClaim(friend, 2)
+		if e.row(friend, instanceID) != nil || identity(e, friend) != 9 {
+			t.Fatal("a claim replaced a linked Plex identity")
+		}
+		unchanged(t, tv)
+	})
+	t.Run("removed by hand", func(t *testing.T) {
+		e, tv, h, instanceID, _ := setup(t, accepted)
+		friend := e.user("friend")
+		h.OnPlexClaim(friend, 2)
+		if err := e.svc.UnlinkAccount(friend, instanceID); err != nil {
+			t.Fatal(err)
+		}
+		h.OnPlexClaim(friend, 2)
+		if e.row(friend, instanceID) != nil {
+			t.Fatal("a claim restored a link an administrator removed")
+		}
+		unchanged(t, tv)
+	})
+}
+
+// The whole path as production wires it: a browser sign-in at an OIDC provider
+// creates the account, and the claim links the Plex share off the request.
+func TestOIDCSignInLinksClaimedPlexShare(t *testing.T) {
+	e := newEnv(t)
+	var work sync.WaitGroup
+	e.svc.background = func(fn func()) { work.Add(1); go func() { defer work.Done(); fn() }() }
+	tv, plexServer := newFakePlexTV(t)
+	tv.shares = `<SharedServer id="5" userID="2" email="Rey@Example.com" username="rey" accepted="1"/>`
+	instanceID := e.plexServer("Test Plex", plexServer.URL)
+	s := auth.NewService(e.db, "simulation-secret")
+	cipher, err := secrets.NewCipher(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetOIDCCipher(cipher)
+	e.svc.SetPlexAuth(s)
+	s.SetPlexClaimObserver(NewHandler(e.svc, nil).OnPlexClaim)
+	if err := s.EnsureAdmin("simulation-password"); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := s.Login("admin", "simulation-password", "simulation", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issuer, nonce string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			json.NewEncoder(w).Encode(map[string]any{"issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token", "jwks_uri": issuer + "/jwks", "id_token_signing_alg_values_supported": []string{"RS256"}})
+		case "/token":
+			token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"iss": issuer, "aud": "client", "sub": "subject-1", "preferred_username": "friend", "plex_id": "2", "nonce": nonce, "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
+			token.Header["kid"] = "current"
+			signed, _ := token.SignedString(key)
+			json.NewEncoder(w).Encode(map[string]any{"access_token": "provider-access", "token_type": "Bearer", "id_token": signed})
+		case "/jwks":
+			json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "current", Algorithm: "RS256", Use: "sig"}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idp.Close()
+	issuer = idp.URL
+
+	h := auth.NewHandler(s)
+	r := chi.NewRouter()
+	r.Post("/api/auth/oidc/begin", h.OIDCBegin)
+	r.Get("/api/auth/oidc/start", h.OIDCStart)
+	r.Get("/api/auth/oidc/callback", h.OIDCCallback)
+	r.Post("/api/auth/oidc/exchange", h.OIDCExchange)
+	r.With(s.AuthMiddleware).Put("/api/admin/oidc", h.OIDCConfigSave)
+	backend := httptest.NewServer(r)
+	defer backend.Close()
+	if _, err := e.db.Exec(`INSERT OR REPLACE INTO settings(key,value) VALUES ('server_settings',?)`, `{"external_url":"`+backend.URL+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	send := func(method, path string, body any) map[string]any {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequest(method, backend.URL+path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+admin.AccessToken)
+		resp, err := browser.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if json.NewDecoder(resp.Body).Decode(&out) != nil || resp.StatusCode != http.StatusOK {
+			t.Fatal(method, path, resp.StatusCode, out)
+		}
+		return out
+	}
+	follow := func(target string) *url.URL {
+		t.Helper()
+		resp, err := browser.Get(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		next, err := resp.Location()
+		if err != nil {
+			t.Fatal(target, resp.StatusCode, err)
+		}
+		return next
+	}
+
+	send("PUT", "/api/admin/oidc", map[string]any{"enabled": true, "issuer": issuer, "client_id": "client", "auto_create": true, "plex_claim": "plex_id"})
+	verifier := oauth2.GenerateVerifier()
+	begin := send("POST", "/api/auth/oidc/begin", map[string]string{"client": "web", "challenge": oauth2.S256ChallengeFromVerifier(verifier)})
+	provider := follow(begin["start_url"].(string)).Query()
+	nonce = provider.Get("nonce")
+	back := follow(backend.URL + "/api/auth/oidc/callback?" + url.Values{"state": {provider.Get("state")}, "code": {"provider-code"}}.Encode())
+	_, query, _ := strings.Cut(back.Fragment, "?")
+	handoff, err := url.ParseQuery(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := send("POST", "/api/auth/oidc/exchange", map[string]string{"code": handoff.Get("code"), "flow": handoff.Get("flow"), "verifier": verifier})
+	work.Wait()
+
+	userID := int64(session["user"].(map[string]any)["id"].(float64))
+	row := e.row(userID, instanceID)
+	if row == nil || row.RemoteUserID != "rey@example.com" || row.ManageAccess {
+		t.Fatalf("link = %+v, logs: %s", row, e.logs)
+	}
+	var plexID int64
+	if err := e.db.QueryRow("SELECT plex_account_id FROM plex_identities WHERE user_id=?", userID).Scan(&plexID); err != nil || plexID != 2 {
+		t.Fatal(plexID, err)
 	}
 }

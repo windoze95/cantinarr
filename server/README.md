@@ -188,7 +188,7 @@ GET    /api/admin/users/{userID}/oidc      # admin: account's linked identities
 DELETE /api/admin/users/{userID}/oidc      # admin: unlink issuer and revoke associated SSO sessions/grants
 ```
 
-Attempts last ten minutes and handoffs sixty seconds, are bounded in memory and single-use, and are invalidated by configuration saves. Provider traffic uses `httpx.Internal()` unless `use_proxy` explicitly selects `httpx.External()`. `openid profile email` are always requested. See [OIDC setup](../docs/oidc-setup.md) for the configuration fields, invitation behavior, administrator recovery and limits of provider-side session revocation.
+Attempts last ten minutes and handoffs sixty seconds, are bounded in memory and single-use, and are invalidated by configuration saves. Provider traffic uses `httpx.Internal()` unless `use_proxy` explicitly selects `httpx.External()`. `openid profile email` are always requested. The optional `plex_claim` names a claim with the numeric Plex account ID; after sign-in it links Plex servers with an accepted share for that ID in the background, without replacing links or changing Plex. See [OIDC setup](../docs/oidc-setup.md) for the configuration fields, invitation behavior, administrator recovery and limits of provider-side session revocation.
 
 ### Users, devices & connect links (admin)
 ```

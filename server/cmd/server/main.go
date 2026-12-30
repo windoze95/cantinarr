@@ -206,6 +206,7 @@ func main() {
 	mediaAccessService.SetUserCreator(authService)
 	mediaAccessService.SetPlexAuth(authService)
 	mediaAccessHandler := mediaaccess.NewHandler(mediaAccessService, logger)
+	authService.SetPlexClaimObserver(mediaAccessHandler.OnPlexClaim)
 	appleTVHandler := appletv.NewHandler(database, cipher, appletv.ProcessRunner{}, authService.AuthorizePermission, mediaAccessHandler.AuthorizeAppleTVTitle)
 	mediaAccessHandler.SetAppleTV(appleTVHandler)
 	defer appleTVHandler.Close()

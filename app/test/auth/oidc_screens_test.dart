@@ -132,12 +132,18 @@ void main() {
         scrollable: find.byType(Scrollable).first);
     expect(tester.widget<TextField>(secret).controller!.text, isEmpty);
     expect(tester.widget<TextField>(secret).obscureText, isTrue);
+    final plexClaim = find.widgetWithText(TextField, 'Plex account claim');
+    await tester.scrollUntilVisible(plexClaim, 150,
+        scrollable: find.byType(Scrollable).first);
+    expect(tester.widget<TextField>(plexClaim).controller!.text, isEmpty);
+    await tester.enterText(plexClaim, ' plex_id ');
     final save = find.text('Save settings');
     await tester.scrollUntilVisible(save, 300,
         scrollable: find.byType(Scrollable).first);
     await tester.tap(save);
     await tester.pumpAndSettle();
     expect(service.saved!['client_secret'], isNull);
+    expect(service.saved!['plex_claim'], 'plex_id');
     expect(service.saved!['group_claim'], 'groups');
     expect(find.text('Single sign-on settings saved.'), findsOneWidget);
   });

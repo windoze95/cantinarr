@@ -119,6 +119,7 @@ type Service struct {
 	oidcFlows               *oidcFlowStore
 	plexFlows               *plexFlowStore
 	plexDirectory           PlexDirectory
+	plexClaimed             func(userID, plexAccountID int64)
 	plexBaseURL             string
 	db                      *sql.DB
 	jwtSecret               []byte

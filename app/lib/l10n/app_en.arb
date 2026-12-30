@@ -6076,6 +6076,8 @@
   "settingsGroupClaim": "Group claim",
   "settingsAllowedGroups": "Allowed groups",
   "settingsOptionalOneExactGroupNamePerLineA": "Optional. One exact group name per line. A user must belong to at least one; missing or malformed groups deny sign-in.",
+  "settingsPlexAccountClaim": "Plex account claim",
+  "settingsPlexAccountClaimHelp": "Optional. Names a claim holding the user's numeric Plex account ID. Signing in then links the Plex servers shared with that account. Existing links never change.",
   "settingsCreateAccountsAutomatically": "Create accounts automatically",
   "settingsOffByDefaultNewIdentitiesBecomeOrdinaryUsers": "Off by default. New identities become ordinary users. Existing accounts must be explicitly linked.",
   "settingsUseOutboundProxy": "Use outbound proxy",

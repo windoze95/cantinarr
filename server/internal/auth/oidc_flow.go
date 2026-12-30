@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,8 +46,9 @@ type oidcAttempt struct {
 	Started    bool
 }
 type oidcPrincipal struct {
-	Subject string
-	Name    string
+	Subject       string
+	Name          string
+	PlexAccountID int64
 }
 type oidcHandoff struct {
 	Attempt   oidcAttempt
@@ -310,28 +313,33 @@ func (a oidcAttempt) verify(ctx context.Context, code string) (oidcPrincipal, er
 		return out, ErrOIDCFlow
 	}
 	// Never let UserInfo replace a signed claim. Fetch it only to fill a missing
-	// name/group claim, and validate sub before using any of its fields.
+	// name/group/Plex claim, and validate sub before using any of its fields.
 	_, hasGroups := claims[a.Config.GroupClaim]
-	if (len(a.Config.AllowedGroups) > 0 && !hasGroups) || claimName(claims) == "" {
+	required := (len(a.Config.AllowedGroups) > 0 && !hasGroups) || claimName(claims) == ""
+	_, hasPlex := claims[a.Config.PlexClaim]
+	if required || (a.Config.PlexClaim != "" && !hasPlex) {
 		var metadata struct {
 			UserInfo string `json:"userinfo_endpoint"`
 		}
 		_ = provider.Claims(&metadata)
 		if metadata.UserInfo != "" {
 			info, e := provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
-			if e != nil {
+			// The Plex claim is optional, so its absence never denies sign-in.
+			if e != nil && required {
 				return out, ErrOIDCUnavailable
 			}
-			if info.Subject != id.Subject {
-				return out, ErrOIDCFlow
-			}
-			var extra map[string]any
-			if info.Claims(&extra) != nil {
-				return out, ErrOIDCFlow
-			}
-			for k, v := range extra {
-				if _, present := claims[k]; !present {
-					claims[k] = v
+			if e == nil {
+				if info.Subject != id.Subject {
+					return out, ErrOIDCFlow
+				}
+				var extra map[string]any
+				if info.Claims(&extra) != nil {
+					return out, ErrOIDCFlow
+				}
+				for k, v := range extra {
+					if _, present := claims[k]; !present {
+						claims[k] = v
+					}
 				}
 			}
 		}
@@ -355,7 +363,27 @@ func (a oidcAttempt) verify(ctx context.Context, code string) (oidcPrincipal, er
 			return out, ErrOIDCGroups
 		}
 	}
-	return oidcPrincipal{Subject: id.Subject, Name: claimName(claims)}, nil
+	out = oidcPrincipal{Subject: id.Subject, Name: claimName(claims)}
+	if a.Config.PlexClaim != "" {
+		out.PlexAccountID = claimPlexAccountID(claims[a.Config.PlexClaim])
+	}
+	return out, nil
+}
+
+// claimPlexAccountID reads a positive whole number, sent as a JSON number or as
+// digits. Anything else, such as an email address, identifies no Plex account.
+func claimPlexAccountID(value any) int64 {
+	switch v := value.(type) {
+	case string:
+		if id, err := strconv.ParseInt(v, 10, 64); err == nil && id > 0 {
+			return id
+		}
+	case float64:
+		if v >= 1 && v < 1<<53 && v == math.Trunc(v) {
+			return int64(v)
+		}
+	}
+	return 0
 }
 func claimName(claims map[string]any) string {
 	for _, key := range []string{"preferred_username", "name", "email"} {
@@ -566,6 +594,9 @@ func (s *Service) commitOIDCIdentity(a oidcAttempt, p oidcPrincipal) (*TokenResp
 		return nil, ErrAuthUnavailable
 	}
 	s.notifyAutoAssignments(user.ID, added)
+	if p.PlexAccountID > 0 && s.plexClaimed != nil {
+		s.plexClaimed(user.ID, p.PlexAccountID)
+	}
 	response.User.PlexInvitedAt = s.plexInvitedAt(user.ID)
 	return response, nil
 }

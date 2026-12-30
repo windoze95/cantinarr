@@ -134,6 +134,11 @@ type PlexSharedAccount struct {
 
 func (s *Service) SetPlexDirectory(d PlexDirectory) { s.plexDirectory = d }
 
+// SetPlexClaimObserver installs a callback for the Plex account ID an OIDC
+// provider supplied, run after that sign-in committed. It is called with
+// policyMu held, so the observer must do its work off the calling goroutine.
+func (s *Service) SetPlexClaimObserver(f func(userID, plexAccountID int64)) { s.plexClaimed = f }
+
 // Hash the encrypted storage representation, not plaintext credentials. Recheck
 // it in the identity transaction so an edited/deleted instance cannot qualify.
 func PlexInstanceRevision(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (string, error) {

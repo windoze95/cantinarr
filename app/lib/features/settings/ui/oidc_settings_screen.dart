@@ -41,7 +41,8 @@ class _OIDCSettingsScreenState extends ConsumerState<OIDCSettingsScreen> {
       'client_secret',
       'additional_scopes',
       'allowed_groups',
-      'group_claim'
+      'group_claim',
+      'plex_claim'
     ])
       key: TextEditingController()
   };
@@ -91,7 +92,13 @@ class _OIDCSettingsScreenState extends ConsumerState<OIDCSettingsScreen> {
 
   Future<bool> _save() async {
     final config = Map<String, dynamic>.from(_config!);
-    for (final key in ['label', 'issuer', 'client_id', 'group_claim']) {
+    for (final key in [
+      'label',
+      'issuer',
+      'client_id',
+      'group_claim',
+      'plex_claim'
+    ]) {
       config[key] = _fields[key]!.text.trim();
     }
     config['additional_scopes'] = _fields['additional_scopes']!
@@ -257,6 +264,8 @@ class _OIDCSettingsScreenState extends ConsumerState<OIDCSettingsScreen> {
           _field('allowed_groups', context.l10n.settingsAllowedGroups,
               lines: 3,
               helper: context.l10n.settingsOptionalOneExactGroupNamePerLineA),
+          _field('plex_claim', context.l10n.settingsPlexAccountClaim,
+              helper: context.l10n.settingsPlexAccountClaimHelp),
           _switch(
               'auto_create',
               context.l10n.settingsCreateAccountsAutomatically,

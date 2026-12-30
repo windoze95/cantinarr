@@ -39,12 +39,15 @@ type OIDCConfig struct {
 	AdditionalScopes []string `json:"additional_scopes"`
 	AllowedGroups    []string `json:"allowed_groups"`
 	GroupClaim       string   `json:"group_claim"`
-	AutoCreate       bool     `json:"auto_create"`
-	SSOOnly          bool     `json:"sso_only"`
-	UseProxy         bool     `json:"use_proxy"`
-	HasSecret        bool     `json:"has_secret"`
-	CallbackURL      string   `json:"callback_url"`
-	Tested           bool     `json:"tested"`
+	// PlexClaim names an optional claim holding the user's numeric Plex account
+	// ID. Omitted when empty, so an upgrade keeps the tested fingerprint.
+	PlexClaim   string `json:"plex_claim,omitempty"`
+	AutoCreate  bool   `json:"auto_create"`
+	SSOOnly     bool   `json:"sso_only"`
+	UseProxy    bool   `json:"use_proxy"`
+	HasSecret   bool   `json:"has_secret"`
+	CallbackURL string `json:"callback_url"`
+	Tested      bool   `json:"tested"`
 }
 
 type oidcStoredConfig struct {
@@ -153,7 +156,7 @@ func (c oidcConfiguration) validate() error {
 	if err != nil || !oidcURLAllowed(u) || strings.TrimSpace(c.ClientID) == "" || c.CallbackURL == "" {
 		return ErrOIDCConfig
 	}
-	if len(c.Label) > 80 || len(c.Issuer) > 2048 || len(c.ClientID) > 1024 || len(c.secret) > 16384 || len(c.GroupClaim) > 256 || len(c.AllowedGroups) > 100 || len(c.AdditionalScopes) > 30 {
+	if len(c.Label) > 80 || len(c.Issuer) > 2048 || len(c.ClientID) > 1024 || len(c.secret) > 16384 || len(c.GroupClaim) > 256 || len(c.PlexClaim) > 256 || len(c.AllowedGroups) > 100 || len(c.AdditionalScopes) > 30 {
 		return ErrOIDCConfig
 	}
 	for _, scope := range c.AdditionalScopes {
@@ -250,6 +253,7 @@ func (s *Service) saveOIDCConfig(next OIDCConfig, actor *Claims) (OIDCConfig, er
 	}
 	c.Issuer = strings.TrimSpace(c.Issuer)
 	c.ClientID = strings.TrimSpace(c.ClientID)
+	c.PlexClaim = strings.TrimSpace(c.PlexClaim)
 	if c.AdditionalScopes == nil {
 		c.AdditionalScopes = []string{}
 	}
