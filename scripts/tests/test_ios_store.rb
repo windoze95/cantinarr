@@ -537,6 +537,33 @@ class IOSStoreTest < Minitest::Test
     assert_empty @writes
   end
 
+  def phase_links(version)
+    url = "https://api.appstoreconnect.apple.com/v1/appStoreVersions/#{version}"
+    { "self" => "#{url}/relationships/appStoreVersionPhasedRelease", "related" => "#{url}/appStoreVersionPhasedRelease" }
+  end
+
+  def test_stale_or_malformed_phase_links_block_submission
+    plan = store.prepare("AFTER_APPROVAL")
+    @writes.clear
+    link_phase("existing")
+    current, stale = phase_links("v"), phase_links("old")
+    [stale, current.merge("self" => stale["self"]), current.merge("related" => stale["related"]),
+     { "self" => nil }, { "related" => false }, { "self" => current["related"] },
+     { "related" => current["related"].sub("apple.com", "example.invalid") }, nil, []].each do |links|
+      @pages[@phase] = { "data" => nil, "links" => links }
+      assert_stopped_without_writes { store.submit(plan) }
+      refute File.exist?("submitted")
+    end
+  end
+
+  def test_matching_phase_links_allow_submission
+    @pages[@phase] = { "data" => nil, "links" => phase_links("v") }
+    plan = store.prepare("AFTER_APPROVAL")
+    @writes.clear
+    assert_equal "WAITING_FOR_REVIEW", store.submit(plan)["state"]
+    assert_equal [[:patch, "reviewSubmissions/r"]], @writes.map { |method, path,| [method, path] }
+  end
+
   def test_phase_added_at_final_build_read_blocks_submission
     plan = store.prepare("AFTER_APPROVAL")
     @writes.clear

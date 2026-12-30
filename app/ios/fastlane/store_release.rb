@@ -288,8 +288,15 @@ class StoreRelease
   def full_rollout!
     # Only explicit null linkage establishes absence. INACTIVE still
     # configures a phased rollout; an unreadable relationship cannot clear it.
-    body = @client.get("v1/appStoreVersions/#{@vid}/relationships/appStoreVersionPhasedRelease").body
+    version = "v1/appStoreVersions/#{@vid}"
+    path = "#{version}/relationships/appStoreVersionPhasedRelease"
+    body = @client.get(path).body
     check(body.is_a?(Hash) && !body.key?("errors") && body.key?("data") && body["data"].nil?)
+    links = body.fetch("links", {})
+    check(links.is_a?(Hash))
+    origin = "https://api.appstoreconnect.apple.com"
+    check(links["self"] == "#{origin}/#{path}") if links.key?("self")
+    check(links["related"] == "#{origin}/#{version}/appStoreVersionPhasedRelease") if links.key?("related")
   end
 
   def readiness!(version = @vid)
