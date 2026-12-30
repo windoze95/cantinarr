@@ -23,6 +23,7 @@ import 'package:cantinarr/features/media_access/ui/media_access_guide.dart';
 import 'package:cantinarr/features/media_detail/ui/media_detail_screen.dart';
 import 'package:cantinarr/features/notifications/push_service.dart';
 import 'package:cantinarr/features/monitoring/ui/monitoring_module_shell.dart';
+import 'package:cantinarr/features/server_status/ui/server_status_screen.dart';
 import 'package:cantinarr/features/settings/ui/instance_edit_screen.dart';
 import 'package:cantinarr/features/shell/ui/app_shell.dart';
 import 'package:cantinarr/features/sonarr/ui/sonarr_module_shell.dart';
@@ -196,6 +197,14 @@ void main() {
     expect(router.state.uri.path, '/dashboard/tv');
     expect(calls.where((call) => call.method == 'SystemNavigator.pop'), isEmpty);
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('a requester can open the server status page', (tester) async {
+    final (:router, container: _) = await _pumpRouter(tester, _authedState);
+    router.push('/status');
+    await tester.pumpAndSettle();
+    expect(router.state.uri.path, '/status');
+    expect(find.byType(ServerStatusScreen), findsOneWidget);
+  });
 
   testWidgets('direct TV detail Back returns to TV Discover', (tester) async {
     final (:router, container: _) = await _pumpRouter(tester, _authedState);

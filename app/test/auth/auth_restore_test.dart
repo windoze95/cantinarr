@@ -257,6 +257,26 @@ void main() {
         isTrue);
   });
 
+  test('a connected status page follows the server and survives a restart',
+      () async {
+    final storage = snapshotStorage();
+    final fake = _FakeAuthService(refreshResult: freshResp, config: config);
+    final container = makeContainer(storage, fake);
+    expect((await container.read(authProvider.future)).connection!.serverStatus,
+        isFalse);
+    await _pumpUntil(
+        () => !container.read(authProvider).valueOrNull!.isReconnecting);
+    fake.config = const ServerConfig(
+        serverName: 'Home', services: AvailableServices(), serverStatus: true);
+    await container.read(authProvider.notifier).refreshConfig();
+    expect(container.read(authProvider).requireValue.connection!.serverStatus,
+        isTrue);
+
+    final restarted = makeContainer(storage, fake);
+    expect((await restarted.read(authProvider.future)).connection!.serverStatus,
+        isTrue);
+  });
+
   test(
       'configuration refreshes defer during setup, including an in-flight read',
       () async {

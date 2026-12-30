@@ -22,6 +22,7 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/rutorrent"
 	"github.com/windoze95/cantinarr-server/internal/sabnzbd"
 	"github.com/windoze95/cantinarr-server/internal/transmission"
+	"github.com/windoze95/cantinarr-server/internal/uptimekuma"
 )
 
 // allowedServiceTypes is the set of supported service types.
@@ -39,13 +40,14 @@ var allowedServiceTypes = map[string]bool{
 	"tautulli":       true,
 	"tracearr":       true,
 	"tdarr":          true,
+	"uptimekuma":     true,
 	"audiobookshelf": true,
 	"jellyfin":       true,
 	"emby":           true,
 	"plex":           true,
 }
 
-const serviceTypeListError = `{"error":"service_type must be one of 'radarr', 'sonarr', 'chaptarr', 'lidarr', 'sabnzbd', 'qbittorrent', 'nzbget', 'transmission', 'deluge', 'rutorrent', 'tautulli', 'tracearr', 'tdarr', 'jellyfin', 'emby', 'plex', 'audiobookshelf'"}`
+const serviceTypeListError = `{"error":"service_type must be one of 'radarr', 'sonarr', 'chaptarr', 'lidarr', 'sabnzbd', 'qbittorrent', 'nzbget', 'transmission', 'deluge', 'rutorrent', 'tautulli', 'tracearr', 'tdarr', 'uptimekuma', 'jellyfin', 'emby', 'plex', 'audiobookshelf'"}`
 
 // grantableServiceTypes is the subset a user can hold access-grant rows for.
 // Download clients and watch-history providers (Tautulli, Tracearr) are admin
@@ -902,6 +904,10 @@ func validateRequiredFields(inst *Instance) error {
 	case "transmission", "rutorrent", "tdarr":
 		// These services can run without authentication. Tdarr uses an optional
 		// API key; Transmission and ruTorrent use optional username/password.
+	case "uptimekuma":
+		// A published status page needs no sign-in, but the address must name
+		// the page: the site's root says nothing about which one to show.
+		return uptimekuma.ValidateAddress(inst.URL)
 	case "deluge":
 		// Deluge's web UI has a password and no username.
 		if inst.Password == "" {
@@ -976,6 +982,8 @@ func validateConnection(inst *Instance) error {
 		return validateWatchHistoryConnection(inst)
 	case "tdarr":
 		return validateTdarr(inst)
+	case "uptimekuma":
+		return uptimekuma.Validate(context.Background(), inst.URL)
 	default:
 		if IsMediaServerType(inst.ServiceType) {
 			return validateMediaServerConnection(inst)

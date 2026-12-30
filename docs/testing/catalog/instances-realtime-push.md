@@ -15,6 +15,10 @@ Use the [run template](../run-template.md) to record executions of these cases.
 
 - [ ] `TDARR-001` · P1 · LIVE/UI — Connect a disposable Tdarr server by its API port with generated sample media only; cover authentication disabled and API-key authentication. Compare a real CPU transcode and health check against Tdarr's own worker view (GPU/flow workers when that environment provides them), including filename, node, current-step progress/FPS/ETA, and transitions back to idle. Compare all-library and selected-library counts, including queued, held, not-required, successful, errored, and cancelled files where present. Record the Tdarr version and whether each case was actually available; don't treat an empty test library as proof of active processing. Run `CANTINARR_TEST_TDARR_URL=<disposable-api-url> go test ./internal/tdarr -run TestLiveTdarrReadContract -v` from `server/` for the read-contract check; supply `CANTINARR_TEST_TDARR_KEY` privately when required. Cantinarr must not change Tdarr jobs or settings.
 
+## Server status from Uptime Kuma
+
+- [ ] `KUMA-001` · P1 · LIVE/UI — Connect a disposable Uptime Kuma by the address of a published status page with one monitor you can stop. As a requester, compare **Server status** with that page while the monitor runs, after it stops, and during a maintenance window. Post an incident with a link, close it above Discover, then edit it: it must return, and the link must open. Unpublish the page and confirm **Status unknown** rather than an outage. Confirm that the requester never sees the page's address. Record the Uptime Kuma version. Cantinarr must not change anything in Uptime Kuma.
+
 ## Realtime convergence
 
 - [ ] `RT-007` · P0 · LIVE — Import a movie and several episodes; verify availability/events and new-content notification once despite webhook + poll overlap.

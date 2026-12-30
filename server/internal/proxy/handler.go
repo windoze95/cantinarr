@@ -63,6 +63,11 @@ func (h *Handler) InstanceProxy() http.HandlerFunc {
 			return
 		}
 
+		if inst.ServiceType == "uptimekuma" {
+			http.Error(w, `{"error":"Uptime Kuma is available through the server status route"}`, http.StatusForbidden)
+			return
+		}
+
 		target, err := url.Parse(inst.URL)
 		if err != nil {
 			http.Error(w, `{"error":"invalid instance URL"}`, http.StatusInternalServerError)

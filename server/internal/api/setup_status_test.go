@@ -20,8 +20,8 @@ import (
 
 func TestBuildSetupItemsNothingConfigured(t *testing.T) {
 	items := buildSetupItems(setupFacts{})
-	if len(items) != 16 {
-		t.Fatalf("items = %d, want 16", len(items))
+	if len(items) != 17 {
+		t.Fatalf("items = %d, want 17", len(items))
 	}
 	for _, item := range items {
 		if item.Configured {
@@ -62,6 +62,7 @@ func TestBuildSetupItemsMapsFacts(t *testing.T) {
 		"media_downloads": true,
 		"tautulli":        false,
 		"tdarr":           true,
+		"uptimekuma":      false,
 		"trakt":           false,
 		"discovery_prefs": false,
 		"books":           false,
@@ -312,7 +313,7 @@ func TestSetupSkipsPersistForEveryItem(t *testing.T) {
 		return response.Items
 	}
 	items := get()
-	if len(items) != 16 {
+	if len(items) != 17 {
 		t.Fatalf("read %d items", len(items))
 	}
 	for _, item := range items {

@@ -44,6 +44,7 @@ type setupFacts struct {
 	MediaDownloads    bool
 	HasWatchHistory   bool
 	HasTdarr          bool
+	HasUptimeKuma     bool
 	HasMediaServer    bool
 	HasUsers          bool
 	TMDB              bool
@@ -168,6 +169,12 @@ func buildSetupItems(f setupFacts) []setupItem {
 			Configured:  f.HasTdarr,
 		},
 		{
+			Key:         "uptimekuma",
+			Title:       "Server status (Uptime Kuma)",
+			Description: "Show everyone what works right now, plus incidents you post and maintenance, from an Uptime Kuma status page.",
+			Configured:  f.HasUptimeKuma,
+		},
+		{
 			Key:         "books",
 			Title:       "Books (Chaptarr)",
 			Description: "Let users request ebooks and audiobooks; access is granted per user.",
@@ -229,6 +236,8 @@ func setupStatusHandler(cfg *config.Config, store *instance.Store, creds *creden
 					facts.HasWatchHistory = true
 				case "tdarr":
 					facts.HasTdarr = true
+				case "uptimekuma":
+					facts.HasUptimeKuma = true
 				default:
 					if downloads.IsDownloadClientType(inst.ServiceType) {
 						facts.HasDownloadClient = true

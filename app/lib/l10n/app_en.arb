@@ -8470,5 +8470,49 @@
   "settingsTvLimitProfilesHelp": "Choose which profiles this person can use for regular series requests in this library. Missing TV is unavailable while this limit is on.",
   "settingsTvKeepSavedProfile": "This request will use the saved TV quality profile.",
   "settingsTvProfileNeedsAttention": "The saved quality profile or the series profile is unavailable or no longer allowed. Review the profiles and try again, or close the request.",
-  "settingsMissingTvProfileRestricted": "Missing TV is unavailable with quality profile restrictions in this library. You can request a library copy instead."
+  "settingsMissingTvProfileRestricted": "Missing TV is unavailable with quality profile restrictions in this library. You can request a library copy instead.",
+  "setupUptimeKuma": "Server status (Uptime Kuma)",
+  "setupUptimeKumaDescription": "Show everyone what works right now, plus incidents you post and maintenance, from an Uptime Kuma status page.",
+  "settingsEGServerStatus": "e.g. Server status",
+  "settingsUptimeKumaHelp": "Use the address of a published status page, not the dashboard. Everyone who signs in sees its services, incidents and maintenance; the address stays private to administrators. With several, the default one is shown.",
+  "serverStatusTitle": "Server status",
+  "serverStatusAllUp": "Everything works",
+  "serverStatusMaintenance": "Maintenance in progress",
+  "serverStatusPartlyDown": "Some things are not working",
+  "serverStatusAllDown": "Nothing is working right now",
+  "serverStatusUnknown": "Status unknown",
+  "serverStatusUp": "Works",
+  "serverStatusChecking": "Checking",
+  "serverStatusInMaintenance": "Maintenance",
+  "serverStatusDown": "Not working",
+  "serverStatusNoData": "Unknown",
+  "serverStatusUntil": "Until {time}",
+  "@serverStatusUntil": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "noticeMore": "{count, plural, =1{1 other message} other{{count} other messages}}",
+  "@noticeMore": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "serverStatusServiceDown": "{name} is not working",
+  "@serverStatusServiceDown": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "serverStatusMessages": "Messages about the server",
+  "serverStatusMaintenanceHeading": "Maintenance",
+  "serverStatusServices": "Services",
+  "serverStatusCouldNotRefresh": "Could not read the server status.",
+  "serverStatusNotConnected": "This server has no status page connected."
 }

@@ -17,6 +17,7 @@ String localizeSetupLabel(BuildContext context, String label) =>
       'Completed media downloads' => context.l10n.setupCompletedDownloads,
       'Monitoring (Tautulli or Tracearr)' => context.l10n.setupMonitoring,
       'Tdarr progress' => context.l10n.setupTdarr,
+      'Server status (Uptime Kuma)' => context.l10n.setupUptimeKuma,
       'Books (Chaptarr)' => context.l10n.setupBooks,
       'Music (Lidarr)' => context.l10n.setupMusic,
       'AI assistant' => context.l10n.setupAi,
@@ -49,6 +50,8 @@ String localizeSetupLabel(BuildContext context, String label) =>
         context.l10n.setupMonitoringDescription,
       'See active processing jobs and library statistics in the Tdarr module.' =>
         context.l10n.setupTdarrDescription,
+      'Show everyone what works right now, plus incidents you post and maintenance, from an Uptime Kuma status page.' =>
+        context.l10n.setupUptimeKumaDescription,
       'Let users request ebooks and audiobooks; access is granted per user.' =>
         context.l10n.setupBooksDescription,
       'Let users request albums; access is granted per user.' =>

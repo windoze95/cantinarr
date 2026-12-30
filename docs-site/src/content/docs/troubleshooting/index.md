@@ -20,6 +20,7 @@ Before changing settings, note what works and what does not. A working website, 
 | A notification does not reach a phone or Discord | [Notifications](/troubleshooting/notifications/) |
 | The assistant cannot connect or a model fails | [AI and MCP](/troubleshooting/ai/) |
 | Tdarr shows stale data or no workers | [Tdarr progress](/integrations/tdarr/) |
+| Server status is missing or unknown | [Server status](/integrations/uptime-kuma/#when-the-status-is-missing-or-unknown) |
 | Apple TV discovery or title handoff fails | [Apple TV setup](/integrations/guides/apple-tv/#server-requirements-and-troubleshooting) |
 
 ## Read errors literally

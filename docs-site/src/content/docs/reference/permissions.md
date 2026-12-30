@@ -19,6 +19,7 @@ Cantinarr has administrator and user roles. Kids accounts are ordinary users wit
 | Write arr settings or run admin management tools | Yes | No |
 | View download-client and monitoring administration | Yes | No |
 | Read Tdarr activity | Yes | No |
+| Read the server status | Yes | Yes |
 | Control a paired Apple TV | Yes | Only explicitly granted adults; never kids accounts |
 
 ## A role is not a media-server share

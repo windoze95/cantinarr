@@ -85,6 +85,10 @@ class BackendConnection {
   /// email their invite should go to and have their admin told.
   final bool plexAccessRequestable;
 
+  /// Whether an Uptime Kuma status page is connected, so the app reads
+  /// /api/server-status. The instance itself is listed for admins only.
+  final bool serverStatus;
+
   /// External book/music metadata can be browsed by admins before setup.
   final bool adminCatalogBrowsing;
 
@@ -143,6 +147,7 @@ class BackendConnection {
     this.issuesEnabled = false,
     this.allowReporting = false,
     this.plexAccessRequestable = false,
+    this.serverStatus = false,
     this.adminCatalogBrowsing = false,
     this.metadataLanguages = const [],
     this.metadataLanguageTags = false,
@@ -177,6 +182,7 @@ class BackendConnection {
     bool? issuesEnabled,
     bool? allowReporting,
     bool? plexAccessRequestable,
+    bool? serverStatus,
     bool? adminCatalogBrowsing,
     List<String>? metadataLanguages,
     bool? metadataLanguageTags,
@@ -239,6 +245,7 @@ class BackendConnection {
         allowReporting: allowReporting ?? this.allowReporting,
         plexAccessRequestable:
             plexAccessRequestable ?? this.plexAccessRequestable,
+        serverStatus: serverStatus ?? this.serverStatus,
       );
 
   /// Get all Radarr instances.

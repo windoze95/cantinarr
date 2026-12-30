@@ -44,6 +44,7 @@ Cantinarr lets your household and friends browse and request movies, TV shows, e
 - Library and download queue management across multiple service instances.
 - Plex, Jellyfin, Emby, and Audiobookshelf account access and playback links.
 - Connect links, passkeys, Plex sign-in, and OpenID Connect.
+- Server status and maintenance for everyone, from Uptime Kuma.
 - Kids accounts with movie and TV rating limits.
 - An optional [AI agent](https://docs.cantinarr.com/use/assistant/) for finding media, making requests, and admin troubleshooting, plus [supervised repairs](https://docs.cantinarr.com/admin/remediation/) for persistent download problems.
 - An [MCP server](https://docs.cantinarr.com/integrations/mcp/) and a [Seerr-compatible API](https://docs.cantinarr.com/integrations/seerr-api/) for external tools.

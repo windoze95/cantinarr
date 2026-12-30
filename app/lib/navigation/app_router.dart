@@ -12,6 +12,7 @@ import '../features/discover/ui/book_browse_screen.dart';
 import '../features/auth/ui/oidc_return_screen.dart';
 import '../features/auth/ui/plex_continue_screen.dart';
 import '../features/auth/data/plex_auth_service.dart';
+import '../features/server_status/ui/server_status_screen.dart';
 import '../features/settings/ui/plex_auth_settings_screen.dart';
 import '../features/settings/ui/oidc_settings_screen.dart';
 import '../features/settings/ui/oidc_account_screen.dart';
@@ -682,6 +683,12 @@ final appRouterProvider = Provider<GoRouter>((ref) {
             path: '/assistant',
             builder: (_, __) =>
                 const AppAmbientBackground(child: AiChatScreen()),
+          ),
+          // Open to every account: which services work right now.
+          GoRoute(
+            path: '/status',
+            builder: (_, __) =>
+                const AppAmbientBackground(child: ServerStatusScreen()),
           ),
           // A feed as a full grid: the "See all" behind every discovery
           // row and the Browse page. Everything it needs is in the URL, so

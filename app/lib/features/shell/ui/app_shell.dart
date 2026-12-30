@@ -41,6 +41,8 @@ import '../../profile_proposals/logic/profile_proposals_provider.dart';
 import '../../radarr/data/radarr_api_service.dart';
 import '../../radarr/logic/radarr_movies_provider.dart';
 import '../../request/logic/pending_approvals_provider.dart';
+import '../../server_status/logic/server_status_provider.dart';
+import '../../server_status/ui/server_status_presentation.dart';
 import '../../settings/logic/plex_invites_provider.dart';
 import '../../settings/logic/setup_status_provider.dart';
 import '../../sonarr/data/sonarr_api_service.dart';
@@ -1264,6 +1266,7 @@ class _AppShellState extends ConsumerState<AppShell>
     if (path.startsWith('/agent-')) return context.l10n.shellAgentWorkspace;
     if (path.startsWith('/assistant')) return context.l10n.shellAiAssistant;
     if (path.startsWith('/setup')) return context.l10n.shellSetup;
+    if (path == '/status') return context.l10n.serverStatusTitle;
     if (path.startsWith('/media-servers'))
       return context.l10n.shellMediaServerAccess;
     return 'Cantinarr';
@@ -1613,6 +1616,19 @@ class _AppShellState extends ConsumerState<AppShell>
                 _pushMenuRoute(context, '/media-servers');
               },
             ),
+          if (ref.watch(serverStatusAvailableProvider))
+            _DrawerItem(
+              icon: Icons.dns_outlined,
+              compact: compact,
+              title: context.l10n.serverStatusTitle,
+              semanticsIdentifier: 'nav-action-server-status',
+              selected: widget.currentPath == '/status',
+              trailing: const _ServerStatusDot(),
+              onTap: () {
+                if (isOverlay) Navigator.pop(context);
+                _pushMenuRoute(context, '/status');
+              },
+            ),
           _DrawerItem(
             icon: Icons.settings,
             compact: compact,
@@ -1857,6 +1873,26 @@ class _DrawerHeaderState extends State<_DrawerHeader> {
             child: ExcludeSemantics(child: brand),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The state of everything together, readable without opening the screen.
+class _ServerStatusDot extends ConsumerWidget {
+  const _ServerStatusDot();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final health =
+        ref.watch(serverStatusProvider.select((status) => status?.health));
+    if (health == null) return const SizedBox.shrink();
+    return Semantics(
+      label: health.headline(context),
+      child: Container(
+        width: 10,
+        height: 10,
+        decoration: BoxDecoration(color: health.color, shape: BoxShape.circle),
       ),
     );
   }

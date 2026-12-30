@@ -44,6 +44,7 @@ class _SetupWizardScreenState extends ConsumerState<SetupWizardScreen> {
       case 'download_client':
       case 'tautulli':
       case 'tdarr':
+      case 'uptimekuma':
       case 'books':
       case 'music':
       case 'media_servers':
@@ -87,6 +88,8 @@ class _SetupWizardScreenState extends ConsumerState<SetupWizardScreen> {
         return Icons.monitor_heart_outlined;
       case 'tdarr':
         return Icons.sync;
+      case 'uptimekuma':
+        return Icons.monitor_heart_outlined;
       case 'push':
         return Icons.notifications_outlined;
       case 'media_servers':
@@ -119,6 +122,8 @@ class _SetupWizardScreenState extends ConsumerState<SetupWizardScreen> {
         return {'service_type': 'sonarr'};
       case 'tdarr':
         return {'service_type': 'tdarr'};
+      case 'uptimekuma':
+        return {'service_type': 'uptimekuma'};
       case 'tautulli':
         return {'service_type_prompt': context.l10n.setupSelectMonitoring};
       case 'books':

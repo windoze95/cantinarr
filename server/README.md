@@ -920,6 +920,18 @@ The server uses the internal/unproxied transport and fixed read operations only:
 
 Stats also includes a `note` explaining its scope: global queue/category counts need not add up to the file total (active/staged files can be absent), and per-library saved statuses can still say Queued while a file is processing or awaiting acceptance. Staging acceptance remains in Tdarr; an idle Activity view does not mean the library is finished.
 
+### Server status (user)
+
+```
+GET    /api/server-status                  # state, services, incidents and maintenance from the connected status page
+```
+
+Any signed-in account may read it. The source is the default `uptimekuma` instance, whose `url` is the full address of a published Uptime Kuma status page (`http(s)://host[/prefix]/status/<slug>`); there is no key. Saving and testing check that the address names a page and that Uptime Kuma answers for it. The generic instance proxy refuses this type, and the address never appears in this response or its errors.
+
+The response is `{ "configured", "state", "services": [{ "name", "state" }], "incidents": [{ "id", "title", "content", "style", "created_at", "updated_at" }], "maintenance": [{ "id", "title", "description", "ends_at" }] }`. `state` is `up`, `partial`, `down`, `maintenance` or `unknown`; a service is `up`, `down`, `maintenance`, `checking` or `unknown`. `content` may hold Markdown. An unreadable page returns 200 with `state: "unknown"` and empty lists, never an invented outage. Without an instance the answer is `{ "configured": false, ... }`, and `GET /api/config` carries `server_status: false` so clients do not ask.
+
+The server reads the page's two public JSON endpoints over the internal/unproxied transport without following redirects. All clients share one read, kept for 30 seconds (10 after a failure).
+
 ### Push & notification preferences (user)
 ```
 POST   /api/devices/push-token               # register this device's push token (APNs or FCM;
@@ -1457,6 +1469,7 @@ server/
 │   ├── tracearr/             # Tracearr public-API client + watch-history provider (derived stats)
 │   ├── trakt/                # Trakt client (discovery + fallback ID resolver)
 │   ├── transmission/         # Transmission RPC client
+│   ├── uptimekuma/           # Status, incidents and maintenance from a published status page
 │   ├── watchhistory/         # Provider contract + neutral handler for Tautulli/Tracearr
 │   ├── web/                  # Flutter web embed (go:embed) + SPA file server
 │   ├── webhooks/             # Arr webhook receiver (server-managed per-instance Basic auth)

@@ -289,6 +289,7 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
     ('tautulli', 'Tautulli'),
     ('tracearr', 'Tracearr'),
     ('tdarr', 'Tdarr'),
+    ('uptimekuma', 'Uptime Kuma'),
     ('jellyfin', 'Jellyfin'),
     ('emby', 'Emby'),
     ('audiobookshelf', 'Audiobookshelf'),
@@ -341,6 +342,9 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
 
   bool get _isLidarr => _serviceType == 'lidarr';
   bool get _isTdarr => _serviceType == 'tdarr';
+
+  /// Reads a published status page, which has no sign-in at all.
+  bool get _isUptimeKuma => _serviceType == 'uptimekuma';
 
   /// Media servers (Jellyfin, Emby, Plex): users sign in there to watch, so
   /// the form carries a sign-in address and a shared-library choice instead
@@ -1209,7 +1213,9 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
           _passwordController.text.isEmpty) {
         return context.l10n.settingsUsernameAndPasswordAreRequired;
       }
-    } else if (!_isTdarr && _apiKeyController.text.trim().isEmpty) {
+    } else if (!_isTdarr &&
+        !_isUptimeKuma &&
+        _apiKeyController.text.trim().isEmpty) {
       return context.l10n.settingsApiKeyIsRequired;
     }
     return null;
@@ -2225,6 +2231,8 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
         return 'http://tracearr:3000';
       case 'tdarr':
         return 'http://tdarr:8266';
+      case 'uptimekuma':
+        return 'http://uptime-kuma:3001/status/home';
       case 'audiobookshelf':
         return 'http://audiobookshelf:80';
       case 'jellyfin':
@@ -2245,6 +2253,8 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
         return context.l10n.settingsEGTracearr;
       case 'tdarr':
         return context.l10n.settingsEGTdarr;
+      case 'uptimekuma':
+        return context.l10n.settingsEGServerStatus;
       case 'audiobookshelf':
         return context.l10n.settingsEGHomeAudiobookshelf;
       case 'jellyfin':
@@ -3383,6 +3393,10 @@ class _InstanceEditScreenState extends ConsumerState<InstanceEditScreen> {
             const SizedBox.shrink()
           else if (_isPlex)
             _buildPlexAccountSection()
+          else if (_isUptimeKuma)
+            Text(context.l10n.settingsUptimeKumaHelp,
+                style: const TextStyle(
+                    color: AppTheme.textSecondary, fontSize: 12))
           else if (_usesUserPass) ...[
             if (!_passwordOnly) ...[
               TextField(

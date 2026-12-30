@@ -103,7 +103,7 @@ required = [
     'integrations/radarr-sonarr', 'integrations/download-clients', 'integrations/media-servers',
     'integrations/audiobookshelf', 'integrations/instant-updates', 'integrations/push',
     'integrations/discord', 'integrations/telegram', 'integrations/webhooks',
-    'integrations/monitoring', 'integrations/tdarr',
+    'integrations/monitoring', 'integrations/tdarr', 'integrations/uptime-kuma',
     'integrations/mcp', 'integrations/outbound-proxy', 'integrations/discovery-providers',
     'integrations/guides/books', 'integrations/guides/music', 'integrations/guides/oidc',
     'integrations/guides/plex-sign-in', 'integrations/guides/apple-tv',

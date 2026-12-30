@@ -152,6 +152,34 @@ class DismissedNoticeNotifier extends StateNotifier<String?> {
   }
 }
 
+/// The same for notices of which several can be open at once.
+class DismissedNoticesNotifier extends StateNotifier<Set<String>> {
+  DismissedNoticesNotifier(this._key) : super(const {}) {
+    _load();
+  }
+
+  final String _key;
+
+  Future<void> _load() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    state = {...?prefs.getStringList(_key), ...state};
+  }
+
+  /// Closes [key]. Only keys in [current] are kept with it, so notices that
+  /// are gone cannot pile up in storage.
+  Future<void> dismiss(String key, {required Iterable<String> current}) async {
+    final next = {
+      for (final other in current)
+        if (state.contains(other)) other,
+      key,
+    };
+    state = next;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_key, next.toList());
+  }
+}
+
 /// The `appVersion|serverFloor` pair whose "update this app" skew warning was
 /// dismissed; either side changing brings the warning back.
 final dismissedAppSkewPairProvider =

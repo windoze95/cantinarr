@@ -1234,6 +1234,8 @@ IconData _serviceIcon(String serviceType) {
       return Icons.monitor_heart_outlined;
     case 'tdarr':
       return Icons.sync;
+    case 'uptimekuma':
+      return Icons.monitor_heart_outlined;
     case 'audiobookshelf':
       return Icons.headphones_outlined;
     case 'jellyfin':
@@ -1272,6 +1274,8 @@ String _serviceLabel(String serviceType) {
       return 'Tracearr';
     case 'tdarr':
       return 'Tdarr';
+    case 'uptimekuma':
+      return 'Uptime Kuma';
     case 'audiobookshelf':
       return 'Audiobookshelf';
     case 'jellyfin':

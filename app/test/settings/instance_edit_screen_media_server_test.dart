@@ -405,6 +405,28 @@ void main() {
     expect(adapter.requests.where((r) => r.path.endsWith('/webhook')), isEmpty);
   });
 
+  testWidgets('Uptime Kuma asks for a status page and never for a key',
+      (tester) async {
+    final adapter = _FakeAdapter();
+    await _pumpEdit(tester,
+        adapter: adapter,
+        screen: const InstanceEditScreen(initialServiceType: 'uptimekuma'));
+    expect(find.widgetWithText(TextField, 'API Key'), findsNothing);
+    expect(find.textContaining('published status page'), findsOneWidget);
+    await tester.enterText(find.widgetWithText(TextField, 'Name'), 'Status');
+    await tester.enterText(find.widgetWithText(TextField, 'URL'),
+        'http://uptime-kuma:3001/status/home');
+    await _testConnection(tester);
+    await _tapSave(tester, 'Add Instance');
+    final create = adapter.requests
+        .singleWhere((r) => r.method == 'POST' && r.path == '/api/instances');
+    expect(create.body['service_type'], 'uptimekuma');
+    expect(create.body['url'], 'http://uptime-kuma:3001/status/home');
+    expect(create.body['api_key'], '');
+    expect(_libraryProbes(adapter), isEmpty);
+    expect(adapter.requests.where((r) => r.path.endsWith('/webhook')), isEmpty);
+  });
+
   testWidgets('Tdarr explicitly removes the saved key in both test and save',
       (tester) async {
     final adapter = _FakeAdapter(instances: [

@@ -777,6 +777,75 @@ void main() {
     semantics.dispose();
   });
 
+  for (final connected in [true, false]) {
+    testWidgets(
+        connected
+            ? 'the drawer opens the server status for a requester'
+            : 'the drawer hides the server status without a status page',
+        (tester) async {
+      final semantics = tester.ensureSemantics();
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      final router = GoRouter(
+        initialLocation: '/dashboard/movies',
+        routes: [
+          ShellRoute(
+            builder: (context, state, child) =>
+                AppShell(currentPath: state.uri.path, child: child),
+            routes: [
+              GoRoute(
+                path: '/dashboard/movies',
+                builder: (_, __) =>
+                    const Scaffold(body: Text('Dashboard home')),
+              ),
+              GoRoute(
+                path: '/status',
+                builder: (_, __) => const Scaffold(body: Text('Status page')),
+              ),
+            ],
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            authProvider.overrideWith(() => _FakeAuthNotifier(AuthState(
+                  connection: BackendConnection(
+                    serverUrl: 'http://localhost',
+                    accessToken: 'access',
+                    refreshToken: 'refresh',
+                    serverStatus: connected,
+                  ),
+                  user: const UserProfile(
+                      id: 2, username: 'guest', role: 'user'),
+                ))),
+            backendClientProvider.overrideWithValue(_fakeDio()),
+          ],
+          child: MaterialApp.router(routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.menu));
+      await tester.pumpAndSettle();
+      final entry = find.bySemanticsIdentifier('nav-action-server-status');
+      expect(entry, connected ? findsOneWidget : findsNothing);
+      if (connected) {
+        await tester.tap(find.text('Server status'));
+        await tester.pumpAndSettle();
+        expect(router.state.uri.path, '/status');
+        expect(find.text('Status page'), findsOneWidget);
+      }
+      semantics.dispose();
+      // Unmounting ends the status poll.
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets(
       'the drawer offers the media server guide only when one is shared',
       (tester) async {

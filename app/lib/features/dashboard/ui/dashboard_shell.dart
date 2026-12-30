@@ -6,6 +6,7 @@ import '../../../core/widgets/module_scaffold.dart';
 import '../../discover/logic/discovery_access.dart';
 import '../../discover/ui/catalog_prefetch.dart';
 import '../../discover/ui/catalog_setup_footer.dart';
+import '../../server_status/ui/server_status_notice.dart';
 
 /// Discover follows personal assignments after initial setup. Visible tabs
 /// map onto fixed router branches, including when only Music is granted.
@@ -35,6 +36,7 @@ class DashboardShell extends ConsumerWidget {
       currentIndex: indices.indexOf(currentIndex).clamp(0, indices.length - 1),
       onTabChanged: (index) => onTabChanged(indices[index]),
       child: Column(children: [
+        const ServerStatusNotice(),
         Expanded(child: child),
         if (catalog != null && access.needsSetup(catalog.serviceType))
           CatalogSetupFooter(

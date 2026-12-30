@@ -594,6 +594,9 @@ class ServerConfig {
 
   /// Whether a Plex server exists that an ungranted user can ask access to.
   final bool plexAccessRequestable;
+
+  /// Whether an Uptime Kuma status page is connected.
+  final bool serverStatus;
   final bool adminCatalogBrowsing;
   final List<String> metadataLanguages;
   final bool metadataLanguageTags;
@@ -634,6 +637,7 @@ class ServerConfig {
     this.issuesEnabled = false,
     this.allowReporting = false,
     this.plexAccessRequestable = false,
+    this.serverStatus = false,
     this.adminCatalogBrowsing = false,
     this.metadataLanguages = const [],
     this.metadataLanguageTags = false,
@@ -671,6 +675,7 @@ class ServerConfig {
       issuesEnabled: json['issues_enabled'] as bool? ?? false,
       allowReporting: json['allow_reporting'] as bool? ?? false,
       plexAccessRequestable: json['plex_access_requestable'] as bool? ?? false,
+      serverStatus: json['server_status'] as bool? ?? false,
       adminCatalogBrowsing: json['admin_catalog_browsing'] as bool? ?? false,
       metadataLanguageTags: json['metadata_language_tags'] == true,
       metadataLanguages:

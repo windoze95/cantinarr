@@ -31,6 +31,7 @@ The client still needs to be configured in the library manager that sends downlo
 | Tautulli | Plex activity and watch statistics | [Monitoring](/integrations/monitoring/) |
 | Tracearr | Plex, Jellyfin, and Emby monitoring | [Monitoring](/integrations/monitoring/) |
 | Tdarr | Read-only transcoding activity and library counts | [Transcoding](/integrations/tdarr/) |
+| Uptime Kuma | Server status, incidents, and maintenance for everyone | [Server status](/integrations/uptime-kuma/) |
 | Apple TV with Infuse | Open a verified title on a paired TV | [Apple TV](/integrations/guides/apple-tv/) |
 
 ## Other connections

@@ -34,6 +34,7 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/serversettings"
 	"github.com/windoze95/cantinarr-server/internal/tdarr"
 	"github.com/windoze95/cantinarr-server/internal/update"
+	"github.com/windoze95/cantinarr-server/internal/uptimekuma"
 	"github.com/windoze95/cantinarr-server/internal/version"
 	"github.com/windoze95/cantinarr-server/internal/watchhistory"
 	"github.com/windoze95/cantinarr-server/internal/web"
@@ -103,6 +104,13 @@ func NewRouter(
 	if availabilityHandler != nil {
 		availabilityHandler.SetConfigChangedObserver(configChanged)
 	}
+	serverStatus := uptimekuma.NewHandler(func() (string, error) {
+		inst, err := instanceStore.GetDefault("uptimekuma")
+		if err != nil || inst == nil {
+			return "", err
+		}
+		return inst.URL, nil
+	})
 	r := chi.NewRouter()
 	musicDiscovery := musicdiscovery.NewHandlerWithService(instanceStore, requestHandler.MusicCatalog())
 	// Hardcover trending for the Books tab, read with the token connected to
@@ -494,6 +502,10 @@ func NewRouter(
 		r.Group(func(r chi.Router) {
 			r.Use(authService.AuthMiddleware)
 			r.Get("/config", configHandler(cfg, instanceStore, creds, aiHandler, remediationService, serverSettings, func() bool { return mediaAccessHandler != nil && mediaAccessHandler.AppleTV() != nil }))
+			// Service state, incidents and maintenance from the connected
+			// Uptime Kuma status page, for everyone who can sign in. The
+			// instance itself, and so its address, stays an admin matter.
+			r.Method(http.MethodGet, "/server-status", serverStatus)
 		})
 
 		// Media-server accounts (authenticated, self-scoped): a granted user
@@ -1077,7 +1089,10 @@ func configHandler(cfg *config.Config, store configInstanceStore, creds *credent
 			"allow_reporting": remSettings.AllowReporting,
 			// True when a Plex server exists at all, so a user without the
 			// grant can still ask for access from the guide.
-			"plex_access_requestable":            plexRequestable,
+			"plex_access_requestable": plexRequestable,
+			// True when a status page is connected, so clients know to read
+			// /server-status without seeing the instance behind it.
+			"server_status":                      configured["uptimekuma"],
 			"admin_catalog_browsing":             true,
 			"metadata_languages":                 mediametadata.SupportedLanguages,
 			"metadata_language_tags":             true,
