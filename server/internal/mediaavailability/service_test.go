@@ -3,6 +3,7 @@ package mediaavailability
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/windoze95/cantinarr-server/internal/instance"
 	"github.com/windoze95/cantinarr-server/internal/mediaserver"
 	"sync"
@@ -48,11 +49,12 @@ func (f *inventoryFixture) InventorySince(_ context.Context, _ []string, since t
 	f.mu.Unlock()
 	return f.read()
 }
-func (f *inventoryFixture) InventoryCatalog(context.Context, []string, string) ([]mediaserver.InventoryItem, error) {
+func (f *inventoryFixture) InventoryCatalog(ctx context.Context, _ []string, _ string) ([]mediaserver.InventoryItem, error) {
 	f.catalogCalls.Add(1)
-	return f.read()
+	items, err := f.read()
+	return items, errors.Join(err, ctx.Err())
 }
-func (f *inventoryFixture) VerifyInventory(_ context.Context, libs []string, remote string, q mediaserver.ItemQuery, candidates []mediaserver.InventoryItem) ([]mediaserver.InventoryItem, error) {
+func (f *inventoryFixture) VerifyInventory(ctx context.Context, libs []string, remote string, q mediaserver.ItemQuery, candidates []mediaserver.InventoryItem) ([]mediaserver.InventoryItem, error) {
 	f.verifyCalls.Add(1)
 	f.mu.Lock()
 	f.libs = append([]string{}, libs...)
@@ -66,7 +68,7 @@ func (f *inventoryFixture) VerifyInventory(_ context.Context, libs []string, rem
 			out = append(out, i)
 		}
 	}
-	return out, err
+	return out, errors.Join(err, ctx.Err())
 }
 func (f *inventoryFixture) set(items []mediaserver.InventoryItem, err error, hook func()) {
 	f.mu.Lock()
@@ -231,6 +233,83 @@ func TestLookupRechecksAuthorityAfterProviderRead(t *testing.T) {
 		})
 	}
 }
+
+// A scan publishes every few minutes, so it regularly overtakes a card that is
+// still being checked. That card needs an answer from the new inventory.
+func TestLookupOvertakenByScanChecksAgain(t *testing.T) {
+	for _, indexed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("indexed=%t", indexed), func(t *testing.T) {
+			f, p := scanFixture(t)
+			grantHousehold(t, f)
+			items := []mediaserver.InventoryItem{movieInventory("one", 1)}
+			p.set(items, nil, nil)
+			if indexed {
+				if e := f.svc.Scan(context.Background(), f.inst.ID); e != nil {
+					t.Fatal(e)
+				}
+			}
+			var overtaken atomic.Bool
+			p.set(items, nil, func() {
+				if overtaken.Swap(true) {
+					return
+				}
+				if e := f.svc.Scan(context.Background(), f.inst.ID); e != nil {
+					t.Error(e)
+				}
+			})
+			r, e := f.svc.Lookup(context.Background(), f.user, mediaserver.ItemQuery{MediaType: "movie", TMDBID: 1}, false)
+			if e != nil || !r.Known || !r.Movie {
+				t.Fatalf("scan turned a finished check into unknown: %+v %v", r, e)
+			}
+		})
+	}
+}
+
+func TestLookupStaysUnknownWhileInventoryKeepsChanging(t *testing.T) {
+	f, p := scanFixture(t)
+	grantHousehold(t, f)
+	p.set([]mediaserver.InventoryItem{movieInventory("one", 1)}, nil, func() { f.svc.Invalidate("") })
+	r, e := f.svc.Lookup(context.Background(), f.user, mediaserver.ItemQuery{MediaType: "movie", TMDBID: 1}, false)
+	if e != nil || r.Known || r.Movie {
+		t.Fatalf("unsettled inventory reported as known: %+v %v", r, e)
+	}
+}
+
+// The app cancels its unfinished checks whenever it refreshes a page. The next
+// check, or another one already waiting, must not inherit that as unknown.
+func TestCancelledLookupLeavesNoUnknownBehind(t *testing.T) {
+	f, p := scanFixture(t)
+	grantHousehold(t, f)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p.set([]mediaserver.InventoryItem{movieInventory("one", 1)}, nil, func() { once.Do(func() { close(entered) }); <-release })
+	q := mediaserver.ItemQuery{MediaType: "movie", TMDBID: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	left := make(chan error, 1)
+	go func() {
+		_, e := f.svc.Lookup(ctx, f.user, q, false)
+		left <- e
+	}()
+	<-entered
+	cancel()
+	select {
+	case e := <-left:
+		if !errors.Is(e, context.Canceled) {
+			t.Errorf("cancelled lookup returned %v", e)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("cancelled lookup kept its caller waiting")
+	}
+	close(release)
+	r, e := f.svc.Lookup(context.Background(), f.user, q, false)
+	if e != nil || !r.Known || !r.Movie {
+		t.Fatalf("cancelled check answered the next one: %+v %v", r, e)
+	}
+	if p.catalogCalls.Load() != 1 {
+		t.Fatalf("catalog=%d", p.catalogCalls.Load())
+	}
+}
+
 func TestCompleteCatalogProvesAbsentWithoutPerTitleCatalogWalk(t *testing.T) {
 	f, p := scanFixture(t)
 	grantHousehold(t, f)

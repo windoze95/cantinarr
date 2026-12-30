@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/network/backend_client.dart';
@@ -11,20 +13,37 @@ import 'cover_4k_badges_provider.dart';
 import 'search_library_status.dart';
 import 'tv_card_status_provider.dart';
 
+/// Who is asking, and which library answers. Only a change here makes the last
+/// known badges somebody else's; tokens are deliberately left out.
+final _mediaCardScopeProvider =
+    Provider.family<({String? instanceId, String identity}), MediaType>(
+        (ref, type) => ref.watch(authProvider.select((value) {
+              final connection = value.valueOrNull?.connection;
+              final user = value.valueOrNull?.user;
+              final instanceId = type == MediaType.movie
+                  ? connection?.defaultRadarrInstance?.id
+                  : connection?.defaultSonarrInstance?.id;
+              return (
+                instanceId: instanceId,
+                identity: jsonEncode([
+                  connection?.serverUrl,
+                  user?.id,
+                  user?.role,
+                  user?.permissions,
+                  user?.child,
+                  user?.contentLimits?.toJson(),
+                ]),
+              );
+            })));
+
 /// Both media types use the server projection on scan-capable servers.
 /// Reuses the bounded visible-card cache without copying its scheduling logic.
 /// It outlives its cards: opening a title covers every card, and going back
 /// must not read the whole page again.
 final mediaCardStatusCacheProvider =
     ChangeNotifierProvider.family<TVCardStatusCache, MediaType>((ref, type) {
-  final auth = ref.watch(authProvider);
-  final connection = auth.valueOrNull?.connection;
+  final id = ref.watch(_mediaCardScopeProvider(type)).instanceId;
   final show4K = ref.watch(cover4KBadgesProvider);
-  final id = type == MediaType.movie
-      ? connection?.defaultRadarrInstance?.id
-      : connection?.defaultSonarrInstance?.id;
-  // The provider watches auth so changes to remote links, household access,
-  // grants and account policy discard results and cancel unfinished reads.
   final service = RequestService(backendDio: ref.watch(backendClientProvider));
   final cache = TVCardStatusCache(
       now: ref.watch(tvCardStatusClockProvider),
@@ -35,6 +54,9 @@ final mediaCardStatusCacheProvider =
           cancelToken: token));
   cache.foreground = WidgetsBinding.instance.lifecycleState == null ||
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  // Every return to the app refreshes the session. Remote links and household
+  // access can change with it, so read again, but keep the badges up meanwhile.
+  ref.listen(authProvider, (_, __) => cache.invalidate());
   ref.listen(libraryRefreshTickProvider, (_, __) => cache.invalidate());
   ref.listen(libraryChangedEventsProvider, (_, next) {
     if (next.valueOrNull != null) cache.invalidate();

@@ -225,6 +225,34 @@ void main() {
       await _dispose(tester, h);
     });
 
+    for (final change in ['config', 'token', 'profile']) {
+      testWidgets('$type a $change refresh keeps badges up while they refresh',
+          (tester) async {
+        final h = await _harness(tester, type);
+        h.adapter.pending.single.complete(_available);
+        await tester.pumpAndSettle();
+        await _openTitle(tester);
+        h.auth.switchTo(switch (change) {
+          'config' =>
+            _state.copyWith(connection: _state.connection!.copyWith()),
+          'token' => _state.copyWith(
+              connection: _state.connection!.copyWith(accessToken: 'renewed')),
+          _ =>
+            _state.copyWith(user: UserProfile.fromJson(_state.user!.toJson())),
+        });
+        await tester.pumpAndSettle();
+        h.labels.clear();
+        await _goBack(tester);
+        expect(h.labels, isNotEmpty);
+        expect(h.labels, everyElement('Available'));
+        expect(h.adapter.pending, hasLength(2));
+        h.adapter.pending.last.complete(_body(known: true));
+        await tester.pumpAndSettle();
+        expect(find.text('No badge'), findsOneWidget);
+        await _dispose(tester, h);
+      });
+    }
+
     testWidgets('$type a kept badge never reaches another account',
         (tester) async {
       final h = await _harness(tester, type);
