@@ -116,12 +116,12 @@ class StoreRelease
   def version!(states, mode = @mode)
     linked = only(versions.select { |row| attrs(row)["versionString"] == @version })
     check(id(linked, "appStoreVersions") == @vid && states.include?(attrs(linked)["appVersionState"]) &&
-          attrs(linked)["releaseType"] == mode)
+          attrs(linked)["releaseType"] == mode && attrs(linked)["earliestReleaseDate"].nil?)
     v = get("appStoreVersions/#{@vid}?include=app")
     a = attrs(v)
     check(id(v, "appStoreVersions") == @vid && link(v, "app") == ref("apps", APP) &&
           a["versionString"] == @version && a["platform"] == "IOS" && a["reviewType"] == "APP_STORE" &&
-          states.include?(a["appVersionState"]) && a["releaseType"] == mode && !a["earliestReleaseDate"])
+          states.include?(a["appVersionState"]) && a["releaseType"] == mode && a["earliestReleaseDate"].nil?)
     a
   end
 
@@ -153,7 +153,7 @@ class StoreRelease
     end
     reviews!
     version!(EDIT)
-    check(current_phase == @phase) if defined?(@phase)
+    full_rollout!
   end
 
   def text(name)
@@ -216,20 +216,10 @@ class StoreRelease
     end
   end
 
-  # Only an immediate loss across a confirmed edit can authorize repair.
-  # Pin absence for subsequent edits and restore once after the copy readback.
   def patch_listing(type, key, attributes, relationships = {})
-    result = patch(type, key, attributes, relationships) do
+    patch(type, key, attributes, relationships) do
       editable!(edit_info: %w[appInfos appInfoLocalizations].include?(type), attaching: relationships["build"])
     end
-    after = current_phase
-    return if after == @phase
-
-    check(@phase && after.nil? && result && id(result, type) == key)
-    check(attributes.all? { |name, value| attrs(result)[name] == value })
-    check(relationships.all? { |name, value| link(result, name) == value })
-    @phase = nil
-    @repair_phase = true
   end
 
   def listing(mode = "AFTER_APPROVAL", production: false)
@@ -262,7 +252,6 @@ class StoreRelease
     @mode = attrs(v)["releaseType"]
     check(@mode == mode || (@mode == "AFTER_APPROVAL" && mode == "MANUAL"))
     editable!
-    @phase = current_phase
     gallery(@vid, repair: true)
     copy!(write: true)
     editable!
@@ -274,7 +263,6 @@ class StoreRelease
       @mode = mode
       editable!
     end
-    phase!(true) if @phase || @repair_phase || production
   end
 
   def build!
@@ -297,30 +285,18 @@ class StoreRelease
     ref("builds", bid)
   end
 
-  def current_phase
-    path = "appStoreVersions/#{@vid}/relationships/appStoreVersionPhasedRelease"
-    rel = get(path)
-    return nil if rel.nil?
-
-    pid = id(rel, "appStoreVersionPhasedReleases")
-    row = get("appStoreVersions/#{@vid}/appStoreVersionPhasedRelease")
-    check(id(row, "appStoreVersionPhasedReleases") == pid && attrs(row)["phasedReleaseState"] == "INACTIVE" &&
-          !attrs(row)["startDate"] && get(path) == rel)
-    pid
-  end
-
-  def phase!(create_missing = false)
-    check(current_phase == @phase)
-    if @phase.nil? && create_missing
-      created = create("appStoreVersionPhasedReleases", { "phasedReleaseState" => "INACTIVE" },
-                       "appStoreVersion" => ref("appStoreVersions", @vid)) do
-        editable! { check(current_phase.nil?) }
-      end
-      @phase = id(created, "appStoreVersionPhasedReleases")
-      @repair_phase = false
-      check(current_phase == @phase)
-    end
-    check(@phase)
+  def full_rollout!
+    # Only explicit null linkage establishes absence. INACTIVE still
+    # configures a phased rollout; an unreadable relationship cannot clear it.
+    version = "v1/appStoreVersions/#{@vid}"
+    path = "#{version}/relationships/appStoreVersionPhasedRelease"
+    body = @client.get(path).body
+    check(body.is_a?(Hash) && !body.key?("errors") && body.key?("data") && body["data"].nil?)
+    links = body.fetch("links", {})
+    check(links.is_a?(Hash))
+    origin = "https://api.appstoreconnect.apple.com"
+    check(links["self"] == "#{origin}/#{path}") if links.key?("self")
+    check(links["related"] == "#{origin}/#{version}/appStoreVersionPhasedRelease") if links.key?("related")
   end
 
   def readiness!(version = @vid)
@@ -364,10 +340,11 @@ class StoreRelease
         end
       end
     end
-    phase!
     a = version!(approved ? ["PENDING_DEVELOPER_RELEASE"] : EDIT)
     check(a["usesIdfa"] == false)
     check(get("appStoreVersions/#{@vid}/relationships/build") == build!)
+    yield if block_given?
+    full_rollout!
   end
 
   def checkpoint(name, data)
@@ -387,7 +364,6 @@ class StoreRelease
       patch_listing("appStoreVersions", @vid, {}, "build" => target)
     end
     check(get("appStoreVersions/#{@vid}/relationships/build") == target)
-    phase!(true)
     draft = create("reviewSubmissions", { "platform" => "IOS" }, "app" => ref("apps", APP)) { final! }
     @review = id(draft, "reviewSubmissions")
     item = create("reviewSubmissionItems", {}, "reviewSubmission" => ref("reviewSubmissions", @review),
@@ -395,13 +371,15 @@ class StoreRelease
     @item = id(item, "reviewSubmissionItems")
     final!
     checkpoint("intent", { "source" => @source, "mode" => @mode, "version" => @vid, "review" => @review,
-                           "item" => @item, "phase" => @phase, "info" => @info, "intent" => Time.now.utc.iso8601,
+                           "item" => @item, "rollout" => "FULL", "info" => @info, "intent" => Time.now.utc.iso8601,
                            "content" => Digest::SHA256.hexdigest(JSON.generate(content)) })
   end
 
   def restore(plan)
     check(plan.fetch("source") == @source && plan["content"] == Digest::SHA256.hexdigest(JSON.generate(content)))
-    @vid, @review, @item, @phase, @mode, @info = %w[version review item phase mode info].map { |k| check(plan.fetch(k)) }
+    check(plan["rollout"] == "FULL" && !plan.key?("phase"))
+    @vid, @review, @item, @mode, @info = %w[version review item mode info].map { |k| check(plan.fetch(k)) }
+    check(%w[AFTER_APPROVAL MANUAL].include?(@mode))
     @date = plan["submittedDate"]
   end
 
@@ -440,15 +418,17 @@ class StoreRelease
             observed["mode"] == @mode && attrs(reviews!)["submittedDate"] == receipt["submittedDate"])
       copy!
       gallery(@vid)
+      full_rollout!
       return receipt
     end
     check(observed["mode"] == @mode && observed["state"] == "READY_FOR_REVIEW" && !observed["submittedDate"])
     attempted = nil
     begin
       response = patch("reviewSubmissions", @review, { "submitted" => true }) do
-        final!
-        draft = attrs(direct_review!)
-        check(draft["state"] == "READY_FOR_REVIEW" && !draft["submittedDate"])
+        final! do
+          draft = attrs(direct_review!)
+          check(draft["state"] == "READY_FOR_REVIEW" && !draft["submittedDate"])
+        end
         Dir.mkdir("submitted")
         attempted = Time.now.utc.iso8601
       end
@@ -465,6 +445,7 @@ class StoreRelease
     copy_links!
     result = status(plan)
     check(result["mode"] == @mode && attrs(reviews!).slice("state", "submittedDate") == result.slice("state", "submittedDate"))
+    full_rollout!
     receipt = plan.merge(result.slice("submittedDate", "state"), "attemptedAt" => attempted)
     confirmed!(receipt)
     checkpoint("submitted", receipt)
