@@ -81,7 +81,7 @@ type Service struct {
 	flights        map[string]*lookupFlight
 	catalogs       map[string]cachedCatalog
 	catalogFlights map[string]*catalogFlight
-	changed        func()
+	changed        func(inventoryChanged bool)
 	generation     uint64
 	wake           chan struct{}
 	lookupSlots    chan struct{}
@@ -97,13 +97,20 @@ func NewService(db *sql.DB, store *instance.Store, providers ProviderFactory, lo
 	}
 	return &Service{db: db, store: store, providers: providers, logger: logger, running: map[string]bool{}, cache: map[string]cachedResult{}, flights: map[string]*lookupFlight{}, catalogs: map[string]cachedCatalog{}, catalogFlights: map[string]*catalogFlight{}, wake: make(chan struct{}, 1), lookupSlots: make(chan struct{}, 4), now: time.Now}
 }
-func (s *Service) SetChangedObserver(changed func()) { s.mu.Lock(); s.changed = changed; s.mu.Unlock() }
-func (s *Service) notifyChanged() {
+
+// SetChangedObserver is told about every finished scan, and whether that scan
+// found a different inventory than the one already published.
+func (s *Service) SetChangedObserver(changed func(inventoryChanged bool)) {
+	s.mu.Lock()
+	s.changed = changed
+	s.mu.Unlock()
+}
+func (s *Service) notifyChanged(inventoryChanged bool) {
 	s.mu.Lock()
 	changed := s.changed
 	s.mu.Unlock()
 	if changed != nil {
-		changed()
+		changed(inventoryChanged)
 	}
 }
 func fingerprint(inst *instance.Instance) string {

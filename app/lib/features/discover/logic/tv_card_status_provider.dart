@@ -115,6 +115,10 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
   static const maxCached = 256;
 
   final TVCardStatusLoader load;
+
+  /// How long an available title is trusted without a sign that it changed.
+  /// Null treats it like any other status.
+  final Duration? availableFor;
   final DateTime Function() _now;
   final _entries = <int, _TVCardEntry>{};
   final _lastKnown = <int, LibraryStatus?>{};
@@ -123,17 +127,25 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
   bool _disposed = false;
   bool foreground = true;
 
-  TVCardStatusCache({required this.load, DateTime Function()? now})
+  TVCardStatusCache(
+      {required this.load, this.availableFor, DateTime Function()? now})
       : _now = now ?? DateTime.now;
 
   /// The last answer for this session and library, even when it is due for a
   /// refresh. Cards show it while the next read runs instead of going blank.
   LibraryStatus? peek(int id) => _lastKnown[id];
 
+  bool _keepsAvailable(_TVCardEntry entry) => availableFor != null &&
+      entry.fetchedAt != null && isAvailableLibraryStatus(_lastKnown[entry.id]);
+
+  Duration _freshFor(_TVCardEntry entry) =>
+      _keepsAvailable(entry) ? availableFor! : staleAfter;
+
   Duration remainingFreshness(int id) {
-    final fetched = _entries[id]?.fetchedAt;
-    if (fetched == null) return staleAfter;
-    final remaining = staleAfter - _now().difference(fetched);
+    final entry = _entries[id];
+    final fetched = entry?.fetchedAt;
+    if (entry == null || fetched == null) return staleAfter;
+    final remaining = _freshFor(entry) - _now().difference(fetched);
     return remaining > Duration.zero ? remaining : const Duration(milliseconds: 1);
   }
 
@@ -141,7 +153,7 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
     if (_disposed) return Future.value(unknownTVLibraryStatus);
     final old = _entries.remove(id);
     if (old != null && (old.fetchedAt == null ||
-        _now().difference(old.fetchedAt!) < staleAfter)) {
+        _now().difference(old.fetchedAt!) < _freshFor(old))) {
       _entries[id] = old;
       return old.result.future;
     }
@@ -199,6 +211,20 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
+  /// Reads again what can have moved on by itself: requests, downloads and
+  /// missing titles. An available title waits for [invalidate] or its expiry.
+  void refresh() {
+    if (_disposed) return;
+    final kept = {
+      for (final entry in _entries.values)
+        if (_keepsAvailable(entry)) entry.id: entry
+    };
+    _entries.removeWhere((id, _) => kept.containsKey(id));
+    _clear();
+    _entries.addAll(kept);
+    notifyListeners();
+  }
+
   void _clear() {
     for (final entry in {..._entries.values, ..._running}) {
       entry.cancelToken.cancel('TV card status invalidated');
@@ -213,7 +239,7 @@ class TVCardStatusCache extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     foreground = state == AppLifecycleState.resumed;
-    invalidate();
+    refresh();
   }
 
   @override

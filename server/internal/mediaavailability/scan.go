@@ -72,7 +72,13 @@ func (s *Service) scan(ctx context.Context, id string, incremental bool) (err er
 	}
 	s.running[id] = true
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.running, id); s.mu.Unlock(); s.notifyChanged() }()
+	inventoryChanged := false
+	defer func() {
+		s.mu.Lock()
+		delete(s.running, id)
+		s.mu.Unlock()
+		s.notifyChanged(inventoryChanged)
+	}()
 	stamp, e := connectionStamp(s.db, id)
 	if e != nil {
 		return e
@@ -147,6 +153,10 @@ func (s *Service) scan(ctx context.Context, id string, incremental bool) (err er
 		return e
 	}
 	generation++
+	differs, e := inventoryDiffers(tx, id, fp, items, incremental)
+	if e != nil {
+		return e
+	}
 	if !incremental {
 		if _, e = tx.Exec("DELETE FROM media_availability_items WHERE instance_id=?", id); e != nil {
 			return e
@@ -177,8 +187,44 @@ func (s *Service) scan(ctx context.Context, id string, incremental bool) (err er
 	if e = tx.Commit(); e != nil {
 		return e
 	}
-	s.Invalidate(id)
+	if differs {
+		inventoryChanged = true
+		s.Invalidate(id)
+	}
 	return nil
+}
+
+// inventoryDiffers compares a completed read with the published inventory.
+// Most scans find nothing new, and those must not make every client check all
+// of its titles again.
+func inventoryDiffers(tx *sql.Tx, id, fp string, items []mediaserver.InventoryItem, incremental bool) (bool, error) {
+	var published int64
+	var publishedFP string
+	var count int
+	if e := tx.QueryRow("SELECT last_success_at,config_fingerprint,item_count FROM media_availability_scans WHERE instance_id=?", id).Scan(&published, &publishedFP, &count); e != nil {
+		return false, e
+	}
+	if published == 0 || publishedFP != fp || !incremental && count != len(items) {
+		return true, nil
+	}
+	stmt, e := tx.Prepare("SELECT payload FROM media_availability_items WHERE instance_id=? AND library_id=? AND item_id=?")
+	if e != nil {
+		return false, e
+	}
+	defer stmt.Close()
+	for _, item := range items {
+		raw, e := json.Marshal(item)
+		if e != nil {
+			return false, e
+		}
+		var payload string
+		if e = stmt.QueryRow(id, item.LibraryID, item.ItemID).Scan(&payload); errors.Is(e, sql.ErrNoRows) || e == nil && payload != string(raw) {
+			return true, nil
+		} else if e != nil {
+			return false, e
+		}
+	}
+	return false, nil
 }
 func (s *Service) Start(ctx context.Context) {
 	go func() {

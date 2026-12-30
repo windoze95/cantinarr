@@ -43,6 +43,11 @@ const _available4K = LibraryStatus(
   color: AppTheme.available,
   is4K: true,
 );
+
+/// Whether every wanted file is there, so only a removal can change it.
+bool isAvailableLibraryStatus(LibraryStatus? status) =>
+    identical(status, _available) || identical(status, _available4K);
+
 const _partial = LibraryStatus(
   label: 'Partial',
   color: AppTheme.requested,

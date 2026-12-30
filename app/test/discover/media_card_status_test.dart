@@ -188,7 +188,7 @@ void main() {
     testWidgets('$type an expired badge stays up while its refresh runs',
         (tester) async {
       final h = await _harness(tester, type);
-      h.adapter.pending.single.complete(_available);
+      h.adapter.pending.single.complete(_requested);
       await tester.pumpAndSettle();
       await _openTitle(tester);
       await tester.pump(const Duration(seconds: 31));
@@ -196,7 +196,7 @@ void main() {
       h.labels.clear();
       await _goBack(tester);
       expect(h.adapter.pending, hasLength(2));
-      expect(h.labels, everyElement('Available'));
+      expect(h.labels, everyElement('Requested'));
       h.adapter.pending.last.complete(_body(known: true));
       await tester.pumpAndSettle();
       expect(find.text('No badge'), findsOneWidget);
@@ -206,19 +206,19 @@ void main() {
     testWidgets('$type switching apps keeps badges up while they refresh',
         (tester) async {
       final h = await _harness(tester, type);
-      h.adapter.pending.single.complete(_available);
+      h.adapter.pending.single.complete(_requested);
       await tester.pumpAndSettle();
       h.labels.clear();
       final cache = h.container.read(mediaCardStatusCacheProvider(type));
       cache.didChangeAppLifecycleState(AppLifecycleState.inactive);
       await tester.pumpAndSettle();
-      expect(find.text('Available'), findsOneWidget);
+      expect(find.text('Requested'), findsOneWidget);
       cache.didChangeAppLifecycleState(AppLifecycleState.resumed);
       for (var n = 0; n < 6; n++) {
         await tester.pump(const Duration(milliseconds: 1));
       }
       expect(h.adapter.pending, hasLength(2));
-      expect(h.labels, everyElement('Available'));
+      expect(h.labels, everyElement('Requested'));
       h.adapter.pending.last.complete(_body(known: true));
       await tester.pumpAndSettle();
       expect(find.text('No badge'), findsOneWidget);
@@ -229,7 +229,7 @@ void main() {
       testWidgets('$type a $change refresh keeps badges up while they refresh',
           (tester) async {
         final h = await _harness(tester, type);
-        h.adapter.pending.single.complete(_available);
+        h.adapter.pending.single.complete(_requested);
         await tester.pumpAndSettle();
         await _openTitle(tester);
         h.auth.switchTo(switch (change) {
@@ -244,7 +244,54 @@ void main() {
         h.labels.clear();
         await _goBack(tester);
         expect(h.labels, isNotEmpty);
-        expect(h.labels, everyElement('Available'));
+        expect(h.labels, everyElement('Requested'));
+        expect(h.adapter.pending, hasLength(2));
+        h.adapter.pending.last.complete(_body(known: true));
+        await tester.pumpAndSettle();
+        expect(find.text('No badge'), findsOneWidget);
+        await _dispose(tester, h);
+      });
+    }
+
+    testWidgets(
+        '$type an available title is left alone until something changes',
+        (tester) async {
+      final h = await _harness(tester, type);
+      final cache = h.container.read(mediaCardStatusCacheProvider(type));
+      h.adapter.pending.single.complete(_available);
+      await tester.pumpAndSettle();
+      h.labels.clear();
+      cache.didChangeAppLifecycleState(AppLifecycleState.inactive);
+      await tester.pumpAndSettle();
+      cache.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      h.auth
+          .switchTo(_state.copyWith(connection: _state.connection!.copyWith()));
+      await tester.pumpAndSettle();
+      h.events.add(const WsEvent(type: 'arr_queue_changed', data: {}));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(minutes: 9));
+      expect(h.adapter.pending, hasLength(1));
+      expect(h.labels, everyElement('Available'));
+      await tester.pump(const Duration(minutes: 1));
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(h.adapter.pending, hasLength(2));
+      await _dispose(tester, h);
+    });
+
+    for (final change in [
+      'media_availability_changed',
+      'request_status_changed'
+    ]) {
+      testWidgets('$type a removed title loses its badge on $change',
+          (tester) async {
+        final h = await _harness(tester, type);
+        h.adapter.pending.single.complete(_available);
+        await tester.pumpAndSettle();
+        h.events.add(WsEvent(type: change, data: const {}));
+        for (var n = 0; n < 6; n++) {
+          await tester.pump(const Duration(milliseconds: 1));
+        }
         expect(h.adapter.pending, hasLength(2));
         h.adapter.pending.last.complete(_body(known: true));
         await tester.pumpAndSettle();
@@ -275,6 +322,12 @@ const _available = {
   'status': 'available',
   'status_known': true,
   'availability': {'status': 'available', 'status_known': true},
+};
+
+const _requested = {
+  'status': 'requested',
+  'status_known': true,
+  'availability': {'status': 'unavailable', 'status_known': true},
 };
 
 /// Covers the catalog the way opening a title does.

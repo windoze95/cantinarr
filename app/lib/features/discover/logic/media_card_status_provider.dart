@@ -46,6 +46,7 @@ final mediaCardStatusCacheProvider =
   final show4K = ref.watch(cover4KBadgesProvider);
   final service = RequestService(backendDio: ref.watch(backendClientProvider));
   final cache = TVCardStatusCache(
+      availableFor: const Duration(minutes: 10),
       now: ref.watch(tvCardStatusClockProvider),
       load: (tmdbId, token) => service.checkStatusDetail(tmdbId, type,
           instanceId: id,
@@ -54,12 +55,19 @@ final mediaCardStatusCacheProvider =
           cancelToken: token));
   cache.foreground = WidgetsBinding.instance.lifecycleState == null ||
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
-  // Every return to the app refreshes the session. Remote links and household
-  // access can change with it, so read again, but keep the badges up meanwhile.
-  ref.listen(authProvider, (_, __) => cache.invalidate());
+  // Every return to the app refreshes the session, which says nothing about
+  // the library. Changed access arrives as media_availability_changed.
+  ref.listen(authProvider, (_, __) => cache.refresh());
   ref.listen(libraryRefreshTickProvider, (_, __) => cache.invalidate());
   ref.listen(libraryChangedEventsProvider, (_, next) {
-    if (next.valueOrNull != null) cache.invalidate();
+    switch (next.valueOrNull?.type) {
+      case null:
+        return;
+      case 'media_availability_changed' || 'request_status_changed':
+        cache.invalidate();
+      default:
+        cache.refresh();
+    }
   });
   WidgetsBinding.instance.addObserver(cache);
   ref.onDispose(() => WidgetsBinding.instance.removeObserver(cache));

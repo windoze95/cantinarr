@@ -250,8 +250,10 @@ func main() {
 	// depends on the notifier composite, which depends on this hub). The hub's
 	// poll loop is therefore started LATER, once SetIssueOpener has run.
 	wsHub := ws.NewHub(authService, registry, instanceStore, database, pushNotifier, nil)
-	mediaAvailability.SetChangedObserver(func() {
-		wsHub.Broadcast(ws.Event{Type: "media_availability_changed"})
+	mediaAvailability.SetChangedObserver(func(inventoryChanged bool) {
+		if inventoryChanged {
+			wsHub.Broadcast(ws.Event{Type: "media_availability_changed"})
+		}
 	})
 
 	// Notifier composite. Request decisions and issue events fan out to both the

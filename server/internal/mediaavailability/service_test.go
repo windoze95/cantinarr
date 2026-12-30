@@ -94,7 +94,7 @@ func TestScanPublishesAtomicGenerationsAndOnlyFullPrunes(t *testing.T) {
 	f, p := scanFixture(t)
 	p.set([]mediaserver.InventoryItem{movieInventory("one", 1), movieInventory("two", 2)}, nil, nil)
 	var changed atomic.Int32
-	f.svc.SetChangedObserver(func() { changed.Add(1) })
+	f.svc.SetChangedObserver(func(bool) { changed.Add(1) })
 	if e := f.svc.Scan(context.Background(), f.inst.ID); e != nil {
 		t.Fatal(e)
 	}
@@ -401,10 +401,53 @@ func TestFreshTVRefreshesAllCopiesAndRemovedMovieIsRequestable(t *testing.T) {
 		t.Fatalf("changed selection kept accepted scope revision: %+v %v", r, err)
 	}
 }
+
+// Clients check every title again when they hear about a change, so a scan that
+// only confirms the inventory has to stay quiet and keep finished answers.
+func TestScanReportsOnlyRealChanges(t *testing.T) {
+	f, p := scanFixture(t)
+	grantHousehold(t, f)
+	var reported []bool
+	f.svc.SetChangedObserver(func(changed bool) { reported = append(reported, changed) })
+	one, two := movieInventory("one", 1), movieInventory("two", 2)
+	better := two
+	better.Is4K = true
+	for _, step := range []struct {
+		name        string
+		items       []mediaserver.InventoryItem
+		err         error
+		incremental bool
+		changed     bool
+	}{
+		{"first scan", []mediaserver.InventoryItem{one}, nil, false, true},
+		{"nothing recent", nil, nil, true, false},
+		{"same title again", []mediaserver.InventoryItem{one}, nil, true, false},
+		{"same library", []mediaserver.InventoryItem{one}, nil, false, false},
+		{"added", []mediaserver.InventoryItem{two}, nil, true, true},
+		{"better copy", []mediaserver.InventoryItem{better}, nil, true, true},
+		{"failed", nil, errors.New("offline"), true, false},
+		{"replaced", []mediaserver.InventoryItem{one, movieInventory("three", 3)}, nil, false, true},
+		{"removed", []mediaserver.InventoryItem{one}, nil, false, true},
+	} {
+		reported = nil
+		f.svc.cache["finished"] = cachedResult{}
+		p.set(step.items, step.err, nil)
+		if e := f.svc.scan(context.Background(), f.inst.ID, step.incremental); (e != nil) != (step.err != nil) {
+			t.Fatalf("%s: %v", step.name, e)
+		}
+		if len(reported) != 1 || reported[0] != step.changed {
+			t.Errorf("%s: reported=%v want %t", step.name, reported, step.changed)
+		}
+		if _, kept := f.svc.cache["finished"]; kept == step.changed {
+			t.Errorf("%s: finished answers kept=%t", step.name, kept)
+		}
+	}
+}
+
 func TestScanObserverSeesFinalState(t *testing.T) {
 	f, p := scanFixture(t)
 	states := []string{}
-	f.svc.SetChangedObserver(func() {
+	f.svc.SetChangedObserver(func(bool) {
 		status, err := f.svc.Status(f.inst.ID)
 		if err != nil {
 			t.Error(err)

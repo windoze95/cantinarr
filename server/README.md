@@ -995,7 +995,7 @@ WS     /api/ws                  # WebSocket (JWT via subprotocol header)
 
 WebSocket events:
 
-- `media_availability_changed` -- payload-free inventory/access invalidation; clients refetch their own authorized availability.
+- `media_availability_changed` -- payload-free inventory/access invalidation, sent after a scan only when it found a different inventory; clients refetch their own authorized availability.
 
 - `config_changed` — payload-free invalidation after Discover visibility or instance/access changes; every session re-fetches `/api/config`.
 - `download_progress` -- admin only, `{ tmdb_id, media_type, progress, status, instance_id }`
