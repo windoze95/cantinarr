@@ -41,9 +41,7 @@ class IOSStoreTest < Minitest::Test
       path = url.delete_prefix("v1/")
       data = JSON.parse(JSON.generate(body))&.fetch("data")
       @writes << [method, path, data]
-      result = apply(method, path, data)
-      result = nil if @empty_patch_response && method == :patch
-      Response.new({ "data" => result })
+      Response.new({ "data" => apply(method, path, data) })
     end
   end
 
@@ -68,9 +66,6 @@ class IOSStoreTest < Minitest::Test
       @after_submit&.call
       raise IOError if @lost
       @review
-    when "appStoreVersionPhasedReleases"
-      @db[@phase] = @store.ref(path, "phase")
-      @db["#{VERSION}/appStoreVersionPhasedRelease"] = data.merge("id" => "phase")
     when "appStoreVersionReleaseRequests"
       raise IOError if @lost
       data
@@ -92,9 +87,8 @@ class IOSStoreTest < Minitest::Test
       if data["relationships"]
         @db[@attachment] = data["relationships"].fetch("build").fetch("data")
       else
-        if path.include?("Localizations/")
-          @version["attributes"]["releaseType"] = "AFTER_APPROVAL" if @simulate_reset
-          @db[@phase] = nil
+        if path.include?("Localizations/") && @simulate_reset
+          @version["attributes"]["releaseType"] = "AFTER_APPROVAL"
         end
         @db.fetch(path)["attributes"].merge!(data.fetch("attributes"))
       end
@@ -190,11 +184,48 @@ class IOSStoreTest < Minitest::Test
     assert_empty @writes.map { |method, path,| [method, path] }
   end
 
+  def test_full_rollout_submits_automatically_without_configuring_a_phase
+    plan = store.prepare("AFTER_APPROVAL")
+    receipt = store.submit(plan)
+    assert_equal "FULL", receipt["rollout"]
+    assert_equal "AFTER_APPROVAL", receipt["mode"]
+    assert_equal "WAITING_FOR_REVIEW", receipt["state"]
+    assert_equal %w[appStoreVersions/v reviewSubmissions reviewSubmissionItems reviewSubmissions/r],
+                 @writes.map { |_, path,| path }
+    assert_nil @db[@phase]
+  end
+
+  def test_full_rollout_manually_releases_without_configuring_a_phase
+    intent = store.coordinate(approved)
+    assert_equal "MANUAL", intent["mode"]
+    assert_equal "FULL", intent["rollout"]
+    store.release(intent)
+    assert_nil @db[@phase]
+    assert_equal [[:post, "appStoreVersionReleaseRequests"]], @writes.map { |method, path,| [method, path] }
+  end
+
+  def test_inactive_phase_blocks_listing_and_prepare_before_any_edit
+    link_phase("existing")
+    @copy["attributes"]["whatsNew"] = "Old copy"
+    @db[ordered(2)].reverse!
+    assert_stopped_without_writes { store(@source.except("apple_build")).listing }
+    assert_stopped_without_writes { store.prepare("MANUAL") }
+    assert_equal "existing", @db[@phase]["id"]
+  end
+
+  def test_new_version_must_prove_full_rollout_before_further_writes
+    @versions.delete(@version)
+    @on_read = ->(path) { link_phase("new") if path == @phase }
+    assert_raises(Failure) { store.prepare("AFTER_APPROVAL") }
+    assert_equal [[:post, "appStoreVersions"]], @writes.map { |method, path,| [method, path] }
+    refute File.exist?("intent/release.json")
+  end
+
   def test_reviewer_demo_required_and_valid_before_production_writes
     @copy["attributes"]["whatsNew"] = "Old copy"
     plan = store.prepare("AFTER_APPROVAL")
     assert_equal "AFTER_APPROVAL", plan["mode"]
-    assert_equal %w[appStoreVersionLocalizations/c appStoreVersionPhasedReleases appStoreVersions/v
+    assert_equal %w[appStoreVersionLocalizations/c appStoreVersions/v
       reviewSubmissions reviewSubmissionItems], @writes.map { |_, path,| path }
   end
 
@@ -331,16 +362,14 @@ class IOSStoreTest < Minitest::Test
   def test_current_localizations_allow_only_the_intended_patches
     [false, true].each do |production|
       @writes.clear
-      link_phase("before")
       @info["attributes"]["name"] = @copy["attributes"]["whatsNew"] = "Old copy"
       production ? store.prepare("AFTER_APPROVAL") : store(@source.except("apple_build")).listing
       expected = [[@info, "name", @store.content[0]], [@copy, "whatsNew", @store.content[1]]].map do |record, key, values|
         [:patch, "#{record['type']}/#{record['id']}", record.slice("type", "id").merge("attributes" => values.slice(key))]
       end
       assert_equal expected, @writes.select { |_, path,| path.include?("Localizations/") }
-      assert_equal [:patch, :patch, :post], @writes.take(3).map(&:first)
-      assert_equal ["appStoreVersionPhasedReleases"], @writes.filter_map { |_, path,| path if path.end_with?("PhasedReleases") }
-      assert_equal "phase", @db[@phase]["id"]
+      assert_equal expected, @writes.take(2)
+      assert_nil @db[@phase]
     end
   end
 
@@ -436,20 +465,10 @@ class IOSStoreTest < Minitest::Test
     assert_empty @writes
   end
 
-  def test_phase_creation_rechecks_eligibility_after_absence_read
-    @on_read = lambda do |path|
-      next unless path == @phase
-      @phase_reads = @phase_reads.to_i + 1
-      @build["attributes"]["expired"] = true if @phase_reads == 3
-    end
-    assert_raises(Failure) { store.prepare("AFTER_APPROVAL") }
-    assert_empty @writes
-  end
-
-  def link_phase(key, state = "INACTIVE")
-    @db[@phase] = key && @store.ref("appStoreVersionPhasedReleases", key)
+  def link_phase(key)
+    @db[@phase] = @store.ref("appStoreVersionPhasedReleases", key)
     @db["#{VERSION}/appStoreVersionPhasedRelease"] =
-      key && row("appStoreVersionPhasedReleases", key, "phasedReleaseState" => state)
+      row("appStoreVersionPhasedReleases", key, "phasedReleaseState" => "INACTIVE")
   end
 
   def assert_stopped_without_writes
@@ -464,8 +483,7 @@ class IOSStoreTest < Minitest::Test
   end
 
   %i[listing production].each do |caller|
-    define_method("test_#{caller}_rejects_phase_swap_before_resetting_patch") do
-      link_phase("before")
+    define_method("test_#{caller}_rejects_phase_added_before_copy_patch") do
       @copy["attributes"]["whatsNew"] = "Old copy"
       @on_read = lambda do |path|
         next unless path == "appStoreVersionLocalizations/c"
@@ -480,39 +498,7 @@ class IOSStoreTest < Minitest::Test
     end
   end
 
-  def test_phase_appearance_removal_and_state_change_block_copy
-    @copy["attributes"]["whatsNew"] = "Old copy"
-    [[nil, "new", "INACTIVE"], ["before", nil, nil], ["before", "before", "PAUSED"]].each do |before, after, state|
-      link_phase(before)
-      @on_read = ->(path) { link_phase(after, state) if path == "appStoreVersionLocalizations/c" }
-      assert_stopped_without_writes { store.prepare("AFTER_APPROVAL") }
-      assert_equal "Old copy", @copy["attributes"]["whatsNew"]
-    end
-  end
-
-  def test_ambiguous_reset_does_not_authorize_repair
-    link_phase("before")
-    @copy["attributes"]["whatsNew"] = "Old copy"
-    @empty_patch_response = true
-    assert_raises(Failure) { store.prepare("AFTER_APPROVAL") }
-    assert_nil @db[@phase]
-    assert_equal [[:patch, "appStoreVersionLocalizations/c"]], @writes.map { |m, path,| [m, path] }
-  end
-
-  def test_phase_removed_during_final_version_check_is_not_our_reset
-    link_phase("before")
-    @copy["attributes"]["whatsNew"] = "Old copy"
-    editing = false
-    @on_read = lambda do |path|
-      editing = true if path == "appStoreVersionLocalizations/c"
-      link_phase(nil) if editing && path == "#{VERSION}?include=app"
-    end
-    assert_stopped_without_writes { store(@source.except("apple_build")).listing }
-    assert_nil @db[@phase]
-  end
-
-  def test_new_phase_between_edits_is_not_reset_or_repaired
-    link_phase("before")
+  def test_phase_added_between_edits_is_preserved
     @info["attributes"]["name"] = @copy["attributes"]["whatsNew"] = "Old copy"
     @on_read = ->(path) { link_phase("other") if path == "appStoreVersionLocalizations/c" }
     assert_raises(Failure) { store(@source.except("apple_build")).listing }
@@ -531,21 +517,43 @@ class IOSStoreTest < Minitest::Test
     end
   end
 
-  def test_both_callers_change_copy_and_recheck_phase
-    link_phase("before")
+  def test_scheduled_hold_in_version_list_blocks_both_timings
+    @versions[0] = @version.merge("attributes" => @version["attributes"].merge("earliestReleaseDate" => "2099-01-01T00:00:00Z"))
     @copy["attributes"]["whatsNew"] = "Old copy"
-    store(@source.except("apple_build")).listing
-    assert_equal "Cantinarr 2.0.0\n\nNew copy", @copy["attributes"]["whatsNew"]
-    assert_equal ["appStoreVersionLocalizations/c", "appStoreVersionPhasedReleases"], @writes.map { |r| r[1] }
-    @writes.clear
+    assert_stopped_without_writes { store.listing }
+    assert_stopped_without_writes { store.prepare("MANUAL") }
+  end
+
+  def test_missing_or_ambiguous_phase_linkage_blocks_edits
     @copy["attributes"]["whatsNew"] = "Old copy"
+    [nil, {}, { "data" => false }, { "data" => [] }, { "data" => {} },
+     { "data" => nil, "errors" => [{ "status" => "404" }] }].each do |body|
+      @pages[@phase] = body
+      assert_stopped_without_writes { store.listing }
+      assert_stopped_without_writes { store.prepare("AFTER_APPROVAL") }
+    end
+    @on_read = ->(path) { raise IOError if path == @phase }
+    assert_raises(IOError) { store.prepare("MANUAL") }
+    assert_empty @writes
+  end
+
+  def test_phase_added_at_final_build_read_blocks_submission
     plan = store.prepare("AFTER_APPROVAL")
-    assert_equal "phase", plan["phase"]
-    assert_equal "AFTER_APPROVAL", plan["mode"]
-    assert_equal 1, @writes.count { |r| r[1] == "appStoreVersionPhasedReleases" }
-    @db[@phase] = nil
-    assert_raises(StandardError) { store.submit(plan) }
-    refute @writes.any? { |r| r[1] == "reviewSubmissions/r" }
+    @writes.clear
+    @on_read = ->(path) { link_phase("new") if path == BUILD }
+    assert_stopped_without_writes { store.submit(plan) }
+    refute Dir.exist?("submitted")
+  end
+
+  def test_phase_added_during_submit_cannot_issue_a_receipt_or_retry
+    plan = store.prepare("AFTER_APPROVAL")
+    @writes.clear
+    @after_submit = -> { link_phase("new") }
+    assert_raises(Failure) { store.submit(plan) }
+    assert_raises(Failure) { store.submit(plan) }
+    assert_equal "WAITING_FOR_REVIEW", store.status(plan)["state"]
+    refute File.exist?("submitted/release.json")
+    assert_equal [[:patch, "reviewSubmissions/r"]], @writes.map { |method, path,| [method, path] }
   end
 
   def test_submission_reconciles_lost_response_and_status_never_writes
@@ -584,7 +592,8 @@ class IOSStoreTest < Minitest::Test
     [[@build["attributes"], "expired", true], [@build["attributes"], "expirationDate", "2020-01-01T00:00:00Z"],
      [@build["attributes"], "processingState", "INVALID"], [@build["attributes"], "buildAudienceType", "INTERNAL_ONLY"],
      [@build, "id", "other"], [@db[@attachment], "id", "other"], [@version, "id", "other"],
-     [@review, "id", "other"], [@item, "id", "other"], [@db[@phase], "id", "other"],
+     [@review, "id", "other"], [@item, "id", "other"],
+     [@version["attributes"], "earliestReleaseDate", "2099-01-01T00:00:00Z"],
      [@review["attributes"], "submittedDate", "2020-01-01T00:00:00Z"],
      [@copy["attributes"], "whatsNew", "Different notes"]].each do |obj, key, value|
       old = obj[key]
@@ -595,6 +604,31 @@ class IOSStoreTest < Minitest::Test
       obj[key] = old
       assert_empty @writes
     end
+  end
+
+  def test_legacy_phased_records_can_be_observed_but_cannot_authorize_writes
+    receipt = approved
+    intent = store.coordinate(receipt)
+    legacy = intent.except("rollout").merge("phase" => "old")
+    link_phase("old")
+    assert_equal "COMPLETE", store.status(legacy)["state"]
+    @db[@phase] = nil
+    draft = legacy.except("submittedDate", "attemptedAt", "state", "releaseIntent")
+    assert_stopped_without_writes { store.submit(draft) }
+    assert_stopped_without_writes { store.coordinate(legacy) }
+    assert_stopped_without_writes { store.release(legacy) }
+    refute File.exist?("intent/.release-attempt")
+  end
+
+  def test_configured_phase_blocks_both_manual_release_boundaries
+    receipt = approved
+    intent = store.coordinate(receipt)
+    original = File.read("intent/release.json")
+    @on_read = ->(path) { link_phase("new") if path == BUILD }
+    assert_stopped_without_writes { store.coordinate(receipt) }
+    assert_stopped_without_writes { store.release(intent) }
+    assert_equal original, File.read("intent/release.json")
+    refute File.exist?("intent/.release-attempt")
   end
 
   def test_foreign_empty_draft_or_replacement_approval_never_adopted
@@ -691,6 +725,17 @@ class IOSStoreTest < Minitest::Test
     assert_equal 2, @db[@sets].size
   end
 
+  def test_phase_added_during_final_gallery_membership_read_blocks_reorder
+    @db[ordered(2)].reverse!
+    checked_version = false
+    @on_read = lambda do |path|
+      checked_version = true if @elapsed >= 100 && path == "#{VERSION}?include=app"
+      link_phase("new") if checked_version && path == @sets
+    end
+    assert_stopped_without_writes { store.listing }
+    assert_equal "new", @db[@phase]["id"]
+  end
+
   def test_partial_failure_and_unknown_processing_do_not_cause_bulk_retry
     @db[ordered(2)].pop
     @db[direct(2)].shift
@@ -731,12 +776,10 @@ class IOSStoreTest < Minitest::Test
     assert_empty @writes
   end
 
-  def test_paused_phase_and_missing_or_invalid_build_stop_before_edits
+  def test_missing_or_invalid_build_stops_before_edits
     [nil, "", "0", "-1", "latest", "42\n43"].each do |number|
       assert_raises(StandardError) { store(@source.merge("build_number" => number)).prepare("AFTER_APPROVAL") }
     end
-    link_phase("before", "PAUSED")
-    assert_raises(Failure) { store.prepare("MANUAL") }
     assert_empty @writes
   end
 

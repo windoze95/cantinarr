@@ -206,8 +206,9 @@ and propagation can delay availability; verify actual installs before announcing
 From main, dispatch **Submit App Store Release** (`appstore-release.yml`) with the successful iOS
 candidate **upload** `build_run` and `confirm=submit`. Confirm device acceptance, current declarations
 and reviewer access first. Choose `mode=MANUAL` for a coordinated launch; the default
-`AFTER_APPROVAL` starts release automatically on approval. Both use Apple's seven-day phased
-release for automatic updates. See [App Store release](#app-store-release) for status and release.
+`AFTER_APPROVAL` starts release automatically on approval. Both make the version available to all
+eligible users at launch without a phased rollout. See [App Store release](#app-store-release)
+for status and release.
 
 Dispatch **Publish Play Production Release** (`playstore-release.yml`) from main with the Android
 candidate `build_run` and `confirm=publish`. It promotes that exact version code from alpha to
@@ -691,17 +692,22 @@ completed beta's exact build ID. Automatic work stops on a manual hold. The work
 standing App Review readiness before production edits. If it needs to create a version, it
 checks the live predecessor first and then checks the new version before any further writes.
 If the new version's review details are missing or differ, the workflow stops after creation.
-Standalone listing sync does not require production readiness inputs. Production rechecks
-readiness, mode and inactive phasing before submitting one owned draft item. Do not
-adopt or cancel another draft. `ios-submit-intent-<build-id>` precedes submission; the final
+Standalone listing sync does not require production readiness inputs. Both listing sync and
+production require App Store Connect to confirm the target has no phased release configured.
+Even an inactive phased release, a scheduled hold, or an unreadable rollout setting stops the
+workflow. The workflow leaves existing phases and holds in place. Ask the release owner to
+review the target in App Store Connect if a guard stops the run.
+Production rechecks readiness, timing and full rollout before submitting one owned draft item.
+Do not adopt or cancel another draft. `ios-submit-intent-<build-id>` precedes submission; the final
 `appstore-submission-1` records the verified submission ID, date, state, item and source.
 
 **Observe App Store review** (`appstore-status.yml`) reads the most recent retained intent every
 six hours, or accepts `submission_run` from main, even after the freeze ends. It only reads Apple.
 For a coordinated launch dispatch `appstore-coordinate.yml` on main with the same `build_run`,
 successful `submission_run` and `confirm=release` while the freeze still holds. This requires
-that exact approved item, manual Pending Developer Release, unchanged content and phase, and
-an eligible build. Never retry a release request after its intent was recorded. After lost
+that exact approved item, manual Pending Developer Release, unchanged content, no configured
+phased release, and an eligible build. Older phased-release records remain usable for status
+checks only. Never retry a release request after its intent was recorded. After lost
 responses inspect status and stop on uncertain identity; escalate ambiguous creates or a
 missing final receipt to the owner. Verify the public storefront and device availability.
 
