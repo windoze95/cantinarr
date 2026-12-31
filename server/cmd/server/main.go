@@ -348,6 +348,7 @@ func main() {
 	// (post_issue_message / conclude_issue) can record findings, then start a
 	// small bounded worker pool that drains enqueued investigation jobs.
 	toolServer.SetIssueStore(remediationService)
+	toolServer.SetProblemReporter(remediationService)
 	remediationProcToken := newProcToken()
 	remediationRunner := remediation.NewRunner(database, remediationService, toolServer, aiHandler, remediationProcToken)
 	remediationService.StartWorkers(ctx, remediationRunner, 2)

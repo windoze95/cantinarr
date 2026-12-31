@@ -25,7 +25,7 @@ func TestCarouselWatchDecisionTable(t *testing.T) {
 		if !w.shouldNudge("Trending right now: Dune Part Three.") {
 			t.Fatal("shouldNudge = false, want true")
 		}
-		if got := w.markNudged(); got != displayMediaNudge {
+		if got := w.markNudged("Trending right now: Dune Part Three.", &StreamCallbacks{}); got != displayMediaNudge {
 			t.Fatalf("markNudged returned %q", got)
 		}
 		if w.shouldNudge("still no carousel") {

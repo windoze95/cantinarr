@@ -14,6 +14,7 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/chaptarr"
 	"github.com/windoze95/cantinarr-server/internal/instance"
 	"github.com/windoze95/cantinarr-server/internal/lidarr"
+	"github.com/windoze95/cantinarr-server/internal/mcp"
 	"github.com/windoze95/cantinarr-server/internal/tmdb"
 )
 
@@ -193,6 +194,36 @@ func (s *Service) reporterIsAdmin(userID int64) bool {
 		return false
 	}
 	return role == "admin"
+}
+
+// ReportingAllowed reports whether people may report problems right now, by the
+// two switches the app's "Report a problem" button follows.
+func (s *Service) ReportingAllowed() bool {
+	settings := s.Settings()
+	return settings.Enabled && settings.AllowReporting
+}
+
+// ReportProblem is the chat's entry to CreateUserIssue.
+func (s *Service) ReportProblem(userID int64, report mcp.ProblemReport) (string, error) {
+	resp, err := s.CreateUserIssue(userID, &CreateIssueRequest{
+		InstanceID:    report.InstanceID,
+		MediaType:     report.MediaType,
+		TmdbID:        report.TmdbID,
+		ForeignID:     report.ForeignID,
+		BookFormat:    report.BookFormat,
+		SeasonNumber:  report.SeasonNumber,
+		EpisodeNumber: report.EpisodeNumber,
+		Category:      report.Category,
+		Reason:        report.Details,
+		Title:         report.Title,
+	})
+	if errors.Is(err, ErrInstanceForbidden) {
+		return "", mcp.ErrReportLibraryForbidden
+	}
+	if err != nil {
+		return "", err
+	}
+	return resp.Status, nil
 }
 
 // CreateUserIssue records a user-reported problem. It validates the media type

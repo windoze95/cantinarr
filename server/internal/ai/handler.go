@@ -302,7 +302,7 @@ func (h *Handler) Chat(w http.ResponseWriter, r *http.Request) {
 					claims.DeviceID,
 					claims.Role,
 					model,
-					systemPrompt,
+					systemPrompt(chatCtx.Role),
 					dynamicContext(chatCtx),
 					prompt,
 					historyItems,

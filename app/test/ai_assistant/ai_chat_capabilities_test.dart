@@ -38,6 +38,15 @@ void main() {
     expect(caps.welcomeMessage, isNot(contains('configure')));
   });
 
+  test('problem reports are offered only when the server allows them', () {
+    final on = AiChatCapabilities.fromJson({'report_problems': true});
+    expect(on.welcomeMessage, contains('report a problem with a title'));
+    expect(on.suggestions, ['Report a problem with a title']);
+    final off = AiChatCapabilities.fromJson({'report_problems': false});
+    expect(off.welcomeMessage, aiChatWelcomeFallback);
+    expect(off.suggestions, isEmpty);
+  });
+
   test('older servers and unknown capability values stay neutral', () {
     expect(AiSettings.fromJson({}).chatCapabilities, isNull);
     expect(AiSettings.fromJson({'chat_capabilities': null}).chatCapabilities, isNull);

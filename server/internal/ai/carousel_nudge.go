@@ -42,6 +42,12 @@ type carouselWatch struct {
 	// nudged is set when the loop injects displayMediaNudge, so a model that
 	// ignores the reminder gets its text answer and no retry storm.
 	nudged bool
+	// report guards the other promise a turn can leave open; see reportWatch.
+	report reportWatch
+}
+
+func newCarouselWatch(role string) *carouselWatch {
+	return &carouselWatch{report: reportWatch{requester: !isAdministrator(role)}}
 }
 
 // observe records one successful tool execution. structured is the tool's
@@ -51,6 +57,10 @@ type carouselWatch struct {
 func (w *carouselWatch) observe(name string, structured any) {
 	if name == "display_media" {
 		w.displayed = true
+		return
+	}
+	if name == reportProblemTool {
+		w.report.observe(structured)
 		return
 	}
 	if !carouselSourceTools[name] {
@@ -80,18 +90,27 @@ func hasMediaItems(structured any) bool {
 }
 
 // shouldNudge reports whether a leg that finished with plain text should be
-// answered with the one-time display_media reminder instead of ending the
-// turn. finalText is the leg's assistant text.
+// answered with a one-time reminder instead of ending the turn. finalText is
+// the leg's assistant text. A complaint about a title owes a report, not
+// posters.
 func (w *carouselWatch) shouldNudge(finalText string) bool {
-	if w.nudged || w.displayed || !w.sourceItems {
+	if w.report.owes(finalText) {
+		return true
+	}
+	if w.report.reported || w.report.nudged || w.nudged || w.displayed || !w.sourceItems {
 		return false
 	}
 	return strings.TrimSpace(finalText) != ""
 }
 
-// markNudged flips the watch into its terminal reminded state and returns the
-// nudge text, keeping the two mutations callers need atomic at the call site.
-func (w *carouselWatch) markNudged() string {
+// markNudged flips the watch into the reminded state, returns the nudge text,
+// and silences cb as that reminder needs, keeping the mutations callers need
+// atomic at the call site.
+func (w *carouselWatch) markNudged(finalText string, cb *StreamCallbacks) string {
+	if w.report.owes(finalText) {
+		return w.report.nudge(cb)
+	}
 	w.nudged = true
+	cb.OnText = nil
 	return displayMediaNudge
 }

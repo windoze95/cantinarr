@@ -3842,6 +3842,8 @@
   "settingsNothingLeftToSetUp": "Configuration terminée",
   "settingsHeyIMYourCantinarrAssistantWhatWould": "Bonjour ! Je suis votre assistant Cantinarr. Que souhaitez-vous faire ?",
   "settingsCheckWhatSAvailable": "vérifier les disponibilités",
+  "aiChatReportAProblem": "signaler un problème avec un titre",
+  "aiChatReportAProblemSuggestion": "Signaler un problème avec un titre",
   "settingsBrowseYourLibraries": "parcourir vos bibliothèques",
   "settingsManageDownloads": "gérer les téléchargements",
   "settingsCheckDownloads": "vérifier les téléchargements",

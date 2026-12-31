@@ -154,13 +154,13 @@ func (s *openAIService) SendMessage(ctx context.Context, history transcript, cha
 		return s.responsesAdapter().SendMessage(ctx, history, chatCtx, cb)
 	}
 	messages := []openai.ChatCompletionMessageParamUnion{
-		openai.SystemMessage(systemPrompt + "\n\n" + dynamicContext(chatCtx)),
+		openai.SystemMessage(systemPrompt(chatCtx.Role) + "\n\n" + dynamicContext(chatCtx)),
 	}
 	messages = append(messages, toOpenAIMessages(history)...)
 	tools := toOpenAITools(s.toolServer.GetToolsForRole(chatCtx.Role))
 	finalHistory := cloneTranscript(history)
 	effort := s.reasoningEffort
-	watch := &carouselWatch{}
+	watch := newCarouselWatch(chatCtx.Role)
 
 	for iteration := 0; iteration < maxToolIterations; iteration++ {
 		params := openAIInteractiveParams(s.model, messages, tools, iteration == maxToolIterations-1, effort)
@@ -194,10 +194,9 @@ func (s *openAIService) SendMessage(ctx context.Context, history transcript, cha
 			// OnToolResult) is still owed.
 			if iteration < maxToolIterations-2 && watch.shouldNudge(message.Content) {
 				messages = append(messages, openAIMessageToParam(message))
-				nudge := watch.markNudged()
+				nudge := watch.markNudged(message.Content, &cb)
 				messages = append(messages, openai.UserMessage(nudge))
 				finalHistory = append(finalHistory, textTranscriptMessage(agentRoleUser, nudge))
-				cb.OnText = nil
 				continue
 			}
 			return finalHistory, nil
@@ -529,8 +528,8 @@ func (s *geminiService) SendMessage(ctx context.Context, history transcript, cha
 
 	contents := toGeminiContents(history)
 	tools := toGeminiTools(s.toolServer.GetToolsForRole(chatCtx.Role))
-	system := &genai.Content{Parts: []*genai.Part{genai.NewPartFromText(systemPrompt + "\n\n" + dynamicContext(chatCtx))}}
-	watch := &carouselWatch{}
+	system := &genai.Content{Parts: []*genai.Part{genai.NewPartFromText(systemPrompt(chatCtx.Role) + "\n\n" + dynamicContext(chatCtx))}}
+	watch := newCarouselWatch(chatCtx.Role)
 
 	for iteration := 0; iteration < maxToolIterations; iteration++ {
 		useTools := iteration != maxToolIterations-1
@@ -564,10 +563,9 @@ func (s *geminiService) SendMessage(ctx context.Context, history transcript, cha
 			// Owed carousel: remind once, silently (see the openAI loop).
 			if iteration < maxToolIterations-2 && watch.shouldNudge(geminiContentText(content)) {
 				contents = append(contents, content)
-				nudge := watch.markNudged()
+				nudge := watch.markNudged(geminiContentText(content), &cb)
 				contents = append(contents, genai.NewContentFromParts([]*genai.Part{genai.NewPartFromText(nudge)}, genai.RoleUser))
 				finalHistory = append(finalHistory, textTranscriptMessage(agentRoleUser, nudge))
-				cb.OnText = nil
 				continue
 			}
 			return finalHistory, nil

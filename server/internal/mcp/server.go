@@ -94,6 +94,10 @@ type ToolServer struct {
 	// nil until remediation is wired; the agent-only tools handle nil gracefully.
 	issueStore IssueStore
 
+	// problemReporter files a person's own problem report (see
+	// report_problem.go). nil until wired: reporting then reads as off.
+	problemReporter ProblemReporter
+
 	toggleMu      sync.RWMutex
 	disabledTools map[string]bool
 	togglesLoaded bool
@@ -429,6 +433,8 @@ func (s *ToolServer) ExecuteTool(ctx context.Context, name string, input json.Ra
 		return s.requestMedia(input, callCtx.UserID)
 	case "list_my_requests":
 		return s.listMyRequests(callCtx.UserID)
+	case toolReportProblem:
+		return s.reportProblem(ctx, input, callCtx.UserID, policy)
 	case "search_books":
 		return s.searchBooks(input, callCtx.UserID)
 	case "search_music":

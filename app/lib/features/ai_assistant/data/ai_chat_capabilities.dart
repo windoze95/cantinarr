@@ -9,6 +9,7 @@ class AiChatCapabilities {
   final List<String> discoverMediaTypes;
   final List<String> requestMediaTypes;
   final bool checkAvailability;
+  final bool reportProblems;
   final bool browseLibraries;
   final bool checkDownloads;
   final bool manageDownloads;
@@ -19,6 +20,7 @@ class AiChatCapabilities {
     this.discoverMediaTypes = const [],
     this.requestMediaTypes = const [],
     this.checkAvailability = false,
+    this.reportProblems = false,
     this.browseLibraries = false,
     this.checkDownloads = false,
     this.manageDownloads = false,
@@ -31,6 +33,7 @@ class AiChatCapabilities {
         discoverMediaTypes: _mediaTypes(json['discover_media_types']),
         requestMediaTypes: _mediaTypes(json['request_media_types']),
         checkAvailability: json['check_availability'] == true,
+        reportProblems: json['report_problems'] == true,
         browseLibraries: json['browse_libraries'] == true,
         checkDownloads: json['check_downloads'] == true,
         manageDownloads: json['manage_downloads'] == true,
@@ -52,6 +55,7 @@ class AiChatCapabilities {
       }
     }
     if (checkAvailability) actions.add('check what\'s available');
+    if (reportProblems) actions.add('report a problem with a title');
     if (browseLibraries) actions.add('browse your libraries');
     if (manageDownloads) {
       actions.add('manage downloads');
@@ -71,6 +75,7 @@ class AiChatCapabilities {
         if (discoverMediaTypes.contains('book')) 'Find a book',
         if (discoverMediaTypes.contains('music')) 'Find an album',
         if (checkAvailability) 'What\'s available in my library?',
+        if (reportProblems) 'Report a problem with a title',
         if (troubleshoot) 'Check for download problems',
         if (configureServices) 'Help configure my services',
       ].take(4).toList();
