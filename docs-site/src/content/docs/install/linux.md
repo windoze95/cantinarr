@@ -7,7 +7,7 @@ sidebar:
 
 Use the Linux archive attached to the [Cantinarr release](https://github.com/windoze95/cantinarr/releases) you want to install. Releases provide AMD64 and ARM64 archives with matching SHA-256 checksum files.
 
-The archive contains the server with its web app, the pinned `codex-app-server` helper, and license notices. It is extracted from the published image build rather than built independently for the archive.
+The archive contains the server with its web app, the pinned `codex-app-server` and `codex-code-mode-host` helpers, and license notices. It is extracted from the published image build rather than built independently for the archive.
 
 :::caution[Keep first setup private]
 The first person to finish setup becomes the administrator. Restrict access to yourself or a trusted network until you create that account. Wait until then to allow public or untrusted access through a reverse proxy, tunnel, or port forwarding. If a fresh install shows a sign-in screen instead of setup, stop and investigate before entering credentials or connecting services.
@@ -20,7 +20,7 @@ Download both the archive and its `.sha256` file into the same directory. This e
 ```sh
 sha256sum -c cantinarr-linux-amd64.tar.gz.sha256
 tar -xzf cantinarr-linux-amd64.tar.gz
-sudo install -m 0755 cantinarr codex-app-server /usr/local/bin/
+sudo install -m 0755 cantinarr codex-app-server codex-code-mode-host /usr/local/bin/
 ```
 
 Stop if the checksum does not match. Keep the included license notices with your installed distribution.

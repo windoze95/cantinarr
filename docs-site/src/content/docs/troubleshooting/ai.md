@@ -33,7 +33,7 @@ The endpoint connects directly unless its explicit proxy-routing switch is enabl
 
 ## OpenAI OAuth helper errors
 
-Official images bundle the pinned helper. Native installations need the matching `codex-app-server` available on the service's PATH, or an explicit `CANTINARR_CODEX_BIN`.
+Official images bundle the pinned helper. Native installations need the matching `codex-app-server` available on the service's PATH, or an explicit `CANTINARR_CODEX_BIN`. Keep the matching `codex-code-mode-host` in the same directory. Without it, GPT-5.6 and GPT-6 models can answer but cannot use Cantinarr's tools.
 
 Check the configured memory-backed runtime directory and ownership. A pre-existing directory must be private to the server user with mode 0700. Preserve encrypted credentials in `/config`, not in a manually copied plaintext helper home.
 

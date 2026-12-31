@@ -119,21 +119,23 @@ jobs:
             cid=$(docker create --platform "linux/${arch}" "$platform_image")
             docker cp "$cid:/usr/local/bin/cantinarr" "$stage/cantinarr"
             docker cp "$cid:/usr/local/bin/codex-app-server" "$stage/codex-app-server"
+            docker cp "$cid:/usr/local/bin/codex-code-mode-host" "$stage/codex-code-mode-host"
             docker cp "$cid:/usr/share/licenses/codex-app-server/LICENSE" "$stage/licenses/codex-app-server/LICENSE"
             docker cp "$cid:/usr/share/licenses/codex-app-server/NOTICE" "$stage/licenses/codex-app-server/NOTICE"
             docker rm "$cid" >/dev/null
             cp LICENSE "$stage/LICENSE"
-            chmod 0755 "$stage/cantinarr" "$stage/codex-app-server"
+            chmod 0755 "$stage/cantinarr" "$stage/codex-app-server" "$stage/codex-code-mode-host"
             printf '%s\n' \
               "Cantinarr server, linux/${arch}. The web app is embedded in the binary." \
               "" \
               "Quick start:" \
-              "  install -m 0755 cantinarr codex-app-server /usr/local/bin/" \
+              "  install -m 0755 cantinarr codex-app-server codex-code-mode-host /usr/local/bin/" \
               "  mkdir -p /config   # database + generated encryption key live here" \
               "  cantinarr" \
               "" \
               "Listens on 8585 (CANTINARR_PORT overrides). codex-app-server is the" \
-              "optional ChatGPT-subscription runtime Cantinarr spawns from PATH." \
+              "optional ChatGPT-subscription runtime Cantinarr spawns from PATH. Keep" \
+              "codex-code-mode-host beside it: current models need it to use tools." \
               > "$stage/INSTALL.txt"
             tar --sort=name --mtime="@${release_epoch}" --owner=0 --group=0 --numeric-owner \
               -cf - -C "$stage" . | gzip -n > "dist/cantinarr-linux-${arch}.tar.gz"

@@ -35,7 +35,6 @@ var disabledFeatures = []string{
 	"multi_agent",
 	"multi_agent_v2",
 	"code_mode",
-	"code_mode_host",
 	"code_mode_only",
 	"deferred_executor",
 	"enable_mcp_apps",
@@ -61,6 +60,14 @@ var disabledFeatures = []string{
 	"web_search_cached",
 	"web_search_request",
 }
+
+// codeModeHostFeature must stay enabled. Codex marks its GPT-5.6 and GPT-6
+// models as code-mode-only: they reach Cantinarr's dynamic tools solely through
+// the codex-code-mode-host helper installed beside app-server. With the feature
+// off every tool call fails closed while tool-free turns still succeed. The
+// code_mode and code_mode_only features stay disabled, so models that call tools
+// directly keep doing so.
+const codeModeHostFeature = "code_mode_host"
 
 // Manager owns process discovery, encrypted account state, and active
 // per-user device flows. It is safe for concurrent use.

@@ -148,6 +148,7 @@ jobs:
             test -s /usr/share/licenses/codex-app-server/LICENSE
             test -s /usr/share/licenses/codex-app-server/NOTICE
             /usr/local/bin/codex-app-server --help | grep -q -- --listen
+            /usr/local/bin/codex-code-mode-host --help | grep -q -- --listen
           '
 
       - name: Verify the served web bundle carries the build number and compressed assets
@@ -252,6 +253,7 @@ jobs:
             test -s /usr/share/licenses/codex-app-server/LICENSE
             test -s /usr/share/licenses/codex-app-server/NOTICE
             /usr/local/bin/codex-app-server --help | grep -q -- --listen
+            /usr/local/bin/codex-code-mode-host --help | grep -q -- --listen
           '
 
       - name: Build server-only image for smoke test
@@ -278,6 +280,7 @@ jobs:
             test -s /usr/share/licenses/codex-app-server/LICENSE
             test -s /usr/share/licenses/codex-app-server/NOTICE
             /usr/local/bin/codex-app-server --help | grep -q -- --listen
+            /usr/local/bin/codex-code-mode-host --help | grep -q -- --listen
           '
           # The entrypoint is wired into this image too: PUID/PGID select the
           # uid/gid the command runs as.
