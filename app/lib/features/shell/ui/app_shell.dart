@@ -1177,49 +1177,56 @@ class _AppShellState extends ConsumerState<AppShell>
 
     final compact = desktop && ref.watch(desktopSidebarCompactProvider);
     final content = SettingsSaveFeedback(child: scaffold);
+    // Consume horizontal insets once, outside the animated width, so the
+    // rail keeps its full usable width even as the safe area changes.
     final shell = desktop
-        ? Row(children: [
-            AnimatedContainer(
-              duration: MediaQuery.disableAnimationsOf(context)
-                  ? Duration.zero
-                  : AppTheme.motionMedium,
-              curve: Curves.easeOutCubic,
-              width:
-                  compact ? _compactSidebarWidth : AppBreakpoints.sidebarWidth,
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [AppTheme.surfaceRaised, AppTheme.surface],
+        ? SafeArea(
+            top: false,
+            bottom: false,
+            child: Row(children: [
+              AnimatedContainer(
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : AppTheme.motionMedium,
+                curve: Curves.easeOutCubic,
+                width: compact
+                    ? _compactSidebarWidth
+                    : AppBreakpoints.sidebarWidth,
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [AppTheme.surfaceRaised, AppTheme.surface],
+                  ),
+                  border: Border(
+                    right: BorderSide(color: AppTheme.border),
+                  ),
                 ),
-                border: Border(
-                  right: BorderSide(color: AppTheme.border),
-                ),
-              ),
-              child: Material(
-                color: Colors.transparent,
-                child: LayoutBuilder(
-                  builder: (context, constraints) => Consumer(
-                    builder: (context, ref, _) => _buildDrawerContent(
-                      context,
-                      ref,
-                      isOverlay: false,
-                      // Keep icon controls usable at intermediate widths. The
-                      // full rows need their normal space for labels and chips.
-                      compact: compact ||
-                          constraints.maxWidth <
-                              AppBreakpoints.sidebarWidth - 1,
-                      toggle: () => ref
-                          .read(desktopSidebarCompactProvider.notifier)
-                          .setCompact(!compact),
-                      collapsed: compact,
+                child: Material(
+                  color: Colors.transparent,
+                  child: LayoutBuilder(
+                    builder: (context, constraints) => Consumer(
+                      builder: (context, ref, _) => _buildDrawerContent(
+                        context,
+                        ref,
+                        isOverlay: false,
+                        // Keep icon controls usable at intermediate widths. The
+                        // full rows need their normal space for labels and chips.
+                        compact: compact ||
+                            constraints.maxWidth <
+                                AppBreakpoints.sidebarWidth - 1,
+                        toggle: () => ref
+                            .read(desktopSidebarCompactProvider.notifier)
+                            .setCompact(!compact),
+                        collapsed: compact,
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-            Expanded(child: content),
-          ])
+              Expanded(child: content),
+            ]),
+          )
         : content;
 
     if (!android) return shell;

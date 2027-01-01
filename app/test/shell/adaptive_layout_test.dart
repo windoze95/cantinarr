@@ -181,6 +181,88 @@ void main() {
     }
   });
 
+  for (final right in [0.0, 24.0]) {
+    testWidgets('desktop rail stays usable with 24 left and $right right inset',
+        (tester) async {
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.view.resetViewPadding);
+      void setInsets(double left, double right) {
+        tester.view.padding =
+            tester.view.viewPadding = FakeViewPadding(left: left, right: right);
+      }
+
+      setInsets(24, right);
+      await pumpShell(
+        tester,
+        size: const Size(900, 800),
+        auth: _userState.copyWith(
+          user: const UserProfile(id: 1, username: 'admin', role: 'admin'),
+          connection: _userState.connection!.copyWith(
+            downloadsActivity: true,
+            instances: const [
+              ServiceInstance(id: 'a', serviceType: 'sabnzbd', name: 'First'),
+              ServiceInstance(id: 'b', serviceType: 'nzbget', name: 'Second'),
+            ],
+          ),
+        ),
+      );
+      final collapse = find.byTooltip('Collapse sidebar');
+      final expand = find.byTooltip('Expand sidebar');
+      final selector = find.byTooltip('Choose Downloads instance: All');
+      final badge = find.byKey(const Key('downloads-menu-count'));
+      final page = find.text('Movies tab');
+
+      void checkRail(Finder toggle, double left, {bool settled = false}) {
+        expect(tester.takeException(), isNull);
+        final header = tester.getRect(toggle);
+        expect(header.left, left);
+        if (settled) expect(header.width, 71); // 72 including the divider.
+        expect(tester.getSize(selector).width, 26);
+        for (final control in [
+          find.image(const AssetImage('assets/logo.png')),
+          find.byTooltip('Downloads'),
+          selector,
+          badge,
+          find.byTooltip('Settings'),
+        ]) {
+          final rect = tester.getRect(control);
+          expect(rect.left, greaterThanOrEqualTo(left));
+          expect(rect.right, lessThanOrEqualTo(header.right));
+          expect(rect.width, greaterThan(0));
+        }
+      }
+
+      final expandedX = tester.getTopLeft(page).dx;
+      await tester.tap(collapse);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.getTopLeft(page).dx, inExclusiveRange(96, expandedX));
+      await tester.pumpAndSettle();
+      checkRail(expand, 24, settled: true);
+
+      // A new safe area must be applied in the same frame, even at rest.
+      setInsets(40, 24);
+      await tester.pump();
+      checkRail(expand, 40, settled: true);
+      await tester.tap(selector);
+      await tester.pumpAndSettle();
+      expect(find.text('Second'), findsOneWidget);
+      await tester.tapAt(const Offset(750, 500));
+      await tester.pumpAndSettle();
+
+      await tester.tap(expand);
+      await tester.pump();
+      setInsets(24, right);
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(tester.getTopLeft(page).dx, inExclusiveRange(96, expandedX));
+      checkRail(collapse, 24);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(page).dx, expandedX);
+      expect(find.byTooltip('Choose Downloads instance'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   for (final role in ['admin', 'user']) {
     testWidgets('$role toggles both ways without replacing the current branch',
         (tester) async {
@@ -320,7 +402,9 @@ class _JsonAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     return ResponseBody.fromString(
-      jsonEncode([]),
+      jsonEncode(options.path == '/api/downloads/summary'
+          ? {'complete': true, 'count': 7}
+          : []),
       200,
       headers: {
         'content-type': ['application/json'],
