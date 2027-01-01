@@ -162,7 +162,8 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(rc.ReleaseError):
                 ev.upload(21, 1, False)
             result = ev.upload(21, 1, False, recover_main=True)
-            self.assertEqual(result, dict(main, upload_start=START, upload_end=END))
+            self.assertEqual(result, dict(main, upload_start=ev.date(START).isoformat(),
+                                          upload_end=ev.date(END).isoformat()))
             self.ci.assert_called_once_with(main)
             self.ci.side_effect = rc.ReleaseError("not green")
             with self.assertRaises(rc.ReleaseError):
@@ -274,6 +275,15 @@ class Status(unittest.TestCase):
                     ev.main("status")
             observe.assert_not_called()
 
+    def test_partial_inventory_is_not_idle(self):
+        page = {"total_count": 2, "workflow_runs": [{"id": 21}]}
+        with (
+            patch.dict(os.environ, GITHUB_REPOSITORY=ev.REPO),
+            patch.object(rc, "pages", return_value=[page]),
+            self.assertRaises(rc.ReleaseError),
+        ):
+            ev.latest_submission()
+
 
 class Beta(unittest.TestCase):
     def setUp(self):
@@ -360,3 +370,31 @@ class Beta(unittest.TestCase):
                     recover_main=True,
                 )
         self.assertFalse(self.calls)
+
+    def test_manual_recovery_uses_only_the_original_producer_and_does_not_repeat_completion(self):
+        record = dict(self.record, channel="beta", ref=ev.MAIN)
+        with (
+            patch.dict(os.environ, GITHUB_REPOSITORY=ev.REPO, GITHUB_EVENT_NAME="workflow_dispatch",
+                       PRODUCER="21", ATTEMPT="1", GITHUB_RUN_ID="22", GITHUB_RUN_ATTEMPT="1",
+                       IOS_READY="true", ASC_KEY_ID="fixture", ASC_ISSUER_ID="fixture", ASC_KEY_B64="ZmFrZQ=="),
+            patch.object(rc, "api", return_value={"path": ".github/workflows/testflight.yml"}),
+            patch.object(ev, "trusted"),
+            patch.object(ev, "upload", return_value=record) as upload,
+            patch.object(ev, "named", side_effect=[[], [{"id": 1}]]),
+            patch.object(beta, "check_upload_history"),
+            patch.object(ev, "materialize", return_value={"version": record["version"]}) as materialize,
+            patch.object(beta.mobile_release_notes, "render", return_value="Verified notes"),
+            patch.object(beta.tf, "Client"),
+            patch.object(beta, "finish", return_value="b") as finish,
+            patch.object(ev, "save") as save,
+            patch.object(rc, "emit") as emit,
+        ):
+            beta.main()
+            upload.assert_called_once_with(21, 1, False, recover_main=True)
+            materialize.assert_called_once_with(record, retained_main=True)
+            self.assertTrue(finish.call_args.kwargs["recover_main"])
+            save.assert_called_once_with(dict(record, apple_build="b", beta_run=22, beta_attempt=1))
+            emit.assert_called_once_with({"completed": "true"})
+            with self.assertRaisesRegex(rc.ReleaseError, "Completion already recorded"):
+                beta.main()
+            finish.assert_called_once()

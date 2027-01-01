@@ -34,12 +34,17 @@ def date(text):
     return value
 
 
-def trusted():
+def protected_main():
     require(ENV["GITHUB_REPOSITORY"] == REPO and ENV["GITHUB_REF"] == MAIN
-            and ENV["GITHUB_REF_PROTECTED"] == "true" and ENV["IOS_READY"] == "true"
+            and ENV["GITHUB_REF_PROTECTED"] == "true"
             and rc.command("git", "rev-parse", "HEAD").decode().strip() == ENV["GITHUB_SHA"]
             and rc.api(rc.repo_path("branches/main"))["commit"]["sha"] == ENV["GITHUB_SHA"],
             "Use current protected main after credential cutover")
+
+
+def trusted():
+    require(ENV["IOS_READY"] == "true", "iOS publishing readiness is disabled")
+    protected_main()
 
 
 def source_check(source):
@@ -72,12 +77,26 @@ def verify_ci(source):
     require(proof == {"sha": source["sha"]}, "CI tested another checkout")
 
 
-def materialize(source, listing=False):
+def check_main_beta_source(record):
+    tip = ENV["GITHUB_SHA"]
+    require(rc.channel_for(MAIN, tip, rc.branch_state()) == "beta",
+            "Completion recovery requires current main and no release freeze")
+    # run_job already proved the producer SHA is on this checkout's first-parent history.
+    changed = rc.command("git", "log", "--first-parent", "--diff-merges=first-parent", "--no-renames",
+                         "--format=", "--name-only", "-z", f"{record['sha']}..{tip}")
+    require(all(path in (b"AGENTS.md", b"README.md")
+                or (path.startswith(b"docs/") and path.endswith(b".md"))
+                for path in changed.split(b"\0") if path),
+            "Since upload, main changed outside the permitted documentation paths")
+
+
+def materialize(source, listing=False, *, retained_main=False):
     """Read regular Git blobs only. No selected Fastfile, checkout, filters or symlinks."""
     sha = source["sha"]
     require(rc.SHA.fullmatch(sha))
-    rc.command("git", "fetch", "--no-tags", f"https://github.com/{REPO}.git", source["ref"])
-    require(rc.command("git", "rev-parse", "FETCH_HEAD").decode().strip() == sha)
+    if not retained_main:
+        rc.command("git", "fetch", "--no-tags", f"https://github.com/{REPO}.git", source["ref"])
+        require(rc.command("git", "rev-parse", "FETCH_HEAD").decode().strip() == sha)
     root = Path("frozen")
     paths = ["app/pubspec.yaml", FASTLANE + "what_to_test.txt", "server/internal/version/version.go",
              "app/lib/core/utils/version_compat.dart"]
@@ -146,7 +165,7 @@ def artifact(run, job, label, name, filename="release.json"):
         return json.loads(z.read(filename))
 
 
-def upload(rid, attempt, preview):
+def upload(rid, attempt, preview, *, recover_main=False):
     workflow = "mobile-preview" if preview else "testflight"
     run, job = run_job(rid, attempt, workflow, ["workflow_dispatch", "push"], "ios / deploy" if preview else "deploy")
     record = artifact(run, job, "Seal intent", f"ios-intent-{attempt}")
@@ -169,7 +188,12 @@ def upload(rid, attempt, preview):
         require(run["event"] == "workflow_dispatch" and record["ref"].startswith("refs/heads/release/"))
     else:
         require(record["channel"] == "beta" and record["ref"] == MAIN and record["sha"] == run["head_sha"])
-    source_check(record)
+    if recover_main and record["channel"] == "beta":
+        require(not preview and record["ci_head"] == record["sha"])
+        check_main_beta_source(record)
+        verify_ci(record)
+    else:
+        source_check(record)
     return dict(record, upload_start=start.isoformat(), upload_end=end.isoformat())
 
 
@@ -215,23 +239,43 @@ def observe(rid):
     return True
 
 
+def complete_rows(path, key):
+    pages = rc.pages(rc.repo_path(path))
+    rows = [item for page in pages for item in page[key]]
+    require(pages and all(page["total_count"] == len(rows) for page in pages)
+            and len({row["id"] for row in rows}) == len(rows), "Incomplete GitHub publishing inventory")
+    return rows
+
+
+def latest_submission():
+    runs = complete_rows(
+        "actions/workflows/appstore-release.yml/runs?branch=main&event=workflow_dispatch&per_page=100",
+        "workflow_runs",
+    )
+    for run in runs:
+        artifacts = complete_rows(f"actions/runs/{run['id']}/artifacts?per_page=100", "artifacts")
+        if any(a["name"].startswith("ios-submit-intent-") and not a["expired"] for a in artifacts):
+            return run["id"]
+    return None
+
+
 def main(action):
-    trusted()
     if action == "status":
-        if rid := ENV.get("SUBMISSION_RUN"):
-            require(observe(int(rid)))
-        else:
-            runs = rc.api(rc.repo_path("actions/workflows/appstore-release.yml/runs?branch=main&event=workflow_dispatch&per_page=30"))
-            for run in runs["workflow_runs"]:
-                if run["status"] == "completed" and any(a["name"].startswith("ios-submit-intent-") and not a["expired"]
-                        for a in rc.api(rc.repo_path(f"actions/runs/{run['id']}/artifacts"))["artifacts"]):
-                    require(observe(run["id"]))
-                    break
-            else:
-                print("No retained submission intent in the last 30 main dispatches")
+        if ENV["GITHUB_EVENT_NAME"] == "schedule":
+            protected_main()
+            rid = latest_submission()
+            if rid is None:
+                print("No retained submission intent")
                 return
+            trusted()
+        else:
+            trusted()
+            selected = ENV.get("SUBMISSION_RUN")
+            rid = int(selected) if selected else latest_submission()
+        require(rid is not None and observe(rid), "No verifiable submission intent")
         rc.emit({"observe": "true"})
         return
+    trusted()
     if action in ("intent", "listing"):
         source = json.loads(ENV["SOURCE_JSON"])
         source_check(source)

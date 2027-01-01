@@ -9,7 +9,6 @@ on:
       - "app/android/fastlane/metadata/**"
       - "app/ios/fastlane/metadata/**"
       - "app/ios/fastlane/screenshots/**"
-      - ".github/workflows/storelisting.yml"
   workflow_dispatch:
     inputs:
       ios_candidate:
@@ -103,7 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: appstore-publishing
     env:
-      IOS_READY: ${{ vars.IOS_PUBLISHING_READY }}
+      IOS_READY: ${{ vars.IOS_NONPRODUCTION_READY }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
