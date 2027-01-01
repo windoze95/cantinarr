@@ -767,7 +767,7 @@ func restrictedThreadConfig() map[string]any {
 		"features.multi_agent":                     false,
 		"features.multi_agent_v2":                  false,
 		"features.code_mode":                       false,
-		"features.code_mode_host":                  false,
+		"features." + codeModeHostFeature:          true,
 		"features.code_mode_only":                  false,
 		"features.hooks":                           false,
 		"features.artifact":                        false,

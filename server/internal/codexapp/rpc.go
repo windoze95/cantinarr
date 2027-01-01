@@ -298,6 +298,7 @@ func appServerArgs(base []string) []string {
 		// both command surfaces and keep the process-wide lockdown identical.
 		args = append(args, "-c", "features."+feature+"=false")
 	}
+	args = append(args, "-c", "features."+codeModeHostFeature+"=true")
 	// `--listen stdio://` is supported by both the standalone app-server and
 	// the `codex app-server` wrapper. The shorter `--stdio` alias has existed
 	// only on some wrappers and must not be used for the bundled standalone.
