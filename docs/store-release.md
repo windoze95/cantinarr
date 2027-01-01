@@ -718,6 +718,9 @@ checks the live predecessor first and then checks the new version before any fur
 If the new version's review details are missing or differ, the workflow stops after creation.
 Standalone listing sync does not require production readiness inputs. Both listing sync and
 production require App Store Connect to confirm the target has no phased release configured.
+When App Store Connect returns several historical live versions, both use the unique highest
+numeric version for the predecessor notes and creation checks. Invalid live version strings,
+a tie for the highest version, or a target that is not strictly newer stop before any write.
 Even an inactive phased release, a scheduled hold, or an unreadable rollout setting stops the
 workflow. The workflow leaves existing phases and holds in place. Ask the release owner to
 review the target in App Store Connect if a guard stops the run.
