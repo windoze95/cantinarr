@@ -72,6 +72,7 @@ class AppShell extends ConsumerStatefulWidget {
 
 class _AppShellState extends ConsumerState<AppShell>
     with TickerProviderStateMixin, WidgetsBindingObserver {
+  static const _compactSidebarWidth = 72.0;
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode();
@@ -1174,33 +1175,52 @@ class _AppShellState extends ConsumerState<AppShell>
       drawer: desktop ? null : _buildDrawer(context),
     );
 
-    final Widget shell;
-    if (desktop) {
-      shell = Row(
-        children: [
-          Container(
-            width: AppBreakpoints.sidebarWidth,
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [AppTheme.surfaceRaised, AppTheme.surface],
+    final compact = desktop && ref.watch(desktopSidebarCompactProvider);
+    final content = SettingsSaveFeedback(child: scaffold);
+    final shell = desktop
+        ? Row(children: [
+            AnimatedContainer(
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : AppTheme.motionMedium,
+              curve: Curves.easeOutCubic,
+              width:
+                  compact ? _compactSidebarWidth : AppBreakpoints.sidebarWidth,
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [AppTheme.surfaceRaised, AppTheme.surface],
+                ),
+                border: Border(
+                  right: BorderSide(color: AppTheme.border),
+                ),
               ),
-              border: Border(
-                right: BorderSide(color: AppTheme.border),
+              child: Material(
+                color: Colors.transparent,
+                child: LayoutBuilder(
+                  builder: (context, constraints) => Consumer(
+                    builder: (context, ref, _) => _buildDrawerContent(
+                      context,
+                      ref,
+                      isOverlay: false,
+                      // Keep icon controls usable at intermediate widths. The
+                      // full rows need their normal space for labels and chips.
+                      compact: compact ||
+                          constraints.maxWidth <
+                              AppBreakpoints.sidebarWidth - 1,
+                      toggle: () => ref
+                          .read(desktopSidebarCompactProvider.notifier)
+                          .setCompact(!compact),
+                      collapsed: compact,
+                    ),
+                  ),
+                ),
               ),
             ),
-            child: Material(
-              color: Colors.transparent,
-              child: _buildDrawerContent(context, isOverlay: false),
-            ),
-          ),
-          Expanded(child: SettingsSaveFeedback(child: scaffold)),
-        ],
-      );
-    } else {
-      shell = SettingsSaveFeedback(child: scaffold);
-    }
+            Expanded(child: content),
+          ])
+        : content;
 
     if (!android) return shell;
     // Register on the shell's route: this also tells Android ahead of the
@@ -1223,7 +1243,7 @@ class _AppShellState extends ConsumerState<AppShell>
   Widget _buildDrawer(BuildContext context) {
     return Drawer(
       backgroundColor: AppTheme.surface,
-      child: _buildDrawerContent(context, isOverlay: true),
+      child: _buildDrawerContent(context, ref, isOverlay: true),
     );
   }
 
@@ -1242,7 +1262,14 @@ class _AppShellState extends ConsumerState<AppShell>
     return 'Cantinarr';
   }
 
-  Widget _buildDrawerContent(BuildContext context, {required bool isOverlay}) {
+  Widget _buildDrawerContent(
+    BuildContext context,
+    WidgetRef ref, {
+    required bool isOverlay,
+    bool compact = false,
+    bool collapsed = false,
+    VoidCallback? toggle,
+  }) {
     final moduleState = ref.watch(moduleProvider);
     final instanceState = ref.watch(instanceProvider);
     final isAdmin = ref.watch(authProvider).valueOrNull?.user?.isAdmin ?? false;
@@ -1382,41 +1409,36 @@ class _AppShellState extends ConsumerState<AppShell>
           ? instanceState.activeDownloadInstanceId
           : activeInstance?.id;
 
+      final selector = selectorInstances.length > 1
+          ? _InstanceSelector(
+              compact: compact,
+              appName: localizeShellLabel(context, module.label),
+              instances: selectorInstances,
+              activeInstanceId: activeInstanceId,
+              aggregateOption: isDownloads
+                  ? (id: allDownloadInstancesId, label: context.l10n.shellAll)
+                  : null,
+              onSelected: (instanceId) {
+                if (isOverlay) Navigator.pop(context);
+                _navigateToModule(context, module, instanceId: instanceId);
+                ref.read(moduleProvider.notifier).setActiveModule(module.type);
+              },
+            )
+          : null;
       final item = _DrawerItem(
         icon: module.icon,
         title: localizeShellLabel(context, module.label),
         semanticsIdentifier: 'nav-module-${module.type.name}',
         selected: isActive,
+        compact: compact,
+        compactSelector: compact ? selector : null,
+        compactBadge:
+            compact && hasDownloadBadge ? const DownloadsMenuBadge() : null,
         trailingFlex: hasDownloadBadge && selectorInstances.length > 1 ? 3 : 2,
-        trailing: hasDownloadBadge || selectorInstances.length > 1
+        trailing: !compact && (hasDownloadBadge || selector != null)
             ? Row(mainAxisSize: MainAxisSize.min, children: [
                 if (hasDownloadBadge) const DownloadsMenuBadge(),
-                if (selectorInstances.length > 1)
-                  Flexible(
-                      child: _InstanceSelector(
-                    appName: localizeShellLabel(context, module.label),
-                    instances: selectorInstances,
-                    activeInstanceId: activeInstanceId,
-                    aggregateOption: isDownloads
-                        ? (
-                            id: allDownloadInstancesId,
-                            label: context.l10n.shellAll
-                          )
-                        : null,
-                    onSelected: (instanceId) {
-                      if (isOverlay) Navigator.pop(context);
-                      _navigateToModule(
-                        context,
-                        module,
-                        instanceId: instanceId,
-                      );
-                      if (module.type != ModuleType.assistant) {
-                        ref
-                            .read(moduleProvider.notifier)
-                            .setActiveModule(module.type);
-                      }
-                    },
-                  )),
+                if (selector != null) Flexible(child: selector),
               ])
             : null,
         onTap: () {
@@ -1453,6 +1475,7 @@ class _AppShellState extends ConsumerState<AppShell>
           for (final page in pages)
             _DrawerSubItem(
               page: page,
+              compact: compact,
               selected: widget.currentPath == page.route,
               onTap: () => context.go(page.route),
             ),
@@ -1463,41 +1486,10 @@ class _AppShellState extends ConsumerState<AppShell>
     return SafeArea(
       child: Column(
         children: [
-          // Header
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(18, 20, 18, 18),
-            child: Row(
-              children: [
-                Image.asset('assets/logo.png', width: 50, height: 50),
-                const SizedBox(width: 13),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Image.asset(
-                        'assets/wordmark.png',
-                        height: 30,
-                        fit: BoxFit.contain,
-                        alignment: Alignment.centerLeft,
-                        semanticLabel: 'Cantinarr',
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        context.l10n.shellPirateGreeting,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: AppTheme.textMuted,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+          _DrawerHeader(
+            compact: compact,
+            collapsed: collapsed,
+            onTap: toggle,
           ),
           const Divider(color: AppTheme.border),
 
@@ -1513,7 +1505,8 @@ class _AppShellState extends ConsumerState<AppShell>
           // that is supposed to show them.
           Expanded(
             child: ListView(
-              padding: const EdgeInsets.fromLTRB(10, 8, 10, 12),
+              padding: EdgeInsets.fromLTRB(
+                  compact ? 4 : 10, 8, compact ? 4 : 10, 12),
               children: [
                 // Admin action queues, behind one row carrying their running
                 // total — the first thing an admin sees, without the queues
@@ -1524,24 +1517,28 @@ class _AppShellState extends ConsumerState<AppShell>
                     icon: Icons.notifications_active_outlined,
                     title: context.l10n.shellNeedsAttention,
                     semanticsIdentifier: 'nav-action-needs-attention',
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (attentionTotal > 0) ...[
-                          _CountPill(count: attentionTotal),
-                          const SizedBox(width: 6),
-                        ],
-                        AnimatedRotation(
-                          turns: _attentionExpanded ? 0.5 : 0,
-                          duration: AppTheme.motionFast,
-                          child: const Icon(
-                            Icons.expand_more,
-                            size: 20,
-                            color: AppTheme.textMuted,
+                    compact: compact,
+                    badgeCount: compact ? attentionTotal : 0,
+                    trailing: compact
+                        ? null
+                        : Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (attentionTotal > 0) ...[
+                                _CountPill(count: attentionTotal),
+                                const SizedBox(width: 6),
+                              ],
+                              AnimatedRotation(
+                                turns: _attentionExpanded ? 0.5 : 0,
+                                duration: AppTheme.motionFast,
+                                child: const Icon(
+                                  Icons.expand_more,
+                                  size: 20,
+                                  color: AppTheme.textMuted,
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                      ],
-                    ),
                     onTap: () => setState(
                       () => _attentionExpanded = !_attentionExpanded,
                     ),
@@ -1556,9 +1553,11 @@ class _AppShellState extends ConsumerState<AppShell>
                             children: [
                               for (final entry in attentionEntries)
                                 Padding(
-                                  padding: const EdgeInsets.only(left: 12),
+                                  padding: EdgeInsetsDirectional.only(
+                                      start: compact ? 8 : 12),
                                   child: _DrawerItem(
                                     icon: entry.icon,
+                                    compact: compact,
                                     title: entry.title,
                                     semanticsIdentifier:
                                         entry.semanticsIdentifier,
@@ -1587,6 +1586,7 @@ class _AppShellState extends ConsumerState<AppShell>
           if (assistantModule != null)
             _DrawerItem(
               icon: assistantModule.icon,
+              compact: compact,
               title: localizeShellLabel(context, assistantModule.label),
               semanticsIdentifier: 'nav-action-ai-assistant',
               onTap: () {
@@ -1597,6 +1597,7 @@ class _AppShellState extends ConsumerState<AppShell>
           if (mediaAccessGuideVisible)
             _DrawerItem(
               icon: Icons.live_tv_outlined,
+              compact: compact,
               title: localizeShellLabel(
                   context, mediaServerGuideTitle(mediaAccessGuideTypes)),
               semanticsIdentifier: 'nav-action-media-servers',
@@ -1607,6 +1608,7 @@ class _AppShellState extends ConsumerState<AppShell>
             ),
           _DrawerItem(
             icon: Icons.settings,
+            compact: compact,
             title: context.l10n.shellSettings,
             semanticsIdentifier: 'nav-action-settings',
             onTap: () {
@@ -1745,6 +1747,114 @@ class _AppShellState extends ConsumerState<AppShell>
   }
 }
 
+class _DrawerHeader extends StatefulWidget {
+  const _DrawerHeader({
+    required this.compact,
+    required this.collapsed,
+    this.onTap,
+  });
+
+  final bool compact;
+  final bool collapsed;
+  final VoidCallback? onTap;
+
+  @override
+  State<_DrawerHeader> createState() => _DrawerHeaderState();
+}
+
+class _DrawerHeaderState extends State<_DrawerHeader> {
+  final _tooltip = GlobalKey<TooltipState>();
+
+  @override
+  Widget build(BuildContext context) {
+    final toggle = widget.onTap;
+    final compact = widget.compact;
+    final brand = SizedBox(
+      width: double.infinity,
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: compact ? 4 : 18)
+            .copyWith(top: 20, bottom: 18),
+        child: Row(
+          mainAxisAlignment:
+              compact ? MainAxisAlignment.center : MainAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: compact ? 38 : 50,
+              height: 50,
+              child: Image.asset('assets/logo.png'),
+            ),
+            if (!compact) ...[
+              const SizedBox(width: 13),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Image.asset(
+                      'assets/wordmark.png',
+                      height: 30,
+                      fit: BoxFit.contain,
+                      alignment: Alignment.centerLeft,
+                      semanticLabel: 'Cantinarr',
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      context.l10n.shellPirateGreeting,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: AppTheme.textMuted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            if (toggle != null)
+              RotatedBox(
+                quarterTurns: widget.collapsed ? 2 : 0,
+                child: const Icon(Icons.chevron_left,
+                    size: 16, color: AppTheme.textMuted),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (toggle == null) return brand;
+
+    final label = widget.collapsed
+        ? context.l10n.shellExpandSidebar
+        : context.l10n.shellCollapseSidebar;
+    return Semantics(
+      label: label,
+      button: true,
+      expanded: !widget.collapsed,
+      identifier: 'nav-toggle-sidebar',
+      child: Tooltip(
+        key: _tooltip,
+        message: label,
+        excludeFromSemantics: true,
+        // Resizing the sidebar is part of the current workspace; it should
+        // not dismiss the focused search or form field as an outside tap.
+        child: TextFieldTapRegion(
+          child: InkWell(
+            onTap: toggle,
+            onFocusChange: (focused) {
+              if (focused) {
+                _tooltip.currentState?.ensureTooltipVisible();
+              } else {
+                Tooltip.dismissAllToolTips();
+              }
+            },
+            child: ExcludeSemantics(child: brand),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _DrawerItem extends StatelessWidget {
   final IconData icon;
   final String title;
@@ -1753,6 +1863,9 @@ class _DrawerItem extends StatelessWidget {
   final VoidCallback onTap;
   final Widget? trailing;
   final int trailingFlex;
+  final bool compact;
+  final Widget? compactBadge;
+  final Widget? compactSelector;
 
   /// When > 0, renders a trailing count pill (e.g. the pending-approvals count).
   final int badgeCount;
@@ -1766,13 +1879,33 @@ class _DrawerItem extends StatelessWidget {
     this.trailing,
     this.trailingFlex = 2,
     this.badgeCount = 0,
+    this.compact = false,
+    this.compactBadge,
+    this.compactSelector,
   });
 
   @override
   Widget build(BuildContext context) {
     final trailingWidget =
         badgeCount > 0 ? _CountPill(count: badgeCount) : trailing;
-    return Padding(
+    final leading = AnimatedContainer(
+      duration: AppTheme.motionFast,
+      width: 34,
+      height: 34,
+      decoration: BoxDecoration(
+        color: selected
+            ? AppTheme.accent.withValues(alpha: 0.14)
+            : AppTheme.surfaceVariant.withValues(alpha: 0.7),
+        borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
+      ),
+      child: Icon(
+        icon,
+        size: 20,
+        color: selected ? AppTheme.accent : AppTheme.textSecondary,
+      ),
+    );
+    final badge = compactBadge ?? trailingWidget;
+    final item = Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: AnimatedContainer(
         duration: AppTheme.motionMedium,
@@ -1806,22 +1939,8 @@ class _DrawerItem extends StatelessWidget {
           child: Material(
             type: MaterialType.transparency,
             child: ListTile(
-              leading: AnimatedContainer(
-                duration: AppTheme.motionFast,
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: selected
-                      ? AppTheme.accent.withValues(alpha: 0.14)
-                      : AppTheme.surfaceVariant.withValues(alpha: 0.7),
-                  borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
-                ),
-                child: Icon(
-                  icon,
-                  size: 20,
-                  color: selected ? AppTheme.accent : AppTheme.textSecondary,
-                ),
-              ),
+              contentPadding: compact ? EdgeInsets.zero : null,
+              leading: compact ? null : leading,
               // The trailing widget rides inside the title row rather than in
               // ListTile's own trailing slot. ListTile measures trailing first
               // and hands the title whatever is left, so a 128px instance chip
@@ -1831,37 +1950,61 @@ class _DrawerItem extends StatelessWidget {
               // label that can carry a chip, and makes the user-supplied
               // instance name the side that ellipsizes. Both children are
               // flexible, so no width can overflow this row.
-              title: Row(
-                children: [
-                  Flexible(
-                    flex: 3,
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      softWrap: false,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: selected
-                            ? AppTheme.textPrimary
-                            : AppTheme.textSecondary,
-                        fontWeight:
-                            selected ? FontWeight.w700 : FontWeight.w500,
-                        letterSpacing: selected ? 0.05 : 0,
+              title: compact
+                  ? Tooltip(
+                      message: title,
+                      child: SizedBox(
+                        height: 48,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            leading,
+                            if (badge != null)
+                              PositionedDirectional(
+                                top: 0,
+                                end: 0,
+                                width: 30,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: AlignmentDirectional.centerEnd,
+                                  child: badge,
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
+                    )
+                  : Row(
+                      children: [
+                        Flexible(
+                          flex: 3,
+                          child: Text(
+                            title,
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: selected
+                                  ? AppTheme.textPrimary
+                                  : AppTheme.textSecondary,
+                              fontWeight:
+                                  selected ? FontWeight.w700 : FontWeight.w500,
+                              letterSpacing: selected ? 0.05 : 0,
+                            ),
+                          ),
+                        ),
+                        if (trailingWidget != null) ...[
+                          const SizedBox(width: 8),
+                          Expanded(
+                            flex: trailingFlex,
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: trailingWidget,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
-                  ),
-                  if (trailingWidget != null) ...[
-                    const SizedBox(width: 8),
-                    Expanded(
-                      flex: trailingFlex,
-                      child: Align(
-                        alignment: Alignment.centerRight,
-                        child: trailingWidget,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
               selected: selected,
               selectedTileColor: Colors.transparent,
               shape: RoundedRectangleBorder(
@@ -1872,6 +2015,14 @@ class _DrawerItem extends StatelessWidget {
           ),
         ),
       ),
+    );
+    if (compactSelector == null) return item;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Flexible(child: SizedBox(width: 37, child: item)),
+        SizedBox(width: 26, height: 48, child: compactSelector),
+      ],
     );
   }
 }
@@ -1913,18 +2064,27 @@ class _AttentionEntry {
 class _DrawerSubItem extends StatelessWidget {
   final ModulePage page;
   final bool selected;
+  final bool compact;
   final VoidCallback onTap;
 
   const _DrawerSubItem({
     required this.page,
     required this.selected,
+    required this.compact,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
+    final label = localizeShellLabel(context, page.label);
+    final icon = Icon(
+      selected ? page.activeIcon : page.icon,
+      size: 18,
+      color: selected ? AppTheme.signal : AppTheme.textMuted,
+    );
     return Padding(
-      padding: const EdgeInsets.only(left: 20, top: 1, bottom: 1),
+      padding: EdgeInsetsDirectional.only(
+          start: compact ? 8 : 20, top: 1, bottom: 1),
       child: Semantics(
         identifier: 'nav-page-${page.route.substring(1).replaceAll('/', '-')}',
         label: e2eWebSemanticsEnabled ? 'Navigate to ${page.route}' : null,
@@ -1940,22 +2100,24 @@ class _DrawerSubItem extends StatelessWidget {
           type: MaterialType.transparency,
           child: ListTile(
             dense: true,
-            contentPadding: const EdgeInsets.only(left: 13, right: 12),
+            contentPadding: compact
+                ? EdgeInsets.zero
+                : const EdgeInsets.only(left: 13, right: 12),
             minLeadingWidth: 0,
             horizontalTitleGap: 11,
-            leading: Icon(
-              selected ? page.activeIcon : page.icon,
-              size: 18,
-              color: selected ? AppTheme.signal : AppTheme.textMuted,
-            ),
-            title: Text(
-              localizeShellLabel(context, page.label),
-              style: TextStyle(
-                fontSize: 13,
-                color: selected ? AppTheme.textPrimary : AppTheme.textSecondary,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-              ),
-            ),
+            leading: compact ? null : icon,
+            title: compact
+                ? Tooltip(message: label, child: Center(child: icon))
+                : Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: selected
+                          ? AppTheme.textPrimary
+                          : AppTheme.textSecondary,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
             selected: selected,
             selectedTileColor: AppTheme.signal.withValues(alpha: 0.075),
             shape: RoundedRectangleBorder(
@@ -1974,6 +2136,7 @@ class _InstanceSelector extends StatelessWidget {
   final List<ServiceInstance> instances;
   final String? activeInstanceId;
   final ValueChanged<String> onSelected;
+  final bool compact;
 
   /// Optional aggregate entry (the downloads "All" view) listed above the
   /// instances; selecting it reports its id through [onSelected].
@@ -1985,6 +2148,7 @@ class _InstanceSelector extends StatelessWidget {
     required this.activeInstanceId,
     required this.onSelected,
     this.aggregateOption,
+    this.compact = false,
   });
 
   @override
@@ -2001,8 +2165,9 @@ class _InstanceSelector extends StatelessWidget {
     );
     final activeName = aggregateActive ? aggregate.label : activeInstance.name;
 
+    final label = context.l10n.shellChooseInstance(appName);
     return PopupMenuButton<String>(
-      tooltip: context.l10n.shellChooseInstance(appName),
+      tooltip: compact ? '$label: $activeName' : label,
       color: AppTheme.surface,
       onSelected: onSelected,
       itemBuilder: (context) => [
@@ -2047,39 +2212,42 @@ class _InstanceSelector extends StatelessWidget {
             ),
           ),
       ],
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 128),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-          decoration: BoxDecoration(
-            color: AppTheme.surfaceVariant.withValues(alpha: 0.8),
-            border: Border.all(color: AppTheme.borderStrong),
-            borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                child: Text(
-                  activeName,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: AppTheme.textSecondary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
+      child: compact
+          ? const Icon(Icons.arrow_drop_down,
+              color: AppTheme.textSecondary, size: 20)
+          : ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 128),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceVariant.withValues(alpha: 0.8),
+                  border: Border.all(color: AppTheme.borderStrong),
+                  borderRadius: BorderRadius.circular(AppTheme.radiusMedium),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        activeName,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: AppTheme.textSecondary,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    const Icon(
+                      Icons.arrow_drop_down,
+                      color: AppTheme.textSecondary,
+                      size: 18,
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: 4),
-              const Icon(
-                Icons.arrow_drop_down,
-                color: AppTheme.textSecondary,
-                size: 18,
-              ),
-            ],
-          ),
-        ),
-      ),
+            ),
     );
   }
 }

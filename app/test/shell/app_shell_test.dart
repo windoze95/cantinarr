@@ -1095,35 +1095,61 @@ void main() {
   }
 
   for (final width in [390.0, 1400.0]) {
-    testWidgets('Downloads count and client selector remain usable at $width px', (tester) async {
+    testWidgets(
+        'Downloads count and client selector remain usable at $width px',
+        (tester) async {
       tester.view.physicalSize = Size(width, 900);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       final container = ProviderContainer(overrides: [
         authProvider.overrideWith(() => _FakeAuthNotifier(const AuthState(
-          connection: BackendConnection(serverUrl: 'http://localhost',
-            accessToken: 'access', refreshToken: 'refresh', downloadsActivity: true,
-            instances: [
-              ServiceInstance(id: 'sab', serviceType: 'sabnzbd', name: 'Primary download client', isDefault: true),
-              ServiceInstance(id: 'nzb', serviceType: 'nzbget', name: 'Second client'),
-            ]),
-          user: UserProfile(id: 1, username: 'admin', role: 'admin'),
-        ))),
+              connection: BackendConnection(
+                  serverUrl: 'http://localhost',
+                  accessToken: 'access',
+                  refreshToken: 'refresh',
+                  downloadsActivity: true,
+                  instances: [
+                    ServiceInstance(
+                        id: 'sab',
+                        serviceType: 'sabnzbd',
+                        name: 'Primary download client',
+                        isDefault: true),
+                    ServiceInstance(
+                        id: 'nzb',
+                        serviceType: 'nzbget',
+                        name: 'Second client'),
+                  ]),
+              user: UserProfile(id: 1, username: 'admin', role: 'admin'),
+            ))),
         backendClientProvider.overrideWithValue(_fakeDio()),
         realtimeEventsProvider.overrideWithValue(const Stream<WsEvent>.empty()),
-        downloadsSummaryProvider.overrideWith((_) => AsyncData(DownloadsActivity.fromJson({
-          'count': 123, 'complete': true, 'scope': 'all', 'user_scope': 'all',
-        }))),
+        downloadsSummaryProvider
+            .overrideWith((_) => AsyncData(DownloadsActivity.fromJson({
+                  'count': 123,
+                  'complete': true,
+                  'scope': 'all',
+                  'user_scope': 'all',
+                }))),
       ]);
       addTearDown(container.dispose);
       final router = GoRouter(initialLocation: '/dashboard/movies', routes: [
-        ShellRoute(builder: (context, state, child) => AppShell(currentPath: state.uri.path, child: child), routes: [
-          GoRoute(path: '/dashboard/movies', builder: (_, __) => const Scaffold(body: Text('Dashboard home'))),
-          GoRoute(path: '/downloads/queue', builder: (_, __) => const Scaffold(body: Text('Downloads queue'))),
-        ]),
+        ShellRoute(
+            builder: (context, state, child) =>
+                AppShell(currentPath: state.uri.path, child: child),
+            routes: [
+              GoRoute(
+                  path: '/dashboard/movies',
+                  builder: (_, __) =>
+                      const Scaffold(body: Text('Dashboard home'))),
+              GoRoute(
+                  path: '/downloads/queue',
+                  builder: (_, __) =>
+                      const Scaffold(body: Text('Downloads queue'))),
+            ]),
       ]);
       addTearDown(router.dispose);
-      await tester.pumpWidget(UncontrolledProviderScope(container: container,
+      await tester.pumpWidget(UncontrolledProviderScope(
+          container: container,
           child: MaterialApp.router(routerConfig: router)));
       await tester.pumpAndSettle();
       if (width < 900) {
@@ -1138,8 +1164,37 @@ void main() {
       await tester.tap(find.text('Second client'));
       await tester.pumpAndSettle();
       expect(container.read(instanceProvider).activeDownloadInstanceId, 'nzb');
-      expect(router.routeInformationProvider.value.uri.path, '/downloads/queue');
+      expect(
+          router.routeInformationProvider.value.uri.path, '/downloads/queue');
       expect(tester.takeException(), isNull);
+      if (width >= 900) {
+        tester.view.physicalSize = const Size(900, 900);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Collapse sidebar'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        expect(tester.takeException(), isNull);
+        await tester.pumpAndSettle();
+        expect(find.text('99+'), findsOneWidget);
+        expect(
+            container.read(instanceProvider).activeDownloadInstanceId, 'nzb');
+        expect(
+            router.routeInformationProvider.value.uri.path, '/downloads/queue');
+        await tester.tap(
+          find.byTooltip('Choose Downloads instance: Second client'),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('All'));
+        await tester.pumpAndSettle();
+        expect(container.read(instanceProvider).activeDownloadInstanceId,
+            allDownloadInstancesId);
+        expect(
+            find.byTooltip('Choose Downloads instance: All'), findsOneWidget);
+        await tester.tap(find.byTooltip('Expand sidebar'));
+        await tester.pumpAndSettle();
+        expect(find.text('All'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
     });
   }
 
@@ -1491,35 +1546,62 @@ void main() {
         reason: 'navigation closes the mobile drawer and resets its group');
   });
 
-  testWidgets('the collapsed row totals the queues it hides', (tester) async {
-    await _pumpAdminDrawer(
-      tester,
-      requests: const [
-        {'id': 1, 'title': 'One'},
-        {'id': 2, 'title': 'Two'},
-      ],
-      issues: const [
-        {
-          'id': 1,
-          'status': 'open',
-          'media_type': 'movie',
-          'tmdb_id': 1,
-          'title': 'Broken movie',
-        },
-      ],
-    );
+  for (final compact in [false, true]) {
+    testWidgets(
+        'Needs attention totals and opens its queues (compact: $compact)',
+        (tester) async {
+      await _pumpAdminDrawer(
+        tester,
+        desktop: compact,
+        requests: const [
+          {'id': 1, 'title': 'One'},
+          {'id': 2, 'title': 'Two'},
+        ],
+        issues: const [
+          {
+            'id': 1,
+            'status': 'open',
+            'media_type': 'movie',
+            'tmdb_id': 1,
+            'title': 'Broken movie',
+          },
+        ],
+      );
 
-    expect(find.text('3'), findsOneWidget);
+      if (compact) {
+        await tester.tap(find.byTooltip('Collapse sidebar'));
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('3'), findsOneWidget);
 
-    await tester.tap(find.text('Needs attention'));
-    await tester.pumpAndSettle();
+      await tester.tap(compact
+          ? find.byTooltip('Needs attention')
+          : find.text('Needs attention'));
+      await tester.pumpAndSettle();
 
-    // Still one 3 (the collapsed row keeps its total), now beside the two
-    // counts that add up to it.
-    expect(find.text('3'), findsOneWidget);
-    expect(find.text('2'), findsOneWidget);
-    expect(find.text('1'), findsOneWidget);
-  });
+      expect(find.text('3'), findsOneWidget);
+      expect(find.text('2'), findsOneWidget);
+      expect(find.text('1'), findsOneWidget);
+      if (compact) {
+        final approvals = find.ancestor(
+          of: find.byTooltip('Approvals'),
+          matching: find.byType(ListTile),
+        );
+        await tester.tap(approvals);
+        await tester.pumpAndSettle();
+        expect(find.text('/approvals'), findsOneWidget);
+        expect(tester.widget<ListTile>(approvals).selected, isTrue);
+        await tester.tap(find.byTooltip('Expand sidebar'));
+        await tester.pumpAndSettle();
+        expect(
+            tester
+                .widget<ListTile>(find.widgetWithText(ListTile, 'Approvals'))
+                .selected,
+            isTrue);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets(
       'attention entries and the empty section hide by default after loading',
