@@ -1010,6 +1010,25 @@ The hub rechecks each socket's current device and role before delivery, and curr
 
 ## Architecture
 
+### Title access boundaries
+
+`internal/contentpolicy` owns the kids-account policy, TMDB rating lookups, and decisions (`Allows` for TMDB candidates, `AllowsArrRecord` for Radarr/Sonarr records). Apply the caller's policy after shared reads; do not put filtered results in shared caches. Policy or rating read failures fail closed, as described under [Discover & media](#discover--media-user). New title-bearing surfaces reuse one of the boundaries below or add their own enforcement and update this inventory.
+
+| Surface | Enforcement boundary |
+|---|---|
+| Discover feeds, search, details, people, genres and Trakt | `discover.serveTMDB`, `featured` and `cachedTrakt` filter results; `buildDiscoverQuery` also pushes supported limits upstream. |
+| External tool discovery and assistant context | `mcp.ExecuteTool` for every discover tool; `ai.dynamicContext` for the policy context. |
+| Requests, status and personal history | `request.CreateMediaRequest`, `GetUserStatus` and `GetRequests`; video inventory uses these existing request/title boundaries. |
+| Radarr/Sonarr data | `proxy.InstanceProxy` checks native reads. |
+| Playback and handoff | `mediaaccess.Handler.Watch` checks movie/TV links. `appletv.Handler` allows only adults and requires a live session, TV grant and a canonical `mediaaccess.Handler.AuthorizeAppleTVTitle` check before dispatch. `mediaaccess.Handler.Listen` verifies the granted Chaptarr audio identity and live Audiobookshelf library, tag and content access. |
+| Download activity | `downloads.ActivityService` covers content groups, children, artwork and counts, with final grant and policy rechecks after shared reads. |
+| Notifications | `push.notifyNewContent` uses the requester-only `request.RequestedContentRecipients` boundary and delivery rechecks. `discordnotify.prepareMessage` calls `request.Service.DiscordAuthorize` after shared availability reads to check current roles, exact library grants, and movie/TV policy. Decision and availability posts to Discord, Telegram and webhook channels use the same authorization and are dropped if no requester remains eligible. |
+| Localized overlays | `request.Handler.GetPresentations` (`/api/metadata/presentation`) authorizes the exact catalog or native library identity before enrichment and rechecks grants and policy after shared localized reads. Translation failure can retain authorized source text; access or policy failure cannot. |
+| Native TV library detail | `request.TVLibraryDetail` rechecks the grant after provider reads. A kids account needs a permitted and identifiable source for every season before the combined parent can be returned. |
+| Admin-only title reads | `request.Handler.ListHistory` (`/api/admin/requests/history`) requires `requests:manage` and a current admin role. `internal/seerrcompat` (`/api/v1`) accepts only the issued `X-Api-Key` and acts as its issuing admin. It has no kids-account path; any future per-user mode needs content policy enforcement. |
+
+Books and music use grants rather than ratings. Native Chaptarr browsing and requests authorize the current instance. `bookdiscovery.TrendingHandler` authorizes before the shared per-instance cache and again before responding. Upstream reads use only that instance's selected Hardcover API-token or OAuth connection. OAuth credentials are encrypted separately from instance links, refreshes serialize per shared connection, and instance revision changes invalidate cached and in-flight results. `musicdiscovery.Handler.authorizeMetadata` protects feeds, genres, album metadata and artwork both before the shared cache and before the response.
+
 ### TV identity and season corrections
 
 One server resolver owns TV requests, approvals, retries, live status, history and sibling-library badges. Precedence is local admin correction or pause → reviewed bundled correction → verified TMDB/Trakt bridge (30-day SQLite cache) → strict title fallback. Title fallback requires exactly one canonical/original-title match with known premiere years within one year; search position or year alone never identifies a show. Provider failures remain unknown, not permission to guess. Client TVDB IDs are hints only. The additive migration clears the old unverified bridge cache once; ordinary expiry continues afterward.
