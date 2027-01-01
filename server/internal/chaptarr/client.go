@@ -1347,16 +1347,17 @@ func (c *Client) HasBookQueueEntry(bookID int) (bool, error) {
 		return false, fmt.Errorf("book queue snapshot incomplete")
 	}
 	seen := map[int]bool{}
+	found := false
 	for _, item := range *resp.Records {
 		if item.ID <= 0 || item.BookID <= 0 || seen[item.ID] {
 			return false, fmt.Errorf("book queue identity unresolved")
 		}
 		seen[item.ID] = true
 		if item.BookID == bookID {
-			return true, nil
+			found = true
 		}
 	}
-	return false, nil
+	return found, nil
 }
 
 // RemoveQueueItem removes an item from the download queue. removeFromClient

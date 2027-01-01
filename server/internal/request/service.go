@@ -578,6 +578,7 @@ type CreateRequest struct {
 	// requests cannot bypass season-choice policy or supply native IDs.
 	tvLibraryScope *tvLibraryScope
 	quotaFree      map[string]string
+	quotaBookFirst map[string]bool
 	quotaKey       string
 	previewOnly    bool
 	quotaPreview   *requestquota.Preview
@@ -986,6 +987,7 @@ type resolvedRequest struct {
 	seasonNumbers []int
 
 	// Only a durable, authorized dispatch may start a missing monitored book.
+	priorMonitoredBookSearch  func(foreignID string, bookID int) (string, error)
 	beforeMonitoredBookSearch func(bookID int) (bool, error)
 	afterMonitoredBookSearch  func(bookID int) error
 }
@@ -1193,6 +1195,7 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 		return nil, errors.New("request_mode applies only to movies and TV")
 	}
 	req.quotaFree, req.quotaKey, req.quotaPreview = nil, "", nil
+	req.quotaBookFirst = nil
 	var authErr error
 	req.authority, authErr = requestAuthority(s.db, userID)
 	if authErr != nil {
@@ -1573,6 +1576,7 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 		return "", "", fmt.Errorf("chaptarr is not configured for you")
 	}
 
+	searchClient := client
 	client = client.WithMutationGuard(func() error {
 		_, _, err := s.resolveChaptarr(actorID, instanceID)
 		if err == nil && r.beforeMutation != nil {
@@ -1588,6 +1592,15 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 	books, libraryErr := client.GetAllBooks()
 	if libraryErr != nil {
 		return "", "", fmt.Errorf("check existing book state: %w", libraryErr)
+	}
+	if r.priorMonitoredBookSearch != nil {
+		phase, err := r.priorMonitoredBookSearch(r.foreignID, 0)
+		if err != nil {
+			return "", "", err
+		}
+		if phase == "claimed" {
+			return "", "", errBookFirstSearchUncertain
+		}
 	}
 	title, existing, unresolved := recordsForForeignID(books, r.foreignID)
 	title = strings.TrimSpace(title)
@@ -1633,6 +1646,15 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 	for _, mediaType := range chaptarrRequestFormats(r.bookFormat) {
 		records := existing[mediaType]
 		if len(records) == 0 {
+			if r.priorMonitoredBookSearch != nil {
+				phase, err := r.priorMonitoredBookSearch(attachID, 0)
+				if err != nil {
+					return "", "", err
+				}
+				if phase != "" {
+					return "", "", errBookFirstSearchUncertain
+				}
+			}
 			missing = append(missing, mediaType)
 			continue
 		}
@@ -1652,6 +1674,17 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 				best = rec
 			}
 		}
+		if r.priorMonitoredBookSearch != nil {
+			for _, rec := range records {
+				phase, err := r.priorMonitoredBookSearch(attachID, rec.ID)
+				if err != nil {
+					return "", "", err
+				}
+				if phase == "claimed" || (phase == "accepted" && !available && !monitored) {
+					return "", "", errBookFirstSearchUncertain
+				}
+			}
+		}
 		switch {
 		case available:
 			r.bookFormats[mediaType] = StatusAvailable
@@ -1666,14 +1699,28 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 					return "", "", err
 				}
 				if !queued {
-					claimed, err := r.beforeMonitoredBookSearch(best.ID)
-					if err != nil {
+					claimed := false
+					guarded := searchClient.WithMutationGuard(func() error {
+						if _, _, err := s.resolveChaptarr(actorID, instanceID); err != nil {
+							return err
+						}
+						var err error
+						claimed, err = r.beforeMonitoredBookSearch(best.ID)
+						if err != nil {
+							return err
+						}
+						if !claimed {
+							return errBookFirstSearchAccepted
+						}
+						return nil
+					})
+					if err := guarded.TriggerBookSearch([]int{best.ID}); err != nil && !errors.Is(err, errBookFirstSearchAccepted) {
+						if claimed {
+							return "", "", errBookFirstSearchUncertain
+						}
 						return "", "", err
 					}
 					if claimed {
-						if err := client.TriggerBookSearch([]int{best.ID}); err != nil {
-							return "", "", errBookFirstSearchUncertain
-						}
 						if err := r.afterMonitoredBookSearch(best.ID); err != nil {
 							return "", "", errBookFirstSearchUncertain
 						}

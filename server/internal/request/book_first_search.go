@@ -30,7 +30,7 @@ func bookFirstSearchEligible(books []chaptarr.Book, book chaptarr.Book) bool {
 	} // prior timestamp or malformed/unknown evidence
 	for _, candidate := range books {
 		var ts *time.Time
-		if len(candidate.LastSearchTime) > 0 && json.Unmarshal(candidate.LastSearchTime, &ts) == nil {
+		if len(candidate.LastSearchTime) > 0 && json.Unmarshal(candidate.LastSearchTime, &ts) == nil && ts != nil {
 			return true
 		}
 	}
@@ -45,6 +45,13 @@ func (s *Service) claimMonitoredBookSearch(ctx context.Context, id int64, format
 		return false, errBookFirstSearchUncertain
 	}
 	err := s.startDeliveryChecked(ctx, id, format, token, func(tx *sql.Tx) error {
+		var allowed bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_log r JOIN users u ON u.id=r.user_id JOIN service_instances i ON i.id=r.instance_id AND i.service_type='chaptarr' WHERE r.id=? AND i.id=? AND (u.role='admin' OR EXISTS(SELECT 1 FROM user_instance_grants g WHERE g.user_id=u.id AND g.instance_id=i.id)))`, id, instanceID).Scan(&allowed); err != nil {
+			return err
+		}
+		if !allowed {
+			return ErrChaptarrInstanceForbidden
+		}
 		var phase string
 		err := tx.QueryRow(`SELECT d.book_search_phase FROM request_dispatch d JOIN request_log r ON r.id=d.request_id
             WHERE r.media_type='book' AND r.instance_id=? AND d.format=? AND d.book_record_id=? AND d.book_search_phase!=''
@@ -90,4 +97,17 @@ func (s *Service) acceptMonitoredBookSearch(id int64, format, token string, book
 		return errBookFirstSearchUncertain
 	}
 	return nil
+}
+
+// Never replay a previously claimed search, even if provider state changed.
+func (s *Service) priorBookSearch(id int64, instanceID, foreignID, format string, recordID int) (string, error) {
+	var phase string
+	err := s.db.QueryRow(`SELECT d.book_search_phase FROM request_dispatch d JOIN request_log r ON r.id=d.request_id
+ WHERE r.media_type='book' AND r.instance_id=? AND d.format=? AND d.book_search_phase!=''
+ AND (r.id=? OR r.foreign_id=? OR d.canonical_foreign_id=? OR (? > 0 AND d.book_record_id=?))
+ ORDER BY CASE d.book_search_phase WHEN 'claimed' THEN 0 ELSE 1 END LIMIT 1`, instanceID, format, id, foreignID, foreignID, recordID, recordID).Scan(&phase)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return phase, err
 }

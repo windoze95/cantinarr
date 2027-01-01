@@ -198,7 +198,17 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 		return
 	}
 	r.beforeMutation = func() error { return s.startDelivery(ctx, id, format, token) }
+	priorFirstSearchPhase := ""
 	if r.mediaType == "book" {
+		r.priorMonitoredBookSearch = func(foreignID string, bookID int) (string, error) {
+			return s.priorBookSearch(id, instanceID, foreignID, format, bookID)
+		}
+		phase, err := r.priorMonitoredBookSearch(r.foreignID, 0)
+		priorFirstSearchPhase = phase
+		if err != nil || phase == "claimed" {
+			s.finishDelivery(id, format, token, "attention", "book_search_uncertain", err)
+			return
+		}
 		r.beforeMonitoredBookSearch = func(bookID int) (bool, error) {
 			return s.claimMonitoredBookSearch(ctx, id, format, token, instanceID, bookID)
 		}
@@ -253,7 +263,7 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 		var retryCode string
 		s.db.QueryRow(`SELECT attempts,code FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&attempts, &retryCode)
 		manualImportRetry := retryCode == "manual_import_retry"
-		if attempts > 1 || manualImportRetry {
+		if priorFirstSearchPhase == "" && (attempts > 1 || manualImportRetry) {
 			client, _, e := s.resolveChaptarr(r.userID, instanceID)
 			if e != nil || client == nil {
 				s.finishDelivery(id, format, token, "attention", "access_unavailable", nil)
