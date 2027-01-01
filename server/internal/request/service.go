@@ -655,6 +655,7 @@ type CreateResponse struct {
 	Status               string                `json:"status"`
 	Title                string                `json:"title"`
 	BookFormats          map[string]string     `json:"book_formats,omitempty"`
+	BookMonitoredOnly    map[string]bool       `json:"book_monitored_only,omitempty"`
 	// BookFormatWaits explains, per format, a book_formats entry that reads
 	// "requested" only because the server is finishing it unattended.
 	BookFormatWaits map[string]BookFormatWait `json:"book_format_waits,omitempty"`
@@ -694,7 +695,7 @@ type StatusResponse struct {
 	// movies/TV. A stored "both" request covers both formats.
 	BookFormats map[string]string `json:"book_formats,omitempty"`
 	// BookMonitoredOnly marks monitored formats for which this reader has no
-	// recorded request or subscription. Keep legacy BookFormats unchanged for
+	// current request or subscription. Denied or cancelled history is not interest. Keep legacy BookFormats unchanged for
 	// older clients; the marker lets newer clients register their own interest.
 	BookMonitoredOnly map[string]bool `json:"book_monitored_only,omitempty"`
 	// BookFormatWaits explains, per format, a book_formats entry that reads
@@ -3026,14 +3027,16 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 	return resp, nil
 }
 
-// bookFormatHasReaderRequest checks only this reader's saved interest, not
+// bookFormatHasReaderRequest checks only this reader's current interest, not
 // the shared monitor or queue flags. The selected instance and concrete
 // format remain scoped; a persisted record ID can survive a provider re-key.
 func (s *Service) bookFormatHasReaderRequest(userID int64, instanceID, requestedInstanceID, foreignID, canonicalID, format string, projection *bookLiveProjection) (bool, error) {
 	query := `SELECT COALESCE(r.foreign_id,''), COALESCE(d.canonical_foreign_id,''), COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0)
         FROM request_log r LEFT JOIN request_dispatch d ON d.request_id = r.id
         WHERE r.media_type='book' AND COALESCE(d.format,r.book_format,'both') IN (?, 'both')
-          AND (r.user_id=? OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=? AND bw.book_format IN (?, 'both')))
+          AND r.status IN ('pending','requested') AND COALESCE(d.state,'') <> 'cancelled'
+          AND ((r.user_id=? AND NOT EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=r.user_id))
+               OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=? AND bw.book_format IN (?, 'both')))
           AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)`
 	args := []any{format, userID, userID, format}
 	if instanceID != "" {

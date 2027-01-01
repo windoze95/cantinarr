@@ -316,6 +316,7 @@ class _LaggingStatusAdapter implements HttpClientAdapter {
   final Map<String, dynamic> postBody;
   final Map<String, dynamic> afterBody;
   final Map<String, dynamic> beforeBody;
+  List<Map<String, dynamic>>? delivery;
   var posts = 0;
   var _submitted = false;
 
@@ -326,7 +327,7 @@ class _LaggingStatusAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     if (options.path == '/api/requests/delivery-status') {
-      return ResponseBody.fromString('{}', 404);
+      return delivery == null ? ResponseBody.fromString('{}', 404) : _json({'success': true, 'delivery': delivery});
     }
     if (options.method == 'POST') {
       posts++;
@@ -371,6 +372,89 @@ Future<void> _waitForRequest(
 }
 
 void main() {
+  for (final first in ['ebook', 'audiobook']) {
+    final other = first == 'ebook' ? 'audiobook' : 'ebook';
+    for (final state in ['approval', 'cancelled']) {
+      testWidgets(
+          '$first $state preserves other-format interest and permits rejoining ended requests',
+          (tester) async {
+        final adapter = _DeferredStatusAdapter(delivery: [
+          {
+            'request_id': 1,
+            'format': first,
+            'state': state,
+            'can_cancel': state == 'approval'
+          }
+        ]);
+        final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+          ..httpClientAdapter = adapter;
+        await tester.pumpWidget(_panel(RequestService(backendDio: dio),
+            ownership: const BookOwnership(
+                ebook: FormatOwnership(monitored: true),
+                audiobook: FormatOwnership(monitored: true))));
+        await _waitForRequest(tester, adapter, 'fb');
+        adapter.complete('fb', {
+          'status': 'requested',
+          'book_formats': {'ebook': 'requested', 'audiobook': 'requested'},
+          'book_monitored_only': {
+            other: true,
+            if (state == 'cancelled') first: true
+          },
+        });
+        await tester.pumpAndSettle();
+        expect(tester.widget<InkWell>(_row(other)).onTap, isNotNull);
+        if (state == 'cancelled') {
+          expect(tester.widget<InkWell>(_row(first)).onTap, isNotNull);
+        } else {
+          expect(tester.widget<InkWell>(_row(first)).onTap, isNull);
+        }
+      });
+    }
+  }
+  testWidgets('rejoining an older shared request supersedes withdrawal history', (tester) async {
+    const monitored = {
+      'status': 'requested',
+      'book_formats': {'ebook': 'requested'},
+      'book_monitored_only': {'ebook': true},
+    };
+    final adapter = _LaggingStatusAdapter(
+      beforeBody: monitored,
+      afterBody: monitored,
+      postBody: {
+        'request_id': 1,
+        'status': 'pending',
+        'book_formats': {'ebook': 'pending'},
+      },
+    )..delivery = [
+        {'request_id': 2, 'format': 'ebook', 'state': 'cancelled'}
+      ];
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+      ..httpClientAdapter = adapter;
+    final service = RequestService(backendDio: dio);
+    var tick = 0;
+    Widget panel() => ProviderScope(
+      overrides: [requestQuotasSupportedProvider.overrideWithValue(false)],
+      child: MaterialApp(home: Scaffold(body: BookFormatPanel(
+        foreignId: 'fb', title: 'Fixture', service: service, refreshTick: tick,
+        ownership: const BookOwnership(ebook: FormatOwnership(monitored: true)),
+      ))),
+    );
+    await tester.pumpWidget(panel());
+    await tester.pumpAndSettle();
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNotNull);
+    await tester.tap(_row('ebook'));
+    await tester.pumpAndSettle();
+    expect(adapter.posts, 1);
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNull);
+    adapter.delivery = [
+      {'request_id': 3, 'format': 'ebook', 'state': 'cancelled'}
+    ];
+    tick++;
+    await tester.pumpWidget(panel());
+    await tester.pumpAndSettle();
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNotNull);
+  });
+
   testWidgets('monitored-only ebook can register reader interest exactly once',
       (tester) async {
     const monitored = {

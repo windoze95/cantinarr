@@ -173,8 +173,27 @@ func (s *Service) deliveryResponse(userID int64, ids []int64, title, instanceID 
 		for _, d := range states {
 			// Callers pass newest requests first. An old cancellation must never
 			// replace a later request, and a subscriber only owns their formats.
-			if seen[d.Format] || (subscribedFormat != "" && !bookFormatIncludes(subscribedFormat, d.Format)) {
+			if subscribedFormat != "" && !bookFormatIncludes(subscribedFormat, d.Format) {
 				continue
+			}
+			if seen[d.Format] {
+				// A reader may rejoin a still-active shared request whose ID
+				// predates their withdrawal history. Prefer current interest
+				// over that history, but only within the subscribed format.
+				if mediaType != "book" || stored == StatusDenied || d.State == "cancelled" {
+					continue
+				}
+				replaced := false
+				for i, previous := range out.Delivery {
+					if previous.Format == d.Format && previous.State == "cancelled" {
+						out.Delivery = append(out.Delivery[:i], out.Delivery[i+1:]...)
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					continue
+				}
 			}
 			seen[d.Format] = true
 			d.CanManage = admin || ownerID == userID
@@ -448,7 +467,7 @@ func (s *Service) DeliveryStatus(userID int64, mediaType, foreignID, instanceID 
 		}
 	}
 	if len(includeLive) == 0 || includeLive[0] {
-		s.overlayDeliveryTruth(userID, mediaType, foreignID, out)
+		s.overlayDeliveryTruth(userID, mediaType, foreignID, out, instanceID)
 	} else {
 		savedDeliveryState(out)
 	}
@@ -482,5 +501,5 @@ func (s *Service) activeDeliveryStatus(userID int64, mediaType, foreignID, insta
 	if !active {
 		return nil, nil
 	}
-	return &StatusResponse{NarrationBookID: saved.NarrationBookID, RequestID: saved.RequestID, CatalogRef: saved.CatalogRef, Delivery: saved.Delivery, Status: saved.Status, StatusKnown: saved.StatusKnown, StatusUnknownReason: saved.StatusUnknownReason, BookFormats: saved.BookFormats, BookFormatWaits: saved.BookFormatWaits, CanonicalForeignID: saved.CanonicalForeignID}, nil
+	return &StatusResponse{NarrationBookID: saved.NarrationBookID, RequestID: saved.RequestID, CatalogRef: saved.CatalogRef, Delivery: saved.Delivery, Status: saved.Status, StatusKnown: saved.StatusKnown, StatusUnknownReason: saved.StatusUnknownReason, BookFormats: saved.BookFormats, BookMonitoredOnly: saved.BookMonitoredOnly, BookFormatWaits: saved.BookFormatWaits, CanonicalForeignID: saved.CanonicalForeignID}, nil
 }

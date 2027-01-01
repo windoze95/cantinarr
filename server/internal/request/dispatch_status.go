@@ -10,10 +10,11 @@ import (
 // format while its saved job is still waiting (for example an admin imports it
 // directly). Failed reads preserve the saved job and explicitly mark library
 // truth unknown. Completed jobs do not claim a file still exists.
-func (s *Service) overlayDeliveryTruth(userID int64, mediaType, foreignID string, out *CreateResponse) {
+func (s *Service) overlayDeliveryTruth(userID int64, mediaType, foreignID string, out *CreateResponse, requestedInstance ...string) {
 	known := false
 	out.StatusKnown = &known
 	out.StatusUnknownReason = "library_unavailable"
+	selectedID := foreignID
 	if out.CanonicalForeignID != "" {
 		foreignID = out.CanonicalForeignID
 	}
@@ -86,6 +87,25 @@ func (s *Service) overlayDeliveryTruth(userID int64, mediaType, foreignID string
 			}
 			if exists && status != StatusUnavailable {
 				out.BookFormats[format] = status
+				if status == StatusRequested {
+					explicit := out.InstanceID
+					if len(requestedInstance) > 0 {
+						explicit = requestedInstance[0]
+					}
+					hasRequest, err := s.bookFormatHasReaderRequest(userID, instanceID, explicit, selectedID, out.CanonicalForeignID, format, projection)
+					if err != nil {
+						known = false
+						out.StatusUnknownReason = "library_unavailable"
+						out.BookMonitoredOnly = nil
+						return
+					}
+					if !hasRequest {
+						if out.BookMonitoredOnly == nil {
+							out.BookMonitoredOnly = map[string]bool{}
+						}
+						out.BookMonitoredOnly[format] = true
+					}
+				}
 				delete(out.BookFormatWaits, format)
 			} else if completed[format] {
 				out.BookFormats[format] = StatusUnavailable

@@ -2,7 +2,9 @@ package request
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -416,5 +418,125 @@ func TestMonitoredBookReaderRequestRegistersWithoutLibraryMutation(t *testing.T)
 	after, err := svc.GetUserBookStatus(uid, "fixture-book")
 	if err != nil || after.BookMonitoredOnly[BookFormatEbook] {
 		t.Fatalf("after = %+v err=%v", after, err)
+	}
+}
+
+// A pending format must not hide the other monitored format, and a cancelled
+// delivery must not count as current reader interest.
+func TestMonitoredFormatInterestTransitions(t *testing.T) {
+	for _, first := range []string{BookFormatEbook, BookFormatAudiobook} {
+		t.Run(first, func(t *testing.T) {
+			srv := jsonServer(t, map[string]string{
+				"/api/v1/book":  `[{"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","monitored":true,"mediaType":"ebook","statistics":{"bookFileCount":0}},{"id":72,"title":"Fixture Book","foreignBookId":"fixture-book","monitored":true,"mediaType":"audiobook","statistics":{"bookFileCount":0}}]`,
+				"/api/v1/queue": `{"totalRecords":0,"records":[]}`,
+			})
+			s, uid := newChaptarrBookTestService(t, srv.URL)
+			other := BookFormatAudiobook
+			if first == other {
+				other = BookFormatEbook
+			}
+			var instanceID string
+			if err := s.db.QueryRow("SELECT id FROM service_instances").Scan(&instanceID); err != nil {
+				t.Fatal(err)
+			}
+			id, err := s.insertRequest(&resolvedRequest{userID: uid, mediaType: "book", foreignID: "fixture-book", instanceID: instanceID, bookFormat: first}, "Fixture Book", StatusPending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = s.db.Exec("INSERT INTO request_dispatch(request_id,format,state) VALUES(?,?,'approval')", id, first); err != nil {
+				t.Fatal(err)
+			}
+			st, err := s.GetUserBookStatusForInstance(uid, "fixture-book", instanceID)
+			if err != nil || st.BookMonitoredOnly[first] || !st.BookMonitoredOnly[other] {
+				t.Errorf("pending: %+v err=%v", st, err)
+			}
+			if first == BookFormatEbook {
+				if _, err = s.DeliveryAction(context.Background(), uid, id, "cancel", ""); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err = s.DenyRequest(createTestAdmin(t, s), id, "Fixture denial"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st, err = s.GetUserBookStatusForInstance(uid, "fixture-book", instanceID)
+			if err != nil || !st.BookMonitoredOnly[first] || !st.BookMonitoredOnly[other] {
+				t.Errorf("ended: %+v err=%v", st, err)
+			}
+			if _, err = s.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", Title: "Fixture Book", BookFormat: first, ForeignID: "fixture-book", InstanceID: instanceID}); err != nil {
+				t.Fatal(err)
+			}
+			again, err := s.GetUserBookStatusForInstance(uid, "fixture-book", instanceID)
+			if err != nil || again.BookMonitoredOnly[first] || !again.BookMonitoredOnly[other] {
+				t.Fatalf("resubmitted: %+v %v", again, err)
+			}
+		})
+	}
+}
+
+func TestMonitoredFormatWithdrawalAndRejoin(t *testing.T) {
+	for _, ownerLeaves := range []bool{false, true} {
+		t.Run(fmt.Sprint(ownerLeaves), func(t *testing.T) {
+			srv := jsonServer(t, map[string]string{
+				"/api/v1/book":  `[{"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","monitored":true,"mediaType":"ebook","statistics":{"bookFileCount":0}},{"id":72,"title":"Fixture Book","foreignBookId":"fixture-book","monitored":true,"mediaType":"audiobook","statistics":{"bookFileCount":0}}]`,
+				"/api/v1/queue": `{"totalRecords":0,"records":[]}`,
+			})
+			s, owner := newChaptarrBookTestService(t, srv.URL)
+			var instanceID string
+			if err := s.db.QueryRow("SELECT id FROM service_instances").Scan(&instanceID); err != nil {
+				t.Fatal(err)
+			}
+			subscriber := addDeliverySubscriber(t, s, instanceID)
+			id, err := s.insertRequest(&resolvedRequest{userID: owner, mediaType: "book", foreignID: "fixture-book", instanceID: instanceID, bookFormat: BookFormatBoth}, "Fixture Book", StatusPending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, format := range []string{BookFormatEbook, BookFormatAudiobook} {
+				if _, err = s.db.Exec("INSERT INTO request_dispatch(request_id,format,state) VALUES(?,?,'approval')", id, format); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for who, format := range map[int64]string{owner: BookFormatBoth, subscriber: BookFormatAudiobook} {
+				if _, err = s.db.Exec("INSERT INTO book_request_waiters(request_id,user_id,book_format) VALUES(?,?,?)", id, who, format); err != nil {
+					t.Fatal(err)
+				}
+			}
+			departing, remaining := subscriber, owner
+			if ownerLeaves {
+				departing, remaining = owner, subscriber
+			}
+			before, err := s.GetUserBookStatusForInstance(subscriber, "fixture-book", instanceID)
+			if err != nil || !before.BookMonitoredOnly[BookFormatEbook] || before.BookMonitoredOnly[BookFormatAudiobook] {
+				t.Fatalf("subscriber before: %+v %v", before, err)
+			}
+			if _, err = s.DeliveryAction(context.Background(), departing, id, "cancel", ""); err != nil {
+				t.Fatal(err)
+			}
+			after, err := s.GetUserBookStatusForInstance(departing, "fixture-book", instanceID)
+			if err != nil || !after.BookMonitoredOnly[BookFormatEbook] || !after.BookMonitoredOnly[BookFormatAudiobook] {
+				t.Fatalf("departing after: %+v %v", after, err)
+			}
+			kept, err := s.GetUserBookStatusForInstance(remaining, "fixture-book", instanceID)
+			if err != nil || kept.BookMonitoredOnly[BookFormatAudiobook] {
+				t.Fatalf("remaining: %+v %v", kept, err)
+			}
+			rejoined, err := s.CreateMediaRequest(departing, &CreateRequest{MediaType: "book", Title: "Fixture Book", BookFormat: BookFormatAudiobook, ForeignID: "fixture-book", InstanceID: instanceID})
+			if err != nil || rejoined.RequestID == 0 {
+				t.Fatalf("rejoin: %+v %v", rejoined, err)
+			}
+			again, err := s.GetUserBookStatusForInstance(departing, "fixture-book", instanceID)
+			if err != nil || again.BookMonitoredOnly[BookFormatAudiobook] {
+				t.Fatalf("rejoined: %+v %v", again, err)
+			}
+			delivery, err := s.DeliveryStatus(departing, "book", "fixture-book", instanceID, nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range delivery.Delivery {
+				if d.Format == BookFormatAudiobook && d.State == "cancelled" {
+					t.Fatalf("rejoin still shows ended interest: %+v", delivery)
+				}
+			}
+		})
 	}
 }

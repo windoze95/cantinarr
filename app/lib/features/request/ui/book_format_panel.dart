@@ -106,12 +106,19 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
   Timer? _pendingRecheckTimer;
 
   /// Formats this panel submitted and the server confirmed, kept for as long as
-  /// this book is on screen. The wait rides along with the status: a submission
+  /// this book is on screen or until confirmed ended. The wait rides along with
+  /// the status: a submission
   /// that came back waiting must not decay into a bare "Requested" while the
   /// status re-read is still in flight — that is the exact wording this panel
   /// exists to stop showing.
-  final Map<BookRequestFormat, ({RequestStatus status, BookFormatWait? wait})>
-      _submitted = {};
+  final Map<
+      BookRequestFormat,
+      ({
+        RequestStatus status,
+        BookFormatWait? wait,
+        int? requestId,
+        Set<int> supersededCancellationIds
+      })> _submitted = {};
 
   bool get _checking => _activeChecks > 0;
 
@@ -138,6 +145,17 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       if (format == null || format == BookRequestFormat.both) continue;
       final state = d['state'];
       if (state == 'complete') continue; // availability is read separately
+      if (state == 'cancelled') {
+        // A newer successful submission supersedes an older cancellation.
+        if (_isSupersededCancellation(format, d)) continue;
+        // Preserve explicit live proof that a monitored record has no
+        // current reader interest, rather than treating ended history as
+        // an active subscription.
+        if (monitoredOnly.contains(format)) {
+          waits.remove(format);
+          continue;
+        }
+      }
       monitoredOnly.remove(format);
       if ({RequestStatus.available, RequestStatus.downloading}
           .contains(detail.statusFor(format))) {
@@ -159,6 +177,11 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     }
     for (final entry in _submitted.entries) {
       final status = formats[entry.key];
+      final ended = _delivery.any((d) =>
+          d['format'] == entry.key.value &&
+          d['state'] == 'cancelled' &&
+          !_isSupersededCancellation(entry.key, d));
+      if (ended) continue;
       final wasMonitoredOnly = monitoredOnly.remove(entry.key);
       if (!wasMonitoredOnly &&
           status != null &&
@@ -177,6 +200,18 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       isKnown: detail.isKnown,
       unknownReason: detail.unknownReason,
     );
+  }
+
+  bool _isSupersededCancellation(
+      BookRequestFormat format, Map<String, dynamic> delivery) {
+    final submission = _submitted[format];
+    final cancelledId = (delivery['request_id'] as num?)?.toInt();
+    if (submission == null || cancelledId == null) return false;
+    // A rejoin can return the older shared request ID, so the known ended
+    // rows at the time of acceptance are obsolete even when their ID is
+    // greater. A subsequent cancellation is not obsolete.
+    return submission.supersededCancellationIds.contains(cancelledId) ||
+        (submission.requestId != null && submission.requestId! > cancelledId);
   }
 
   @override
@@ -276,6 +311,15 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       _delivery = ((data['delivery'] as List?) ?? [])
           .map((d) => Map<String, dynamic>.from(d as Map))
           .toList();
+      for (final d in _delivery) {
+        final format =
+            BookRequestFormat.tryFromValue(d['format'] as String? ?? '');
+        if (format != null &&
+            d['state'] == 'cancelled' &&
+            !_isSupersededCancellation(format, d)) {
+          _submitted.remove(format);
+        }
+      }
       _loading = !_hasLiveDetail;
     });
     _syncPendingRecheck();
@@ -458,7 +502,8 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
         _rememberSubmission(
             selectedFormat,
             submission.formats[selectedFormat] ?? resolved,
-            submission.formatWaits[selectedFormat]);
+            submission.formatWaits[selectedFormat],
+            submission.requestId);
       }
       setState(() {
         final ids = submission!.delivery.map((d) => d['request_id']).toSet();
@@ -504,6 +549,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     BookRequestFormat format,
     RequestStatus? status,
     BookFormatWait? wait,
+    int? requestId,
   ) {
     if (status == null ||
         status == RequestStatus.unavailable ||
@@ -515,6 +561,14 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
         status:
             status == RequestStatus.partial ? RequestStatus.requested : status,
         wait: wait,
+        requestId: requestId,
+        supersededCancellationIds: {
+          for (final d in _delivery)
+            if (d['format'] == format.value &&
+                d['state'] == 'cancelled' &&
+                d['request_id'] is num)
+              (d['request_id'] as num).toInt(),
+        },
       );
     });
   }
