@@ -222,10 +222,20 @@ class WorkflowScope(unittest.TestCase):
     def test_candidate_paths_do_not_trigger_store_writes(self):
         changed = (
             ".github/workflows/storelisting.yml", ".github/workflows/testflight-complete.yml",
-            ".github/workflows/appstore-status.yml", "scripts/ios_evidence.py", "scripts/ios_beta.py",
-            "scripts/tests/test_release_ios.py", "docs/store-release.md",
+            ".github/workflows/appstore-status.yml", ".github/workflows/testflight.yml",
+            "scripts/ios_evidence.py", "scripts/ios_beta.py", "app/ios/fastlane/store_release.rb",
+            "scripts/tests/test_release_ios.py", "scripts/tests/test_ios_store.rb", "docs/store-release.md",
             "docs/testing/catalog/baseline-operations-release.md",
         )
+        positive = {
+            "playstore": ("app/lib/main.dart", "app/pubspec.yaml", "app/android/app/build.gradle.kts"),
+            "testflight": ("app/lib/main.dart", "app/pubspec.yaml", "app/ios/Runner/Info.plist",
+                           "app/ios/fastlane/Fastfile", "app/ios/fastlane/gallery.rb",
+                           "app/ios/fastlane/what_to_test.txt"),
+            "storelisting": ("app/android/fastlane/metadata/android/en-US/title.txt",
+                             "app/ios/fastlane/metadata/en-US/name.txt",
+                             "app/ios/fastlane/screenshots/en-US/iphone69_01_discover.png"),
+        }
         for name in ("playstore", "testflight", "storelisting"):
             workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
             # Match only the ordered paths (including negations) under the push event.
@@ -237,12 +247,12 @@ class WorkflowScope(unittest.TestCase):
                 if line.startswith("      - "):
                     paths.append(line[8:].strip("'\""))
             self.assertTrue(paths, name)
-            for path in changed:
+            for path in changed + positive[name]:
                 included = False
                 for pattern in paths:
                     if fnmatchcase(path, pattern.removeprefix("!")):
                         included = not pattern.startswith("!")
-                self.assertFalse(included, (name, path))
+                self.assertEqual(included, path in positive[name], (name, path))
             if name == "storelisting":
                 for pattern in ("app/android/fastlane/metadata/**", "app/ios/fastlane/metadata/**",
                                 "app/ios/fastlane/screenshots/**"):
