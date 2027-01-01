@@ -671,7 +671,7 @@ func TestGetUserBookStatusPerFormat(t *testing.T) {
 	}
 }
 
-func TestBookRequestFormatMonitorsRequestedEditions(t *testing.T) {
+func TestBookRequestFormatLeavesEditionsToProfile(t *testing.T) {
 	var addBody map[string]any
 	chaptarrServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -689,8 +689,8 @@ func TestBookRequestFormatMonitorsRequestedEditions(t *testing.T) {
 						"foreignAuthorId":"author-456"
 					},
 					"editions":[
-						{"id":1,"foreignEditionId":"edition-ebook","titleSlug":"ebook","title":"Kindle Edition","format":"Kindle Edition","links":[{"url":"https://example.com","name":"Goodreads"}],"images":[{"url":"/cover.jpg","coverType":"cover"}]},
-						{"id":2,"foreignEditionId":"edition-audio","titleSlug":"audio","title":"Audiobook","format":"Audible Audio","links":null}
+						{"id":1,"foreignEditionId":"edition-ebook","titleSlug":"ebook","title":"Kindle Edition","format":"Kindle Edition","language":"eng","links":[{"url":"https://example.com","name":"Goodreads"}],"images":[{"url":"/cover.jpg","coverType":"cover"}]},
+						{"id":2,"foreignEditionId":"edition-audio","titleSlug":"audio","title":"Audiobook","format":"Audible Audio","language":"spa","monitored":true,"manualAdd":true,"links":null}
 					]
 				}
 			]`))
@@ -729,8 +729,8 @@ func TestBookRequestFormatMonitorsRequestedEditions(t *testing.T) {
 	}
 	// Format intent is carried by Chaptarr's book-level flags (this fork tracks
 	// ebook vs audiobook per book, not per edition).
-	if got := addBody["anyEditionOk"]; got != false {
-		t.Fatalf("anyEditionOk = %v, want false for audiobook-only", got)
+	if got := addBody["anyEditionOk"]; got != true {
+		t.Fatalf("anyEditionOk = %v, want automatic edition selection", got)
 	}
 	if got := addBody["mediaType"]; got != "audiobook" {
 		t.Fatalf("mediaType = %v, want audiobook", got)
@@ -751,7 +751,7 @@ func TestBookRequestFormatMonitorsRequestedEditions(t *testing.T) {
 	if author["authorName"] != "Timothy Zahn" || author["foreignAuthorId"] != "author-456" {
 		t.Fatalf("author = %#v, want nested lookup author carried into add payload", author)
 	}
-	// Editions are round-tripped verbatim (all monitored) so Chaptarr's NOT NULL
+	// Editions are round-tripped without manual selection so Chaptarr's NOT NULL
 	// links/images columns are satisfied; format is no longer chosen per edition.
 	editions, ok := addBody["editions"].([]any)
 	if !ok || len(editions) != 2 {
@@ -760,11 +760,11 @@ func TestBookRequestFormatMonitorsRequestedEditions(t *testing.T) {
 	ebook := editions[0].(map[string]any)
 	audio := editions[1].(map[string]any)
 	for i, ed := range []map[string]any{ebook, audio} {
-		if ed["monitored"] != true {
-			t.Fatalf("edition[%d] monitored = %v, want true (monitor all editions)", i, ed["monitored"])
+		if ed["monitored"] != false {
+			t.Fatalf("edition[%d] monitored = %v, want false (book-level request without a pin)", i, ed["monitored"])
 		}
-		if ed["manualAdd"] != true {
-			t.Fatalf("edition[%d] manualAdd = %v, want true", i, ed["manualAdd"])
+		if ed["manualAdd"] != false {
+			t.Fatalf("edition[%d] manualAdd = %v, want false", i, ed["manualAdd"])
 		}
 	}
 	if audio["foreignEditionId"] != "edition-audio" || audio["titleSlug"] != "audio" {
@@ -925,8 +925,8 @@ func TestBookRequestEbookFormatAddsRealisticEdition(t *testing.T) {
 		t.Fatalf("editions = %#v, want 1 edition round-tripped", addBody["editions"])
 	}
 	ed := editions[0].(map[string]any)
-	if ed["monitored"] != true {
-		t.Fatalf("edition monitored = %v, want true", ed["monitored"])
+	if ed["monitored"] != false || ed["manualAdd"] != false || addBody["anyEditionOk"] != true {
+		t.Fatalf("edition is pinned or automatic edition selection disabled: %+v", ed)
 	}
 	if links, ok := ed["links"].([]any); !ok {
 		t.Fatalf("edition links = %#v, want an array (never null)", ed["links"])
