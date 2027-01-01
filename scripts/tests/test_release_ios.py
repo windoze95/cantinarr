@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+from fnmatch import fnmatchcase
 from pathlib import Path
 import sys
 import unittest
@@ -145,6 +146,43 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(rc.ReleaseError):
                 rc.select_record("ios", 21)
 
+    def test_manual_recovery_keeps_the_original_main_receipt_and_ci(self):
+        main = dict(RECORD, channel="beta", ref=ev.MAIN, sha=SHA, ci_head=SHA)
+        self.artifacts.clear()
+        self.add("ios-intent-1", START, main)
+        self.add("ios-release-record-1", END, main)
+        with (
+            patch.dict(os.environ, GITHUB_SHA=SOURCE),
+            patch.object(rc, "branch_state", return_value={"main": SOURCE}),
+            patch.object(rc, "command", wraps=self.command) as command,
+        ):
+            command.side_effect = lambda *args: (
+                b"AGENTS.md\0docs/store-release.md\0" if args[:2] == ("git", "log") else self.command(*args)
+            )
+            with self.assertRaises(rc.ReleaseError):
+                ev.upload(21, 1, False)
+            result = ev.upload(21, 1, False, recover_main=True)
+            self.assertEqual(result, dict(main, upload_start=START, upload_end=END))
+            self.ci.assert_called_once_with(main)
+            self.ci.side_effect = rc.ReleaseError("not green")
+            with self.assertRaises(rc.ReleaseError):
+                ev.upload(21, 1, False, recover_main=True)
+            self.ci.side_effect = None
+            command.side_effect = lambda *args: (
+                b"app/ios/fastlane/what_to_test.txt\0" if args[:2] == ("git", "log") else self.command(*args)
+            )
+            with self.assertRaises(rc.ReleaseError):
+                ev.upload(21, 1, False, recover_main=True)
+
+    def test_manual_recovery_does_not_bypass_candidate_checks_or_freeze(self):
+        with patch.dict(os.environ, GITHUB_SHA=SOURCE):
+            with patch.object(rc, "branch_state", return_value={"main": SOURCE}):
+                with self.assertRaises(rc.ReleaseError):
+                    ev.upload(21, 1, False, recover_main=True)
+            with patch.object(rc, "branch_state", return_value={"main": SOURCE, "release/2.0.0": SOURCE}):
+                with self.assertRaises(rc.ReleaseError):
+                    ev.check_main_beta_source(dict(RECORD, sha=SHA))
+
     def test_main_and_environment_gate_and_secret_scope(self):
         with patch.dict(os.environ, GITHUB_REF=ev.MAIN, GITHUB_REF_PROTECTED="true", GITHUB_SHA=SHA, IOS_READY="true"):
             ev.trusted()
@@ -162,6 +200,79 @@ class Evidence(unittest.TestCase):
                 self.assertIn(key, text)
             for key in ("actions/cache", "secrets: inherit", "IOS_DEVELOPER_", "ref: ${{"):
                 self.assertNotIn(key, text)
+
+
+class WorkflowScope(unittest.TestCase):
+    def test_new_readiness_does_not_enable_production_or_preview(self):
+        workflows = ROOT / ".github/workflows"
+        listing = (workflows / "storelisting.yml").read_text()
+        completion = (workflows / "testflight-complete.yml").read_text()
+        self.assertIn("IOS_READY: ${{ vars.IOS_NONPRODUCTION_READY }}", listing)
+        self.assertIn("IOS_READY: ${{ vars.IOS_NONPRODUCTION_READY }}", completion)
+        self.assertIn("IOS_PREVIEW_READY: ${{ vars.IOS_PUBLISHING_READY }}", completion)
+        for name in ("appstore-release", "appstore-coordinate", "appstore-status"):
+            text = (workflows / f"{name}.yml").read_text()
+            self.assertIn("IOS_READY: ${{ vars.IOS_PUBLISHING_READY }}", text)
+            self.assertNotIn("IOS_NONPRODUCTION_READY", text)
+        with patch.dict(os.environ, IOS_READY="true", IOS_PREVIEW_READY=""):
+            self.assertEqual(beta.completion_readiness(False), "true")
+            self.assertNotEqual(beta.completion_readiness(True), "true")
+
+    def test_candidate_paths_do_not_trigger_store_writes(self):
+        changed = (
+            ".github/workflows/storelisting.yml", ".github/workflows/testflight-complete.yml",
+            ".github/workflows/appstore-status.yml", "scripts/ios_evidence.py", "scripts/ios_beta.py",
+            "scripts/tests/test_release_ios.py", "docs/store-release.md",
+            "docs/testing/catalog/baseline-operations-release.md",
+        )
+        for name in ("playstore", "testflight", "storelisting"):
+            workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+            # Match only the ordered paths (including negations) under the push event.
+            push = workflow.split("\n  push:\n", 1)[1].split("\n  workflow_dispatch:", 1)[0]
+            paths = []
+            for line in push.splitlines():
+                if line.startswith("  ") and not line.startswith("    "):
+                    break
+                if line.startswith("      - "):
+                    paths.append(line[8:].strip("'\""))
+            self.assertTrue(paths, name)
+            for path in changed:
+                included = False
+                for pattern in paths:
+                    if fnmatchcase(path, pattern.removeprefix("!")):
+                        included = not pattern.startswith("!")
+                self.assertFalse(included, (name, path))
+            if name == "storelisting":
+                for pattern in ("app/android/fastlane/metadata/**", "app/ios/fastlane/metadata/**",
+                                "app/ios/fastlane/screenshots/**"):
+                    self.assertIn(pattern, paths)
+                self.assertIn("\n  workflow_dispatch:", workflow)
+
+
+class Status(unittest.TestCase):
+    def test_only_idle_schedule_skips_readiness(self):
+        with (
+            patch.dict(os.environ, GITHUB_EVENT_NAME="schedule", SUBMISSION_RUN=""),
+            patch.object(ev, "protected_main", create=True) as protected,
+            patch.object(ev, "trusted", side_effect=rc.ReleaseError("not ready")) as trusted,
+            patch.object(ev, "latest_submission", create=True, return_value=None) as latest,
+            patch.object(ev, "observe") as observe,
+        ):
+            ev.main("status")
+            protected.assert_called_once()
+            trusted.assert_not_called()
+            observe.assert_not_called()
+            latest.side_effect = rc.ReleaseError("lookup failed")
+            with self.assertRaisesRegex(rc.ReleaseError, "lookup failed"):
+                ev.main("status")
+            latest.side_effect = None
+            latest.return_value = 21
+            with self.assertRaisesRegex(rc.ReleaseError, "not ready"):
+                ev.main("status")
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
+                with self.assertRaisesRegex(rc.ReleaseError, "not ready"):
+                    ev.main("status")
+            observe.assert_not_called()
 
 
 class Beta(unittest.TestCase):
@@ -223,4 +334,29 @@ class Beta(unittest.TestCase):
                                version="599", uploadedDate="2025-02-01T00:00:00Z").items():
             with patch.dict(self.attrs, {key: value}), self.assertRaises(rc.ReleaseError):
                 self.finish()
+        self.assertFalse(self.calls)
+
+    def test_recovery_blocks_other_uploads_even_at_the_same_source(self):
+        producer = dict(id=21, status="completed", updated_at=END, head_sha=SHA)
+        newer = dict(id=22, status="completed", updated_at=END, head_sha=SHA)
+        with patch.object(ev, "complete_rows", create=True, side_effect=[[producer], []]):
+            beta.check_upload_history(self.record)
+        for another in (newer, dict(newer, status="in_progress", updated_at="2026-05-01T00:00:00Z")):
+            with (
+                patch.object(ev, "complete_rows", create=True, return_value=[producer, another]),
+                self.assertRaises(rc.ReleaseError),
+            ):
+                beta.check_upload_history(self.record)
+
+    def test_recovery_blocks_a_newer_apple_build_before_any_write(self):
+        selected = dict(id="b", attributes=self.attrs)
+        newer = dict(id="new", attributes=dict(self.attrs, version="601"))
+        with patch.object(self, "get_all", return_value=[selected]):
+            beta.check_apple_upload_history(self, self.record, "b")
+        with patch.object(self, "get_all", return_value=[selected, newer]):
+            with self.assertRaises(rc.ReleaseError):
+                beta.finish(
+                    self, self.record, "Verified notes", 0, lambda: None,
+                    recover_main=True,
+                )
         self.assertFalse(self.calls)
