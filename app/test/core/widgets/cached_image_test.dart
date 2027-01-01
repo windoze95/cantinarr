@@ -402,6 +402,35 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     });
 
+    testWidgets('failed authenticated cover uses independent provider source',
+        (tester) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [authProvider.overrideWith(_ImageAuth.new)],
+          child: const MaterialApp(
+            home: CachedImage(
+              url:
+                  'https://cantina.example/api/instances/x/api/v1/MediaCover/1.jpg',
+              headers: {'Authorization': 'Bearer tok'},
+              fallbackSource: (
+                url: 'https://assets.hardcover.app/edition/1/cover.jpg',
+                headers: null
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final image = tester.widget<Image>(find.byType(Image));
+      final context = tester.element(find.byType(Image));
+      final fallback =
+          image.errorBuilder!(context, Exception('404'), null) as CachedImage;
+      expect(fallback.url, 'https://assets.hardcover.app/edition/1/cover.jpg');
+      expect(fallback.headers, isNull);
+      expect(fallback.fallbackSource, isNull);
+      await tester.pump(const Duration(seconds: 1));
+    });
+
     testWidgets('native Hardcover covers keep the shared cached image path',
         (tester) async {
       await tester.pumpWidget(

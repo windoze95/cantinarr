@@ -203,6 +203,29 @@ func TestBuildRecentBooksCoverStaysClientReachable(t *testing.T) {
 			want: "",
 		},
 		{
+			name:   "uses provider art when URL is absent",
+			images: []chaptarr.Image{{CoverType: "cover", RemoteURL: "https://images.example/austen.jpg"}},
+			want:   "https://images.example/austen.jpg",
+		},
+		{
+			name: "skips unusable preferred image",
+			images: []chaptarr.Image{
+				{CoverType: "cover", URL: "http://chaptarr:8787/cover.jpg"},
+				{CoverType: "cover", RemoteURL: "https://images.example/austen.jpg"},
+			},
+			want: "https://images.example/austen.jpg",
+		},
+		{
+			name:   "does not treat protocol relative origin as a proxy path",
+			images: []chaptarr.Image{{CoverType: "cover", URL: "//chaptarr:8787/cover.jpg"}},
+			want:   "",
+		},
+		{
+			name:   "does not expose provider credentials",
+			images: []chaptarr.Image{{CoverType: "cover", URL: "http://chaptarr:8787/cover.jpg", RemoteURL: "https://user:password@images.example/austen.jpg"}},
+			want:   "",
+		},
+		{
 			name:   "no images at all",
 			images: nil,
 			want:   "",

@@ -629,7 +629,7 @@ class ChaptarrBook {
   /// Unlike `url`, `remoteUrl` never points at the private Chaptarr origin.
   String? get remoteCoverUrl {
     bool hasRemote(ChaptarrImage image) =>
-        image.remoteUrl != null && image.remoteUrl!.isNotEmpty;
+        safeBookProviderCover(image.remoteUrl) != null;
     for (final type in ['cover', 'poster']) {
       final matches = images.where((i) => i.coverType == type && hasRemote(i));
       if (matches.isNotEmpty) return matches.first.remoteUrl;
@@ -1261,4 +1261,35 @@ class ChaptarrManualImportCandidate {
         if (releaseGroup != null) 'releaseGroup': releaseGroup,
         if (downloadId != null) 'downloadId': downloadId,
       };
+}
+
+/// Never forward a bearer or expose a private origin as public book artwork.
+String? safeBookProviderCover(String? candidate) {
+  final value = candidate?.trim() ?? '';
+  final uri = Uri.tryParse(value);
+  if (uri == null ||
+      !{'http', 'https'}.contains(uri.scheme) ||
+      uri.userInfo.isNotEmpty ||
+      uri.port != (uri.scheme == 'https' ? 443 : 80)) {
+    return null;
+  }
+  final host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+  if (uri.queryParameters.keys.any((key) => RegExp(
+          r'key|token|secret|password|auth|credential|signature',
+          caseSensitive: false)
+      .hasMatch(key))) {
+    return null;
+  }
+  if (!host.contains('.') ||
+      host.endsWith('.local') ||
+      host.endsWith('.local.') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.lan') ||
+      host.endsWith('.home') ||
+      host.endsWith('.localhost') ||
+      RegExp(r'^[0-9.]+$').hasMatch(host) ||
+      host.contains(':')) {
+    return null;
+  }
+  return value;
 }

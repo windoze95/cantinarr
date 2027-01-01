@@ -614,6 +614,27 @@ void main() {
     expect(cover.url, isNull);
   });
 
+  testWidgets('a public provider-only owned cover reaches the book detail',
+      (tester) async {
+    const providerCover = 'https://assets.hardcover.app/edition/1/cover.jpg';
+    final (:router, container: _) = await _pumpRouter(
+      tester,
+      ownedCover: providerCover,
+    );
+    router.go('/detail/book/29749107');
+    await tester.pumpAndSettle();
+    final cover = tester.widget<CachedImage>(
+      find
+          .descendant(
+            of: find.byType(RequesterBookDetailScreen),
+            matching: find.byType(CachedImage),
+          )
+          .first,
+    );
+    expect(cover.url, providerCover);
+    expect(cover.headers, isNull);
+  });
+
   testWidgets('an admin link requires an exact live foreign id match',
       (tester) async {
     final (:router, container: _) =

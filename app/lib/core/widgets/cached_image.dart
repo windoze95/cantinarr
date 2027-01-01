@@ -290,6 +290,9 @@ class CachedImage extends StatelessWidget {
   /// Optional request headers (e.g. a bearer token for the backend proxy).
   final Map<String, String>? headers;
 
+  /// An optional second, independently resolved image for the same item.
+  final ImageSource? fallbackSource;
+
   final BoxFit fit;
 
   /// Icon shown for an empty url or a load failure.
@@ -303,6 +306,7 @@ class CachedImage extends StatelessWidget {
     super.key,
     required this.url,
     this.headers,
+    this.fallbackSource,
     this.fit = BoxFit.cover,
     this.icon = Icons.image_outlined,
     this.iconSize = 20,
@@ -317,6 +321,19 @@ class CachedImage extends StatelessWidget {
     alignment: Alignment.center,
     child: Icon(icon, color: AppTheme.textSecondary, size: iconSize),
   );
+
+  Widget _loadFailed() {
+    final alt = fallbackSource;
+    if (alt == null || alt.url == url) return _fallback();
+    return CachedImage(
+        url: alt.url,
+        headers: alt.headers,
+        fit: fit,
+        width: width,
+        height: height,
+        icon: icon,
+        iconSize: iconSize);
+  }
 
   Widget _image(ImageSource source, {String? cacheScope}) {
     if (kIsWeb || source.headers?.isNotEmpty == true) {
@@ -334,7 +351,7 @@ class CachedImage extends StatelessWidget {
         height: height,
         frameBuilder: (_, child, frame, synchronouslyLoaded) =>
             synchronouslyLoaded || frame != null ? child : _fallback(),
-        errorBuilder: (_, __, ___) => _fallback(),
+        errorBuilder: (_, __, ___) => _loadFailed(),
       );
     }
     return CachedNetworkImage(
@@ -350,14 +367,14 @@ class CachedImage extends StatelessWidget {
       // Keep the same fallback visible while the network image resolves. A
       // blank rectangle briefly reads as a missing cover on slower devices.
       placeholder: (_, __) => _fallback(),
-      errorWidget: (_, __, ___) => _fallback(),
+      errorWidget: (_, __, ___) => _loadFailed(),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final src = url;
-    if (src == null || src.isEmpty) return _fallback();
+    if (src == null || src.isEmpty) return _loadFailed();
     if (!kIsWeb && (headers?.isNotEmpty != true)) {
       return _image((url: src, headers: headers));
     }
