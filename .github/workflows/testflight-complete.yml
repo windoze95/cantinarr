@@ -26,7 +26,8 @@ jobs:
     env:
       PRODUCER: ${{ inputs.producer || github.event.workflow_run.id }}
       ATTEMPT: ${{ github.event.workflow_run.run_attempt || 1 }}
-      IOS_READY: ${{ vars.IOS_PUBLISHING_READY }}
+      IOS_READY: ${{ vars.IOS_NONPRODUCTION_READY }}
+      IOS_PREVIEW_READY: ${{ vars.IOS_PUBLISHING_READY }}
     steps:
       - uses: actions/checkout@v4
         with:

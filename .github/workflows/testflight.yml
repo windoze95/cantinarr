@@ -17,7 +17,8 @@ on:
       # Listing copy/screenshots sync via storelisting.yml — no build needed.
       - "!app/ios/fastlane/metadata/**"
       - "!app/ios/fastlane/screenshots/**"
-      - ".github/workflows/testflight.yml"
+      # Store listing/review code is loaded only by the publisher lanes.
+      - "!app/ios/fastlane/store_release.rb"
       - ".github/workflows/prepare-mobile.yml"
       - "scripts/release_control.py"
       - "scripts/testflight_distribute.py"
