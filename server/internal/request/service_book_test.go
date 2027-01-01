@@ -690,14 +690,17 @@ func TestBookRequestFormatLeavesEditionsToProfile(t *testing.T) {
 					},
 					"editions":[
 						{"id":1,"foreignEditionId":"edition-ebook","titleSlug":"ebook","title":"Kindle Edition","format":"Kindle Edition","language":"eng","links":[{"url":"https://example.com","name":"Goodreads"}],"images":[{"url":"/cover.jpg","coverType":"cover"}]},
-						{"id":2,"foreignEditionId":"edition-audio","titleSlug":"audio","title":"Audiobook","format":"Audible Audio","language":"spa","monitored":true,"manualAdd":true,"links":null}
+						{"id":2,"foreignEditionId":"hc:edition:123","hardcoverEditionId":123,"titleSlug":"audio","title":"Audiobook","format":"Audible Audio","readingFormatId":2,"narratorNames":["Luis García"],"language":"spa","monitored":true,"manualAdd":true,"links":null},
+						{"id":3,"foreignEditionId":"hc:edition:456","hardcoverEditionId":456,"titleSlug":"audio-eng","title":"Audiobook","format":"Audible Audio","readingFormatId":2,"narratorNames":["Marc Thompson"],"language":"eng","monitored":true,"manualAdd":true}
 					]
 				}
 			]`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/qualityprofile":
 			_, _ = w.Write([]byte(`[{"id":11,"name":"Any"}]`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/metadataprofile":
-			_, _ = w.Write([]byte(`[{"id":22,"name":"Standard"}]`))
+			// The Spanish recording is ineligible under this profile. The stub
+			// captures the add payload; it does not perform edition selection.
+			_, _ = w.Write([]byte(`[{"id":22,"name":"English Only"}]`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/rootfolder":
 			_, _ = w.Write([]byte(`[{"id":33,"path":"/books","accessible":true}]`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/book":
@@ -730,7 +733,10 @@ func TestBookRequestFormatLeavesEditionsToProfile(t *testing.T) {
 	// Format intent is carried by Chaptarr's book-level flags (this fork tracks
 	// ebook vs audiobook per book, not per edition).
 	if got := addBody["anyEditionOk"]; got != true {
-		t.Fatalf("anyEditionOk = %v, want automatic edition selection", got)
+		t.Errorf("anyEditionOk = %v, want automatic edition selection", got)
+	}
+	if got := addBody["monitored"]; got != true {
+		t.Fatalf("book monitored = %v, want true", got)
 	}
 	if got := addBody["mediaType"]; got != "audiobook" {
 		t.Fatalf("mediaType = %v, want audiobook", got)
@@ -740,6 +746,9 @@ func TestBookRequestFormatLeavesEditionsToProfile(t *testing.T) {
 	}
 	if got := addBody["ebookMonitored"]; got != false {
 		t.Fatalf("ebookMonitored = %v, want false for audiobook request", got)
+	}
+	if got := addBody["audiobookMetadataProfileId"]; got != float64(22) {
+		t.Fatalf("audiobookMetadataProfileId = %v, want English Only profile (22)", got)
 	}
 	if addBody["title"] != "Star Wars: Heir to the Empire" {
 		t.Fatalf("title = %v, want Star Wars: Heir to the Empire", addBody["title"])
@@ -754,21 +763,36 @@ func TestBookRequestFormatLeavesEditionsToProfile(t *testing.T) {
 	// Editions are round-tripped without manual selection so Chaptarr's NOT NULL
 	// links/images columns are satisfied; format is no longer chosen per edition.
 	editions, ok := addBody["editions"].([]any)
-	if !ok || len(editions) != 2 {
-		t.Fatalf("editions = %#v, want 2 editions", addBody["editions"])
+	if !ok || len(editions) != 3 {
+		t.Fatalf("editions = %#v, want 3 editions", addBody["editions"])
 	}
 	ebook := editions[0].(map[string]any)
 	audio := editions[1].(map[string]any)
-	for i, ed := range []map[string]any{ebook, audio} {
+	for _, edition := range editions {
+		ed := edition.(map[string]any)
 		if ed["monitored"] != false {
-			t.Fatalf("edition[%d] monitored = %v, want false (book-level request without a pin)", i, ed["monitored"])
+			t.Errorf("edition %v monitored = %v, want false (book-level request without a pin)", ed["foreignEditionId"], ed["monitored"])
 		}
 		if ed["manualAdd"] != false {
-			t.Fatalf("edition[%d] manualAdd = %v, want false", i, ed["manualAdd"])
+			t.Errorf("edition %v manualAdd = %v, want false", ed["foreignEditionId"], ed["manualAdd"])
 		}
 	}
-	if audio["foreignEditionId"] != "edition-audio" || audio["titleSlug"] != "audio" {
-		t.Fatalf("audiobook edition = %#v, want foreignEditionId/titleSlug preserved", audio)
+	for i, want := range []struct {
+		id, hardcoverID                          float64
+		foreignID, titleSlug, language, narrator string
+	}{
+		{2, 123, "hc:edition:123", "audio", "spa", "Luis García"},
+		{3, 456, "hc:edition:456", "audio-eng", "eng", "Marc Thompson"},
+	} {
+		ed := editions[i+1].(map[string]any)
+		if ed["id"] != want.id || ed["hardcoverEditionId"] != want.hardcoverID ||
+			ed["foreignEditionId"] != want.foreignID || ed["titleSlug"] != want.titleSlug ||
+			ed["readingFormatId"] != float64(2) || ed["language"] != want.language {
+			t.Errorf("audiobook edition %s = %#v, want identity, reading format and language preserved", want.foreignID, ed)
+		}
+		if names, ok := ed["narratorNames"].([]any); !ok || len(names) != 1 || names[0] != want.narrator {
+			t.Errorf("edition %s narratorNames = %#v, want [%q]", want.foreignID, ed["narratorNames"], want.narrator)
+		}
 	}
 	// Regression guard for the SQLite "NOT NULL constraint failed: Editions.Links/Images"
 	// add failure: links/images must survive the round-trip, and be defaulted to
