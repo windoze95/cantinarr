@@ -3119,14 +3119,16 @@ func buildBookLiveProjection(client *chaptarr.Client) (*bookLiveProjection, erro
 		}
 		projection.Records[book.ID] = bookLiveRecord{Status: status, ForeignID: book.ForeignBookID, Format: recordFormat(book)}
 	}
-	foreignIDs := make(map[string]bool)
+	// Group native IDs before resolving their format records. Scanning the
+	// complete inventory for each work was quadratic in library size.
+	groups := make(map[string][]chaptarr.Book)
 	for _, book := range books {
 		if book.ForeignBookID != "" {
-			foreignIDs[book.ForeignBookID] = true
+			groups[book.ForeignBookID] = append(groups[book.ForeignBookID], book)
 		}
 	}
-	for id := range foreignIDs {
-		_, records, unresolved := recordsForForeignID(books, id)
+	for id, group := range groups {
+		_, records, unresolved := recordsForForeignID(group, id)
 		if unresolved {
 			projection.Unresolved[id] = true
 			continue
