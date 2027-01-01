@@ -102,12 +102,18 @@ func (s *Service) acceptMonitoredBookSearch(id int64, format, token string, book
 // Never replay a previously claimed search, even if provider state changed.
 func (s *Service) priorBookSearch(id int64, instanceID, foreignID, format string, recordID int) (string, error) {
 	var phase string
-	err := s.db.QueryRow(`SELECT d.book_search_phase FROM request_dispatch d JOIN request_log r ON r.id=d.request_id
+	var savedRecord int
+	err := s.db.QueryRow(`SELECT d.book_search_phase,d.book_record_id FROM request_dispatch d JOIN request_log r ON r.id=d.request_id
  WHERE r.media_type='book' AND r.instance_id=? AND d.format=? AND d.book_search_phase!=''
  AND (r.id=? OR r.foreign_id=? OR d.canonical_foreign_id=? OR (? > 0 AND d.book_record_id=?))
- ORDER BY CASE d.book_search_phase WHEN 'claimed' THEN 0 ELSE 1 END LIMIT 1`, instanceID, format, id, foreignID, foreignID, recordID, recordID).Scan(&phase)
+ ORDER BY CASE d.book_search_phase WHEN 'claimed' THEN 0 ELSE 1 END LIMIT 1`, instanceID, format, id, foreignID, foreignID, recordID, recordID).Scan(&phase, &savedRecord)
 	if err == sql.ErrNoRows {
 		return "", nil
+	}
+	if err == nil && phase == "accepted" && recordID > 0 && savedRecord != recordID {
+		// The accepted operation belongs to a different native record. Do
+		// not treat it as evidence of success for this replacement.
+		return "claimed", nil
 	}
 	return phase, err
 }

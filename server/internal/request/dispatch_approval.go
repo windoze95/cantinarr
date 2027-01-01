@@ -56,11 +56,19 @@ func (s *Service) reconcileBookApprovals(ctx context.Context) {
 			continue
 		}
 		for format, status := range live {
-			if (status != StatusRequested && status != StatusDownloading) || len(records[format]) != 1 {
+			if status != StatusRequested && status != StatusDownloading {
+				continue
+			}
+			phase, e := s.priorBookSearch(id, instanceID, canonicalID, format, 0)
+			if e != nil || phase == "claimed" {
+				delete(live, format)
+				continue
+			}
+			if len(records[format]) != 1 {
 				continue
 			}
 			rec := records[format][0]
-			phase, e := s.priorBookSearch(id, instanceID, canonicalID, format, rec.ID)
+			phase, e = s.priorBookSearch(id, instanceID, canonicalID, format, rec.ID)
 			if e != nil || phase == "claimed" {
 				delete(live, format)
 				continue

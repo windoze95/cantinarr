@@ -268,13 +268,8 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 		}
 		id := covered[f]
 		free := req.quotaFree[f] != ""
-		work := ""
-		if req.quotaBookFirst[f] {
-			work = "book_first_search"
-		}
 		if id != 0 {
-			// A known alias follows the accepted unit's identity. Only the
-			// same pre-upgrade subscriber is grandfathered, never a new one.
+			// A known alias follows the accepted acquisition identity.
 			var priorKey string
 			e := tx.QueryRow(`SELECT unit_key FROM request_quota_items WHERE request_id=? AND book_format=? LIMIT 1`, id, f).Scan(&priorKey)
 			if e == nil {
@@ -286,15 +281,9 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 				// A pending book format is one acquisition. Additional
 				// subscriptions share its reservation rather than charge again.
 				free = true
-				var acquisitionWork string
-				if e := tx.QueryRow(`SELECT work FROM request_quota_items WHERE request_id=? AND book_format=? AND released_at IS NULL AND charge_id IS NOT NULL LIMIT 1`, id, f).Scan(&acquisitionWork); e == nil {
-					work = acquisitionWork
-				} else if e != sql.ErrNoRows {
-					return nil, false, e
-				}
 			}
 		}
-		units = append(units, requestquota.Unit{Key: requestquota.Key{MediaType: req.MediaType, BookFormat: f}, RequestID: id, InstanceID: instanceID, UnitKey: key, Free: free, Work: work})
+		units = append(units, requestquota.Unit{Key: requestquota.Key{MediaType: req.MediaType, BookFormat: f}, RequestID: id, InstanceID: instanceID, UnitKey: key, Free: free})
 	}
 	preview, _, err := s.Quotas.Price(tx, userID, units)
 	if err != nil {
@@ -416,7 +405,7 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 		if u.MediaType != "book" || !u.Free {
 			continue
 		}
-		if _, err = tx.Exec(`UPDATE request_quota_items SET charge_id=(SELECT charge_id FROM request_quota_items WHERE request_id=? AND book_format=? AND charge_id IS NOT NULL AND released_at IS NULL LIMIT 1) WHERE request_id=? AND user_id=? AND book_format=? AND charge_id IS NULL`, u.RequestID, u.BookFormat, u.RequestID, userID, u.BookFormat); err != nil {
+		if _, err = tx.Exec(`UPDATE request_quota_items SET charge_id=(SELECT charge_id FROM request_quota_items WHERE request_id=? AND book_format=? AND charge_id IS NOT NULL AND released_at IS NULL LIMIT 1) WHERE request_id=? AND user_id=? AND book_format=? AND charge_id IS NULL AND released_at IS NULL`, u.RequestID, u.BookFormat, u.RequestID, userID, u.BookFormat); err != nil {
 			return nil, false, err
 		}
 	}

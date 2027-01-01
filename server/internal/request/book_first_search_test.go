@@ -126,7 +126,24 @@ func TestMonitoredBookFirstSearchGuards(t *testing.T) {
 			}))
 			defer srv.Close()
 			svc, uid := newChaptarrBookTestService(t, srv.URL)
-			out, err := svc.createAndDispatchForTest(uid, &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook})
+			req := func() *CreateRequest {
+				return &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook}
+			}
+			if tc.name == "ambiguous queue target first" || tc.name == "ambiguous queue target last" {
+				admin := createTestAdmin(t, svc)
+				quotaLimit(t, svc, admin, uid, "book", "ebook", 0)
+				preview, err := svc.PreviewRequest(uid, req())
+				if err != nil || preview.Fits {
+					t.Fatalf("ambiguous queue preview=%+v err=%v", preview, err)
+				}
+				_, err = svc.CreateMediaRequest(uid, req())
+				quotaMustExceed(t, err)
+				if commands.Load() != 0 || quotaRows(t, svc, "request_dispatch") != 0 {
+					t.Fatal("ambiguous queue bypassed zero allowance")
+				}
+				quotaLimit(t, svc, admin, uid, "book", "ebook", 1)
+			}
+			out, err := svc.createAndDispatchForTest(uid, req())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -282,5 +299,26 @@ func TestMonitoredBookSearchRevokedGrantDoesNotClaim(t *testing.T) {
 	}
 	if commands.Load() != 0 || phase != "" {
 		t.Fatalf("revoked command=%d phase=%s", commands.Load(), phase)
+	}
+	if _, err = svc.db.Exec(`INSERT INTO user_instance_grants(user_id,instance_id) VALUES(?,?)`, uid, out.InstanceID); err != nil {
+		t.Fatal(err)
+	}
+	svc = NewService(svc.db, svc.registry, nil, nil)
+	if _, err = svc.DeliveryAction(context.Background(), uid, out.RequestID, "retry", ""); err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepDispatch(context.Background())
+	if commands.Load() != 1 {
+		t.Fatalf("restored access commands=%d", commands.Load())
+	}
+}
+
+func TestMonitoredBookFirstSearchOmittedHistoryNeedsPositiveCapability(t *testing.T) {
+	var books []chaptarr.Book
+	if err := json.Unmarshal([]byte(`[{"id":71,"statistics":{"bookFileCount":0}},{"id":72,"lastSearchTime":null}]`), &books); err != nil {
+		t.Fatal(err)
+	}
+	if bookFirstSearchEligible(books, books[0]) {
+		t.Fatal("missing history plus null is not capability proof")
 	}
 }

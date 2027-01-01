@@ -578,7 +578,6 @@ type CreateRequest struct {
 	// requests cannot bypass season-choice policy or supply native IDs.
 	tvLibraryScope *tvLibraryScope
 	quotaFree      map[string]string
-	quotaBookFirst map[string]bool
 	quotaKey       string
 	previewOnly    bool
 	quotaPreview   *requestquota.Preview
@@ -1195,7 +1194,6 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 		return nil, errors.New("request_mode applies only to movies and TV")
 	}
 	req.quotaFree, req.quotaKey, req.quotaPreview = nil, "", nil
-	req.quotaBookFirst = nil
 	var authErr error
 	req.authority, authErr = requestAuthority(s.db, userID)
 	if authErr != nil {
