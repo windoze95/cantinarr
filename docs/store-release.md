@@ -296,10 +296,30 @@ All TestFlight uploads/submissions/listing writes share `testflight-deploy`; all
 and one pending member, so a later request can replace a pending request; inspect the selected
 run and dispatch again if it was cancelled. These are publishing locks, not a durable job queue.
 
+Robot sequences merges around the writes that still depend on the current source. Hold the
+relevant ref through the Docker registry push, through all requested Play track commits, and
+through listing writes. For TestFlight upload alone, wait for the accepted upload and its
+receipt. Public Beta completion has separate guards for What to Test, beta review submission,
+group assignment, and the completion receipt. Do not hold unrelated merges merely for store
+processing or review. If a later guarded write is still required, recheck its source and
+ownership before proceeding.
+
+For example, Docker run `53179788013` was superseded by the `AGENTS.md`-only merge `0f93fdf`.
+It correctly stopped before publishing, and that push did not trigger a successor. To catch up
+`edge`, dispatch the stock Docker workflow on current `main` after its exact CI passes. Verify
+the published revision and both architectures. Do not rerun the superseded run or move a
+stable tag.
+
 For TestFlight retry **Complete TestFlight** only, with `producer` set to the original successful
-upload run ID. Never rerun the producer: only its first attempt is eligible. A new upload dispatch
-allocates a new number. Test and record that new build. For a Play upload that reached alpha before a later promotion failed: a fresh
-build run allocates a new version code, and only a fully successful run is eligible for production.
+upload run ID. Dispatch from fresh protected `main`. An accepted main beta can recover after
+changes limited to `AGENTS.md`, `README.md`, or Markdown under `docs/`. Completion uses the
+original upload, exact CI and notes, and stops for a release freeze, a policy change, or a
+newer or possibly overlapping upload. This exception does not apply to previews, candidates
+or production. An upload predating the current evidence policy can still fail its policy
+check. Never rerun the producer or dispatch a replacement just to complete it. A higher build
+number cannot reopen a closed Apple train such as `1.4.2`. For a Play upload that reached alpha
+before a later promotion failed, a fresh build run allocates a new version code. Only a fully
+successful run is eligible for production.
 Failed-job retries can use a receipt from an earlier successful job in that same run. Store
 submissions never silently substitute a different build. If branch ownership or source changed,
 dispatch the current source instead of retrying an obsolete one.
@@ -674,9 +694,13 @@ selection. Run full CI, not a partial rerun, when fresh checkout evidence is req
    values first: non-main and tag deployments must be denied; candidate/preview jobs must see
    no publisher key, privileged jobs no signing key. Verify missing flags, missing issuer, stale
    merge, forged receipt and upload-only selection fail closed. Never print secret values.
-4. Enable environment variables `IOS_UPLOAD_READY=true` in the two upload environments and
-   `IOS_PUBLISHING_READY=true` only in `appstore-publishing` after verification. Exercise an
-   authorized future build and readback. To roll back, clear readiness, stop new dispatches,
+4. Enable `IOS_UPLOAD_READY=true` in an upload environment only when authorizing uploads there.
+   In `appstore-publishing`, `IOS_NONPRODUCTION_READY=true` authorizes beta/candidate completion
+   and listing sync. It does not authorize uploads, preview completion or production. Enable
+   `IOS_PUBLISHING_READY=true` separately only when authorizing production operations; preview
+   completion also needs that flag and the existing owner-approved preview producer. Retain
+   environment protection and do not set either flag as a repository or organization fallback.
+   Exercise an authorized future build and readback. To roll back, clear readiness, stop new dispatches,
    drain running jobs, reconcile existing Apple writes and revoke suspect credentials. Restore
    only reviewed main policy; never restore broad secret access or replay an uncertain write.
 
@@ -694,6 +718,9 @@ checks the live predecessor first and then checks the new version before any fur
 If the new version's review details are missing or differ, the workflow stops after creation.
 Standalone listing sync does not require production readiness inputs. Both listing sync and
 production require App Store Connect to confirm the target has no phased release configured.
+When App Store Connect returns several historical live versions, both use the unique highest
+numeric version for the predecessor notes and creation checks. Invalid live version strings,
+a tie for the highest version, or a target that is not strictly newer stop before any write.
 Even an inactive phased release, a scheduled hold, or an unreadable rollout setting stops the
 workflow. The workflow leaves existing phases and holds in place. Ask the release owner to
 review the target in App Store Connect if a guard stops the run.
@@ -702,7 +729,12 @@ Do not adopt or cancel another draft. `ios-submit-intent-<build-id>` precedes su
 `appstore-submission-1` records the verified submission ID, date, state, item and source.
 
 **Observe App Store review** (`appstore-status.yml`) reads the most recent retained intent every
-six hours, or accepts `submission_run` from main, even after the freeze ends. It only reads Apple.
+six hours, or accepts `submission_run` from main, even after the freeze ends. A scheduled run
+with no retained intent stops before Apple access and does not need publishing readiness.
+Explicit dispatches and observations still require protected current main, publishing readiness
+and valid evidence. The observer only reads Apple. If `appstore-release.yml` is disabled,
+**Release approved coordinated App Store build** is not a substitute for submission: it can only release a
+previously approved manual submission and remains separately guarded by the same production flag.
 For a coordinated launch dispatch `appstore-coordinate.yml` on main with the same `build_run`,
 successful `submission_run` and `confirm=release` while the freeze still holds. This requires
 that exact approved item, manual Pending Developer Release, unchanged content, no configured
