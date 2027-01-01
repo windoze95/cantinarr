@@ -90,11 +90,11 @@ class _TVStatusBuilder extends ConsumerWidget {
   }
 }
 
-/// A card that comes back on screen shows its last known status until the
-/// refreshed one arrives. The cache is replaced with the account, its grants
-/// and its libraries, so an answer never crosses into another scope.
+/// A card keeps its status while it polls. After an invalidation, or when it
+/// comes back on screen, only the cache knows whether the last known status may
+/// still be shown, so the value the provider held before is not used.
 LibraryStatus? _shownStatus(
     AsyncValue<LibraryStatus?> status, LibraryStatus? Function() lastKnown) {
   if (status.hasError) return unknownTVLibraryStatus;
-  return status.hasValue ? status.value : lastKnown();
+  return status is AsyncData<LibraryStatus?> ? status.value : lastKnown();
 }

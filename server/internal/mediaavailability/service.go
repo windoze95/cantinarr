@@ -256,6 +256,9 @@ func targetKey(targets []target) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
+func unknownResult(scopeRevision string) Result {
+	return Result{ScopeRevision: scopeRevision, Enabled: true, Known: false, Episodes: []Episode{}, Sources: []Source{}}
+}
 func cloneResult(r Result) Result {
 	r.Episodes = append([]Episode{}, r.Episodes...)
 	for i := range r.Episodes {
@@ -307,29 +310,37 @@ func (s *Service) Lookup(ctx context.Context, user int64, q mediaserver.ItemQuer
 		return empty, err
 	}
 	if targetKey(current) != targetKey(targets) {
-		return Result{ScopeRevision: targetKey(current), Enabled: true, Known: false, Episodes: []Episode{}, Sources: []Source{}}, nil
+		return unknownResult(targetKey(current)), nil
 	}
 	return cloneResult(f.result), f.err
 }
 
 // runLookup completes f. A scan or configuration change that overtakes the
 // check makes its evidence obsolete, so it checks once more against the new
-// inventory. Only an inventory that keeps changing is reported as unknown.
+// inventory. The change may also have taken this user's access away, and a
+// former target must not be asked again. That, and an inventory that keeps
+// changing, is reported as unknown.
 func (s *Service) runLookup(ctx context.Context, key string, f *lookupFlight, user int64, q mediaserver.ItemQuery, targets []target, fresh bool) {
 	s.mu.Lock()
 	generation := s.generation
 	s.mu.Unlock()
 	result, err := s.lookup(ctx, user, q, targets, fresh)
 	s.mu.Lock()
+	overtaken := generation != s.generation
+	generation = s.generation
+	s.mu.Unlock()
+	if overtaken {
+		var current []target
+		if current, err = s.targets(user); err != nil || targetKey(current) != targetKey(targets) {
+			result = unknownResult(targetKey(current))
+		} else {
+			result, err = s.lookup(ctx, user, q, targets, fresh)
+		}
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
 	if generation != s.generation {
-		generation = s.generation
-		s.mu.Unlock()
-		result, err = s.lookup(ctx, user, q, targets, fresh)
-		s.mu.Lock()
-	}
-	if generation != s.generation {
-		result = Result{ScopeRevision: result.ScopeRevision, Enabled: true, Known: false, Episodes: []Episode{}, Sources: []Source{}}
+		result = unknownResult(result.ScopeRevision)
 	}
 	f.result, f.err = result, err
 	delete(s.flights, key)
@@ -492,7 +503,7 @@ func (s *Service) lookup(ctx context.Context, user int64, q mediaserver.ItemQuer
 		return result, e
 	}
 	if targetKey(current) != targetKey(targets) {
-		return Result{ScopeRevision: targetKey(current), Enabled: true, Known: false, Episodes: []Episode{}, Sources: []Source{}}, nil
+		return unknownResult(targetKey(current)), nil
 	}
 	for n, a := range answers {
 		result.Sources = append(result.Sources, a.source)

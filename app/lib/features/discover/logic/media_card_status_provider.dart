@@ -13,7 +13,7 @@ import 'cover_4k_badges_provider.dart';
 import 'search_library_status.dart';
 import 'tv_card_status_provider.dart';
 
-/// Who is asking, and which library answers. Only a change here makes the last
+/// Who is asking, and which libraries answer. Only a change here makes the last
 /// known badges somebody else's; tokens are deliberately left out.
 final _mediaCardScopeProvider =
     Provider.family<({String? instanceId, String identity}), MediaType>(
@@ -32,6 +32,8 @@ final _mediaCardScopeProvider =
                   user?.permissions,
                   user?.child,
                   user?.contentLimits?.toJson(),
+                  for (final instance in connection?.instances ?? [])
+                    [instance.id, instance.isDefault],
                 ]),
               );
             })));
@@ -46,7 +48,6 @@ final mediaCardStatusCacheProvider =
   final show4K = ref.watch(cover4KBadgesProvider);
   final service = RequestService(backendDio: ref.watch(backendClientProvider));
   final cache = TVCardStatusCache(
-      availableFor: const Duration(minutes: 10),
       now: ref.watch(tvCardStatusClockProvider),
       load: (tmdbId, token) => service.checkStatusDetail(tmdbId, type,
           instanceId: id,
@@ -55,20 +56,20 @@ final mediaCardStatusCacheProvider =
           cancelToken: token));
   cache.foreground = WidgetsBinding.instance.lifecycleState == null ||
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
-  // Every return to the app refreshes the session, which says nothing about
-  // the library. Changed access arrives as media_availability_changed.
-  ref.listen(authProvider, (_, __) => cache.refresh());
+  // Every return to the app refreshes the session. That alone is no reason to
+  // drop the badges; changed access arrives as media_availability_changed.
+  ref.listen(authProvider, (_, __) => cache.invalidate());
   ref.listen(libraryRefreshTickProvider, (_, __) => cache.invalidate());
   ref.listen(libraryChangedEventsProvider, (_, next) {
-    switch (next.valueOrNull?.type) {
-      case null:
-        return;
-      case 'media_availability_changed' || 'request_status_changed':
-        cache.invalidate();
-      default:
-        cache.refresh();
-    }
+    final event = next.valueOrNull;
+    if (event == null) return;
+    // It also follows a changed inventory and does not say which, so the badges
+    // go in both cases.
+    event.type == 'media_availability_changed'
+        ? cache.forget()
+        : cache.invalidate();
   });
+  followAccessEvents(ref, cache);
   WidgetsBinding.instance.addObserver(cache);
   ref.onDispose(() => WidgetsBinding.instance.removeObserver(cache));
   return cache;
@@ -87,7 +88,9 @@ final mediaCardStatusProvider = FutureProvider.autoDispose
   ref.onCancel(() => timer?.cancel());
   ref.onResume(() =>
       timer = Timer(cache.remainingFreshness(key.$2), ref.invalidateSelf));
-  final result = await cache.read(key.$2);
+  final read = cache.watch(key.$2);
+  ref.onDispose(read.release);
+  final result = await read.result;
   // Replacing the authorization scope cancels its pending cache reads. Their
   // completion is not a backend verdict for the replacement scope.
   if (disposed ||

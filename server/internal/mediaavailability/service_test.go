@@ -265,6 +265,63 @@ func TestLookupOvertakenByScanChecksAgain(t *testing.T) {
 	}
 }
 
+// The change that overtakes a check can be the end of this user's access. Then
+// there is nobody left to check again for, and the former target is left alone.
+func TestLookupOvertakenByLostAccessDoesNotAskAgain(t *testing.T) {
+	for _, kind := range []string{"household", "household libraries", "grant", "link", "connection", "scan selection"} {
+		t.Run(kind, func(t *testing.T) {
+			f, p := scanFixture(t)
+			grantHousehold(t, f)
+			if kind == "grant" || kind == "link" {
+				if _, e := f.db.Exec("INSERT INTO user_media_server_accounts(user_id,instance_id,remote_user_id,remote_username) VALUES(?,?,?,?)", f.user, f.inst.ID, "remote", "Alice"); e != nil {
+					t.Fatal(e)
+				}
+				if _, e := f.db.Exec("INSERT INTO user_instance_grants(user_id,instance_id) VALUES(?,?)", f.user, f.inst.ID); e != nil {
+					t.Fatal(e)
+				}
+			}
+			items := []mediaserver.InventoryItem{movieInventory("one", 1)}
+			p.set(items, nil, nil)
+			if e := f.svc.Scan(context.Background(), f.inst.ID); e != nil {
+				t.Fatal(e)
+			}
+			p.set(items, nil, func() {
+				var e error
+				switch kind {
+				case "household":
+					_, e = f.db.Exec("DELETE FROM media_availability_households WHERE user_id=?", f.user)
+				case "household libraries":
+					_, e = f.db.Exec(`UPDATE media_availability_households SET library_ids='["tv"]' WHERE user_id=?`, f.user)
+				case "grant":
+					_, e = f.db.Exec("DELETE FROM user_instance_grants WHERE user_id=?", f.user)
+				case "link":
+					_, e = f.db.Exec("UPDATE user_media_server_accounts SET remote_user_id='different' WHERE user_id=?", f.user)
+				case "connection":
+					f.inst.URL = "http://changed.invalid"
+					e = f.store.Update(f.inst)
+				case "scan selection":
+					f.inst.MediaServerConfig.AvailabilityScan.LibraryIDs = []string{"tv"}
+					e = f.store.Update(f.inst)
+				}
+				if e != nil {
+					t.Error(e)
+				}
+				f.svc.Invalidate("")
+			})
+			r, e := f.svc.Lookup(context.Background(), f.user, mediaserver.ItemQuery{MediaType: "movie", TMDBID: 1}, false)
+			if e != nil || r.Movie || r.Known || len(r.Sources) != 0 {
+				t.Fatalf("lost access leaked: %+v %v", r, e)
+			}
+			if current, e := f.svc.ScopeRevision(f.user); e != nil || r.ScopeRevision != current {
+				t.Fatalf("revision=%q want %q (%v)", r.ScopeRevision, current, e)
+			}
+			if v, c := p.verifyCalls.Load(), p.catalogCalls.Load(); v != 1 || c != 0 {
+				t.Fatalf("former target asked again: verify=%d catalog=%d", v, c)
+			}
+		})
+	}
+}
+
 func TestLookupStaysUnknownWhileInventoryKeepsChanging(t *testing.T) {
 	f, p := scanFixture(t)
 	grantHousehold(t, f)
