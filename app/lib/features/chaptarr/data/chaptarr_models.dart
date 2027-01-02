@@ -232,10 +232,11 @@ class ChaptarrAuthor {
   String? get portraitUrl {
     final poster = images.where((i) => i.coverType == 'poster');
     for (final image in [...poster, ...images]) {
-      final remote = image.remoteUrl?.trim();
-      if (remote != null && remote.isNotEmpty) return remote;
-      final local = image.url?.trim();
-      if (local != null && local.isNotEmpty) return local;
+      final remote = safeBookProviderCover(image.remoteUrl);
+      if (remote != null) return remote;
+      final local =
+          safeBookLocalCover(image.url) ?? safeBookProviderCover(image.url);
+      if (local != null) return local;
     }
     return null;
   }
@@ -293,19 +294,23 @@ class ChaptarrImage {
       };
 }
 
-/// Picks a remote cover URL from a list of images, preferring `cover`/`poster`
-/// art and falling back to the first image with a URL. Returns the raw `url`
-/// field (this fork populates `url`, not `remoteUrl`) — absolute for author art,
-/// relative (`/MediaCover/...`) for book covers, which the UI resolves through
-/// the backend proxy via `chaptarrImageSource`.
+/// Picks the first client-safe URL in cover/poster preference order.
+/// Relative MediaCover paths remain on the authenticated instance proxy;
+/// public provider artwork is resolved independently.
 String? _pickCoverUrl(List<ChaptarrImage> images) {
-  bool hasUrl(ChaptarrImage i) => i.url != null && i.url!.isNotEmpty;
+  String? usable(ChaptarrImage image) =>
+      safeBookLocalCover(image.url) ?? safeBookProviderCover(image.url);
   for (final type in ['cover', 'poster']) {
-    final match = images.where((i) => i.coverType == type && hasUrl(i));
-    if (match.isNotEmpty) return match.first.url;
+    for (final image in images.where((i) => i.coverType == type)) {
+      final candidate = usable(image);
+      if (candidate != null) return candidate;
+    }
   }
-  final withUrl = images.where(hasUrl);
-  return withUrl.isNotEmpty ? withUrl.first.url : null;
+  for (final image in images) {
+    final candidate = usable(image);
+    if (candidate != null) return candidate;
+  }
+  return null;
 }
 
 class ChaptarrAuthorStatistics {
@@ -626,16 +631,19 @@ class ChaptarrBook {
   String? get coverUrl => _pickCoverUrl(images);
 
   /// External metadata-provider artwork suitable for a requester client.
-  /// Unlike `url`, `remoteUrl` never points at the private Chaptarr origin.
+  /// A malformed or library-origin remoteUrl is skipped, not trusted.
   String? get remoteCoverUrl {
-    bool hasRemote(ChaptarrImage image) =>
-        safeBookProviderCover(image.remoteUrl) != null;
     for (final type in ['cover', 'poster']) {
-      final matches = images.where((i) => i.coverType == type && hasRemote(i));
-      if (matches.isNotEmpty) return matches.first.remoteUrl;
+      for (final image in images.where((i) => i.coverType == type)) {
+        final candidate = safeBookProviderCover(image.remoteUrl);
+        if (candidate != null) return candidate;
+      }
     }
-    final matches = images.where(hasRemote);
-    return matches.isNotEmpty ? matches.first.remoteUrl : null;
+    for (final image in images) {
+      final candidate = safeBookProviderCover(image.remoteUrl);
+      if (candidate != null) return candidate;
+    }
+    return null;
   }
 
   /// Best available synopsis, falling back to edition metadata when the book
@@ -1263,26 +1271,68 @@ class ChaptarrManualImportCandidate {
       };
 }
 
-/// Never forward a bearer or expose a private origin as public book artwork.
-String? safeBookProviderCover(String? candidate) {
-  final value = candidate?.trim() ?? '';
+/// Parse a candidate without carrying credential-like query keys into
+/// client-facing artwork. Keep the same boundary as the backend selector.
+Uri? _bookArtworkUri(String value) {
   final uri = Uri.tryParse(value);
-  if (uri == null ||
-      !{'http', 'https'}.contains(uri.scheme) ||
-      uri.userInfo.isNotEmpty ||
-      uri.port != (uri.scheme == 'https' ? 443 : 80)) {
+  if (value.isEmpty ||
+      uri == null ||
+      uri.authority.contains('@') ||
+      value.contains('#') ||
+      uri.pathSegments.any((segment) => segment.contains(r'\'))) {
     return null;
   }
-  final host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
   if (uri.queryParameters.keys.any((key) => RegExp(
           r'key|token|secret|password|auth|credential|signature',
           caseSensitive: false)
       .hasMatch(key))) {
     return null;
   }
+  return uri;
+}
+
+bool _hasUnsafeLocalPath(String value) {
+  try {
+    final decoded = Uri.decodeComponent(value.split('?').first);
+    return decoded.split('/').any((segment) => {'.', '..'}.contains(segment));
+  } on FormatException {
+    return true;
+  }
+}
+
+/// Only a relative MediaCover path may use the authenticated instance proxy.
+String? safeBookLocalCover(String? candidate) {
+  final value = candidate?.trim() ?? '';
+  final uri = _bookArtworkUri(value);
+  if (uri == null ||
+      uri.hasAuthority ||
+      uri.hasScheme ||
+      !value.startsWith('/MediaCover/') ||
+      // Uri normalizes dot segments; reject them before normalization too.
+      _hasUnsafeLocalPath(value)) {
+    return null;
+  }
+  return value;
+}
+
+/// Never forward a bearer or expose a private origin as public book artwork.
+String? safeBookProviderCover(String? candidate) {
+  final value = candidate?.trim() ?? '';
+  final uri = _bookArtworkUri(value);
+  if (uri == null ||
+      !{'http', 'https'}.contains(uri.scheme) ||
+      uri.port != (uri.scheme == 'https' ? 443 : 80)) {
+    return null;
+  }
+  // Reverse-proxied library origins can have a normal public hostname.
+  final pathSegments = uri.pathSegments.expand((segment) => segment.split('/'));
+  if (pathSegments.any((segment) =>
+      {'mediacover', 'mediacoverproxy'}.contains(segment.toLowerCase()))) {
+    return null;
+  }
+  final host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
   if (!host.contains('.') ||
       host.endsWith('.local') ||
-      host.endsWith('.local.') ||
       host.endsWith('.internal') ||
       host.endsWith('.lan') ||
       host.endsWith('.home') ||

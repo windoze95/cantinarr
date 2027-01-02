@@ -226,6 +226,34 @@ func TestBuildRecentBooksCoverStaysClientReachable(t *testing.T) {
 			want:   "",
 		},
 		{
+			name: "skips library-origin and credential-bearing candidates",
+			images: []chaptarr.Image{
+				{CoverType: "cover", RemoteURL: "https://library.example/chaptarr/api/v1/MediaCover/Books/7/cover.jpg"},
+				{CoverType: "cover", URL: "/MediaCover/Books/7/cover.jpg?apiKey=synthetic"},
+				{CoverType: "cover", RemoteURL: "https://images.example/cover.jpg?access_token=synthetic"},
+				{CoverType: "cover", RemoteURL: "https://images.example/safe.jpg"},
+				{CoverType: "fanart", RemoteURL: "https://images.example/fanart.jpg"},
+			},
+			want: "https://images.example/safe.jpg",
+		},
+		{
+			name: "all unsafe artwork is omitted",
+			images: []chaptarr.Image{
+				{CoverType: "cover", RemoteURL: "https://library.example/%4dediaCoverProxy/a.jpg"},
+				{CoverType: "cover", URL: "/MediaCover/Books/7/cover.jpg?token=synthetic"},
+				{CoverType: "poster", RemoteURL: "https://user:secret@images.example/a.jpg"},
+				{CoverType: "fanart", RemoteURL: "https://172.16.0.10/a.jpg"},
+			},
+			want: "",
+		},
+		{
+			name: "local cache-buster stays on the authenticated proxy",
+			images: []chaptarr.Image{
+				{CoverType: "cover", URL: "/MediaCover/Books/7/cover.jpg?v=2", RemoteURL: "https://images.example/safe.jpg"},
+			},
+			want: "/MediaCover/Books/7/cover.jpg?v=2",
+		},
+		{
 			name:   "no images at all",
 			images: nil,
 			want:   "",

@@ -635,6 +635,84 @@ void main() {
     expect(cover.headers, isNull);
   });
 
+  for (final metadataMatches in [true, false]) {
+    testWidgets(
+      'restricted reader fallback matches the exact local path: $metadataMatches',
+      (tester) async {
+        const local = '/MediaCover/Books/42/cover.jpg';
+        const provider = 'https://assets.hardcover.app/edition/1/cover.jpg';
+        final adapter = _BooksAdapter(
+          ownedCover: local,
+          lookupOverride: (term) async => [
+            {
+              'id': 0,
+              'title': 'Ahsoka',
+              'foreignBookId': '29749107',
+              'images': [
+                {
+                  'coverType': 'cover',
+                  'url': metadataMatches
+                      ? local
+                      : '/MediaCover/Books/99/cover.jpg',
+                  'remoteUrl': provider,
+                },
+              ],
+            },
+          ],
+        );
+        final (:router, container: _) = await _pumpRouter(
+          tester,
+          adapter: adapter,
+          authState: _exactDownloadBooksState(false),
+        );
+        router.go('/detail/book/29749107?instance_id=books');
+        await tester.pumpAndSettle();
+
+        final detail = find.byType(RequesterBookDetailScreen);
+        final primary = find.descendant(
+          of: detail,
+          matching: find.byWidgetPredicate(
+            (widget) =>
+                widget is CachedImage && widget.url?.endsWith(local) == true,
+          ),
+        );
+        final cover = tester.widget<CachedImage>(primary);
+        expect(cover.url, 'http://localhost/api/instances/books/api/v1$local');
+        expect(cover.headers, {'Authorization': 'Bearer access'});
+        expect(cover.fallbackSource?.url, metadataMatches ? provider : null);
+        expect(cover.fallbackSource?.headers, isNull);
+        expect(adapter.lookupTerms, ['29749107']);
+        expect(adapter.bookListReads, 0);
+        expect(find.byTooltip('Download eBook'), findsNothing);
+        expect(find.text('Manage book'), findsNothing);
+
+        // The widget test network rejects both local and provider requests.
+        // The route's own fallback must be independent, then end at the icon.
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+        final fallback = find.descendant(
+          of: primary,
+          matching: find.byWidgetPredicate(
+            (widget) => widget is CachedImage && widget.url == provider,
+          ),
+        );
+        if (metadataMatches) {
+          expect(fallback, findsOneWidget);
+          final alternate = tester.widget<CachedImage>(fallback);
+          expect(alternate.headers, isNull);
+          expect(alternate.fallbackSource, isNull);
+        } else {
+          expect(fallback, findsNothing);
+        }
+        expect(
+          find.descendant(of: primary, matching: find.byIcon(Icons.menu_book)),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets('an admin link requires an exact live foreign id match',
       (tester) async {
     final (:router, container: _) =
@@ -1076,6 +1154,7 @@ class _BooksAdapter implements HttpClientAdapter {
   final statusInstanceIds = <String>[];
   final statusForeignIds = <String>[];
   final lookupTerms = <String>[];
+  int bookListReads = 0;
   final requestBodies = <Map<String, dynamic>>[];
   final _requestedFormats = <String, String>{};
 
@@ -1242,6 +1321,7 @@ class _BooksAdapter implements HttpClientAdapter {
     } else if (options.path.endsWith('/api/v1/book/43')) {
       body = _liveBook(id: 43, mediaType: 'audiobook');
     } else if (options.path.endsWith('/api/v1/book')) {
+      bookListReads++;
       if (failBookRead) {
         return ResponseBody.fromString('{}', 503);
       }

@@ -2,7 +2,6 @@ package request
 
 import (
 	"encoding/json"
-	"net"
 	"net/url"
 	"sort"
 	"strings"
@@ -299,37 +298,10 @@ func clientReachableCover(book chaptarr.Book) string {
 // the record carries it; otherwise the first usable image does.
 func clientReachableImage(images []chaptarr.Image, preferred string) string {
 	usable := func(img chaptarr.Image) string {
-		local := strings.TrimSpace(img.URL)
-		parsedLocal, err := url.Parse(local)
-		if err == nil && parsedLocal.Host == "" && parsedLocal.Scheme == "" && strings.HasPrefix(parsedLocal.Path, "/MediaCover/") {
+		if local := clientSafeLocalBookCover(img.URL); local != "" {
 			return local
 		}
-		remote := strings.TrimSpace(img.RemoteURL)
-		parsed, err := url.Parse(remote)
-		if err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Hostname() != "" && parsed.User == nil {
-			if port := parsed.Port(); port != "" && (parsed.Scheme == "https" && port != "443" || parsed.Scheme == "http" && port != "80") {
-				return ""
-			}
-			for key := range parsed.Query() {
-				key = strings.ToLower(key)
-				for _, credential := range []string{"key", "token", "secret", "password", "auth", "credential", "signature"} {
-					if strings.Contains(key, credential) {
-						return ""
-					}
-				}
-			}
-			host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-			ip := net.ParseIP(host)
-			if ip != nil {
-				if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || !ip.IsGlobalUnicast() {
-					return ""
-				}
-			} else if !strings.Contains(host, ".") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".lan") || strings.HasSuffix(host, ".home") {
-				return ""
-			}
-			return remote
-		}
-		return ""
+		return clientSafeProviderBookCover(img.RemoteURL)
 	}
 	for _, img := range images {
 		if img.CoverType == preferred {
@@ -344,4 +316,67 @@ func clientReachableImage(images []chaptarr.Image, preferred string) string {
 		}
 	}
 	return ""
+}
+
+// bookArtworkURL parses a candidate without carrying credential-like query
+// keys (including attached library API keys) into client-facing artwork.
+func bookArtworkURL(raw string) (string, *url.URL) {
+	value := strings.TrimSpace(raw)
+	parsed, err := url.Parse(value)
+	if err != nil || value == "" || parsed.User != nil ||
+		strings.Contains(value, "#") || strings.Contains(parsed.Path, "\\") {
+		return "", nil
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return "", nil
+	}
+	for key := range query {
+		key = strings.ToLower(key)
+		for _, credential := range []string{"key", "token", "secret", "password", "auth", "credential", "signature"} {
+			if strings.Contains(key, credential) {
+				return "", nil
+			}
+		}
+	}
+	return value, parsed
+}
+
+func clientSafeLocalBookCover(raw string) string {
+	value, parsed := bookArtworkURL(raw)
+	if parsed == nil || parsed.Host != "" || parsed.Scheme != "" ||
+		!strings.HasPrefix(value, "/MediaCover/") {
+		return ""
+	}
+	for _, segment := range strings.Split(parsed.Path, "/") {
+		if segment == "." || segment == ".." {
+			return ""
+		}
+	}
+	return value
+}
+
+func clientSafeProviderBookCover(raw string) string {
+	value, parsed := bookArtworkURL(raw)
+	if parsed == nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Hostname() == "" {
+		return ""
+	}
+	if port := parsed.Port(); port != "" && (parsed.Scheme == "https" && port != "443" || parsed.Scheme == "http" && port != "80") {
+		return ""
+	}
+	// A publicly named reverse proxy can still be a library origin. A
+	// MediaCover or MediaCoverProxy URL is not public provider artwork.
+	for _, segment := range strings.Split(parsed.Path, "/") {
+		if strings.EqualFold(segment, "MediaCover") || strings.EqualFold(segment, "MediaCoverProxy") {
+			return ""
+		}
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if !strings.Contains(host, ".") || strings.Trim(host, "0123456789.") == "" ||
+		strings.Contains(host, ":") || strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".lan") || strings.HasSuffix(host, ".home") {
+		return ""
+	}
+	return value
 }

@@ -520,11 +520,8 @@ class _RequesterBookDetailScreenState
     ChaptarrImageSource? fallbackCover;
     if (instanceId != null) {
       final rawOwnedCover = owned?.cover.trim() ?? '';
-      final ownedLocal =
-          rawOwnedCover.startsWith('/MediaCover/') ? rawOwnedCover : null;
-      final liveCover = live?.coverUrl;
-      final liveLocal =
-          liveCover?.startsWith('/MediaCover/') == true ? liveCover : null;
+      final ownedLocal = safeBookLocalCover(rawOwnedCover);
+      final liveLocal = safeBookLocalCover(live?.coverUrl);
       final ownedRemote = safeBookProviderCover(rawOwnedCover);
       final local = _firstText([
         ownedLocal,
@@ -540,9 +537,13 @@ class _RequesterBookDetailScreenState
         // Match the precise image entry rather than picking art from a
         // sibling edition simply because it has the same title.
         final matchingRemote = _firstText([
-          for (final record in _chaptarrRecords)
+          for (final record in [
+            ..._chaptarrRecords,
+            if (_metadata?.foreignBookId == widget.foreignId) _metadata!,
+          ])
             for (final image in record.images)
-              if (image.url == local) safeBookProviderCover(image.remoteUrl),
+              if (safeBookLocalCover(image.url) == local)
+                safeBookProviderCover(image.remoteUrl),
         ]);
         if (matchingRemote.isNotEmpty) {
           fallbackCover = chaptarrImageSource(ref, matchingRemote, instanceId);
