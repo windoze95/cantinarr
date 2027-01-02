@@ -324,6 +324,17 @@ Failed-job retries can use a receipt from an earlier successful job in that same
 submissions never silently substitute a different build. If branch ownership or source changed,
 dispatch the current source instead of retrying an obsolete one.
 
+One incident recovery is authorized for TestFlight producer `53224736116`, attempt 1,
+Cantinarr `1.5.0 (460)`. It requires a fresh **Complete TestFlight** dispatch on the reviewed
+single squash directly over the producer's main commit, with green CI on both exact checkouts.
+It expires at **2027-01-09 00:00 UTC** and also stops if main advances, a release branch takes
+ownership, either evidence source disagrees, or another upload could have superseded the build.
+This recovery accepts the one observed Apple upload time only when the exact build query,
+direct record and complete iOS upload history identify the same build. It cannot authorize a
+new upload or production submission. Keep main on the reviewed squash until the verified
+completion receipt is recorded. Remove the incident exception after completion or expiry;
+reconcile any partial writes by reading App Store Connect before deciding on further action.
+
 ## App catalogs
 
 Image channels publish an amd64 and arm64 index, except `pr-N` previews, which are amd64.
@@ -656,6 +667,13 @@ selected text blob, including PR and merge identity for previews. Public builds 
 timeout (45 minutes), a missing audience or unavailable evidence blocks completion. Retry
 completion after processing or approval; the job reads existing notes, review and membership
 before writes. Check actual tester access too. Never rerun an already recorded completion.
+
+For automatic main beta completion, GitHub can report creation of the two upload artifacts
+one second after their successful steps end. The repair requires the artifact ID in the
+matching attempt's step log and an adjacent, still-running trusted checkout for a rounded
+intent. If attribution is missing or ambiguous, completion stops. All other artifact types
+and workflows keep their existing timing checks. These checks establish publication evidence
+within the trusted workflow; they cannot prove binary origin on a compromised signing runner.
 
 Recording and production both require the original upload and its exact `ios-beta-<run>-1`
 completion. Old schema-1 receipts and combined records remain historical evidence; they do

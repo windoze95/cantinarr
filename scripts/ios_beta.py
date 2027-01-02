@@ -17,7 +17,13 @@ BUNDLE = "codes.julian.cantinarr"
 GROUP = "c0601f06-139f-4d1d-b95a-210f717af8b7"
 
 
-def verify(client, record, bid):
+def upload_time_matches(record, uploaded, *, exact_recovery=False):
+    if exact_recovery:
+        return uploaded in ("2027-01-02T01:10:43Z", "2027-01-02T01:10:43+00:00")
+    return date(record["upload_start"]) <= date(uploaded).replace(microsecond=0) <= date(record["upload_end"])
+
+
+def verify(client, record, bid, *, exact_recovery=False):
     preview = record["channel"] == "preview"
     version, number = record["version"], record["build_number"]
     require(tf.find_build(client, APP, version, number) == bid)
@@ -35,8 +41,8 @@ def verify(client, record, bid):
             and attrs["expired"] is False and date(attrs["expirationDate"]) > datetime.now(timezone.utc)
             and attrs["usesNonExemptEncryption"] is False
             and attrs["buildAudienceType"] == ("INTERNAL_ONLY" if preview else "APP_STORE_ELIGIBLE")
-            and date(record["upload_start"]) <= date(attrs["uploadedDate"]).replace(microsecond=0)
-            <= date(record["upload_end"]), "Apple upload does not match the sealed intent")
+            and upload_time_matches(record, attrs["uploadedDate"], exact_recovery=exact_recovery),
+            "Apple upload does not match the sealed intent")
     if not preview:
         require(tf.resolve_group(client, GROUP, "Public Beta") == ("Public Beta", APP, BUNDLE))
 
@@ -55,12 +61,12 @@ def check_upload_history(record):
                         "Cannot rule out a newer or overlapping TestFlight upload")
 
 
-def check_apple_upload_history(client, record, bid):
+def check_apple_upload_history(client, record, bid, *, exact_recovery=False):
     builds = client.get_all(f"/v1/builds?filter[app]={APP}&filter[preReleaseVersion.platform]=IOS&limit=200")
     selected = one(row for row in builds if row["id"] == bid)["attributes"]
     uploaded = date(selected["uploadedDate"])
     require(selected["version"] == record["build_number"]
-            and date(record["upload_start"]) <= uploaded.replace(microsecond=0) <= date(record["upload_end"]))
+            and upload_time_matches(record, selected["uploadedDate"], exact_recovery=exact_recovery))
     for row in builds:
         if row["id"] == bid:
             continue
@@ -70,7 +76,7 @@ def check_apple_upload_history(client, record, bid):
                 "A newer or ambiguous iOS build prevents completion recovery")
 
 
-def finish(client, record, notes, deadline, guard, *, recover_main=False):
+def finish(client, record, notes, deadline, guard, *, recover_main=False, exact_recovery=False):
     bid = tf.wait_for_build(client, APP, record["version"], record["build_number"], deadline)
     preview = record["channel"] == "preview"
     if preview:
@@ -86,8 +92,8 @@ def finish(client, record, notes, deadline, guard, *, recover_main=False):
 
     def check():
         if recover_main:
-            verify(client, record, bid)
-            check_apple_upload_history(client, record, bid)
+            verify(client, record, bid, exact_recovery=exact_recovery)
+            check_apple_upload_history(client, record, bid, exact_recovery=exact_recovery)
             guard()
         else:
             guard()
@@ -124,8 +130,8 @@ def finish(client, record, notes, deadline, guard, *, recover_main=False):
         require(tf.wait_for_processing(client, bid, deadline) in
                 {"BETA_APPROVED", "READY_FOR_BETA_TESTING", "IN_BETA_TESTING"},
                 "Beta review pending. Retry completion only after approval.")
-    check()
     require(copy()["attributes"]["whatsNew"] == notes)
+    check()
     return bid
 
 
@@ -144,6 +150,12 @@ def completion_readiness(preview):
     return os.environ["IOS_PREVIEW_READY"] if preview else os.environ["IOS_READY"]
 
 
+def check_no_completion(rid, attempt):
+    name = f"ios-beta-{rid}-{attempt}"
+    artifacts = ev.complete_rows(f"actions/artifacts?name={name}&per_page=100", "artifacts")
+    require(not any(a["name"] == name for a in artifacts), "Completion already recorded; do not repeat it")
+
+
 def main():
     env = os.environ
     rid, attempt = int(env["PRODUCER"]), int(env["ATTEMPT"])
@@ -159,7 +171,8 @@ def main():
     manual = env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and not preview
     record = ev.upload(rid, attempt, preview, recover_main=manual)
     recover_main = manual and record["channel"] == "beta"
-    require(not ev.named(f"ios-beta-{rid}-{attempt}"), "Completion already recorded; do not repeat it")
+    exact_recovery = recover_main and ev.recovery_request(rid, attempt)
+    check_no_completion(rid, attempt)
     if recover_main:
         check_upload_history(record)
     require(all(record[k] == v for k, v in ev.materialize(record, retained_main=recover_main).items()))
@@ -174,9 +187,11 @@ def main():
             check_upload_history(record)
         require(ev.upload(rid, attempt, preview, recover_main=recover_main) == record)
         if recover_main:
+            check_no_completion(rid, attempt)
             ev.trusted()
 
-    bid = finish(client, record, notes, time.time() + 2700, guard, recover_main=recover_main)
+    bid = finish(client, record, notes, time.time() + 2700, guard,
+                 recover_main=recover_main, exact_recovery=exact_recovery)
     ev.save(dict(record, apple_build=bid, beta_run=int(env["GITHUB_RUN_ID"]),
                  beta_attempt=int(env["GITHUB_RUN_ATTEMPT"])))
     ev.rc.emit({"completed": "true"})

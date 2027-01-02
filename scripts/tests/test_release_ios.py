@@ -4,7 +4,9 @@ import json
 import os
 from fnmatch import fnmatchcase
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -92,6 +94,68 @@ class Evidence(unittest.TestCase):
         self.add("ios-release-record-1", END, dict(RECORD, build_number="999"))
         with self.assertRaises(rc.ReleaseError):
             ev.upload(21, 1, False)
+
+    def test_automatic_main_accepts_attributed_rounding_only(self):
+        main = dict(RECORD, channel="beta", ref=ev.MAIN, sha=SHA, ci_head=SHA)
+        seal = "2026-05-10T10:00:01Z"
+        late = "2026-05-10T10:01:01Z"
+        self.job["steps"][1]["completed_at"] = "2026-05-10T10:00:10Z"
+        self.job["steps"][2]["started_at"] = "2026-05-10T10:00:10Z"
+        self.job["steps"] = [dict(s, number=n) for n, s in enumerate(self.job["steps"], 1)]
+        self.artifacts.clear()
+        self.add("ios-intent-1", seal, main)
+        self.add("ios-release-record-1", late, main)
+        logs = io.BytesIO()
+        with zipfile.ZipFile(logs, "w") as z:
+            for number, label, artifact, at in (
+                (1, "Seal intent", self.artifacts[0], START),
+                (4, "Record upload", self.artifacts[1], END),
+            ):
+                z.writestr(f"deploy/{number}_{label}.txt",
+                           f"{at[:-1]}.9140070Z Artifact {artifact['name']} has been successfully uploaded! "
+                           f"Final size is {artifact['size_in_bytes']} bytes. Artifact ID is {artifact['id']}\n")
+        with (
+            patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run",
+                       GITHUB_WORKFLOW_REF=f"{ev.REPO}/.github/workflows/testflight-complete.yml@{ev.MAIN}"),
+            patch.object(rc, "branch_state", return_value={"main": SHA}),
+            patch.object(rc, "command", side_effect=lambda *args: logs.getvalue()
+                         if args[-1].endswith("/logs") else self.command(*args)),
+        ):
+            self.assertEqual(ev.upload(21, 1, False)["channel"], "beta")
+            for row, changes in (
+                (self.artifacts[0], {"created_at": "2026-05-10T09:59:59.999999Z"}),
+                (self.artifacts[0], {"created_at": "2026-05-10T10:00:01.000001Z"}),
+                (self.artifacts[1], {"created_at": "2026-05-10T10:01:02Z"}),
+                (self.artifacts[1], {"created_at": "unknown"}),
+                (self.artifacts[0], {"id": 3}),
+                (self.artifacts[0], {"expired": True}),
+                (self.artifacts[0], {"digest": "sha256:" + SHA}),
+                (self.artifacts[0]["workflow_run"], {"id": 22}),
+                (self.artifacts[1]["workflow_run"], {"head_sha": SOURCE}),
+                (self.run_record, {"run_attempt": 2}),
+                (self.job["steps"][1], {"number": 3}),
+                (self.job["steps"][1], {"completed_at": seal}),
+                (self.job["steps"][1], {"started_at": "2026-05-10T09:59:59Z"}),
+                (self.job["steps"][2], {"conclusion": "skipped"}),
+                (self.job["steps"][3], {"started_at": START}),
+            ):
+                with self.subTest(changes=changes), patch.dict(row, changes), self.assertRaises((rc.ReleaseError, ValueError)):
+                    ev.upload(21, 1, False)
+            self.artifacts.append(self.artifacts[0])
+            with self.assertRaises(rc.ReleaseError):
+                ev.upload(21, 1, False)
+            self.artifacts.pop()
+            wrong_step_logs = io.BytesIO()
+            with zipfile.ZipFile(wrong_step_logs, "w") as z:
+                with zipfile.ZipFile(logs) as original:
+                    z.writestr("deploy/5_Cleanup keychain.txt", original.read("deploy/4_Record upload.txt"))
+                    z.writestr("deploy/1_Seal intent.txt", original.read("deploy/1_Seal intent.txt"))
+            with patch.object(logs, "getvalue", return_value=wrong_step_logs.getvalue()), self.assertRaises(rc.ReleaseError):
+                ev.upload(21, 1, False)
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"), self.assertRaises(rc.ReleaseError):
+                ev.upload(21, 1, False)
+            self.artifacts[0]["created_at"], self.artifacts[1]["created_at"] = START, END
+            self.assertEqual(ev.upload(21, 1, False)["channel"], "beta")
 
     def test_trigger_cannot_redirect_or_replay_an_attempt(self):
         self.assertTrue(beta.triggered_upload(self.run_record, self.run_record))
@@ -201,6 +265,93 @@ class Evidence(unittest.TestCase):
                 self.assertIn(key, text)
             for key in ("actions/cache", "secrets: inherit", "IOS_DEVELOPER_", "ref: ${{"):
                 self.assertNotIn(key, text)
+
+
+class RecoveryHistory(unittest.TestCase):
+    def test_single_reviewed_squash_and_per_commit_documentation_rule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@invalid",
+                       GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@invalid")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=directory, env=env).decode().strip()
+
+            def write(path, text):
+                dest = Path(directory, path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text)
+
+            def commit(label):
+                git("add", ".")
+                git("commit", "-qm", label)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "--template=")
+            for path in ev.RECOVERY_PATHS:
+                write(path, "original\n")
+            base = commit("producer")
+            record = dict(sha=base)
+            tip = base
+            protected = f"{ev.REPO}/.github/workflows/testflight-complete.yml@{ev.MAIN}"
+            def local_git(*args):
+                self.assertEqual(args[0], "git")
+                return subprocess.check_output(args, cwd=directory, env=env)
+
+            with (
+                patch.object(ev, "RECOVERY_BASE", base),
+                patch.object(ev, "RECOVERY_EXPIRY", "2099-01-09T00:00:00Z"),
+                patch.dict(os.environ, GITHUB_REPOSITORY=ev.REPO, GITHUB_REF=ev.MAIN,
+                           GITHUB_REF_PROTECTED="true", GITHUB_RUN_ATTEMPT="1", IOS_READY="true",
+                           GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_WORKFLOW_REF=protected),
+                patch.object(rc, "command", side_effect=local_git),
+                patch.object(rc, "api", side_effect=lambda path: {"commit": {"sha": tip}}),
+                patch.object(rc, "pages", side_effect=lambda path: [[{"name": "main", "commit": {"sha": tip}}]]),
+            ):
+                write("docs/store-release.md", "docs only\n")
+                docs = commit("docs")
+                tip = docs
+                with patch.dict(os.environ, GITHUB_SHA=tip):
+                    ev.check_main_beta_source(record)
+                    with self.assertRaises(rc.ReleaseError):
+                        ev.require_recovery_squash()
+                git("checkout", "-q", "--detach", base)
+                for path in ev.RECOVERY_PATHS:
+                    write(path, f"reviewed {path}\n")
+                write("scripts/ios_evidence.py", f'RECOVERY_DELTA = "{"0" * 64}"\nreviewed\n')
+                template = commit("template squash")
+                digest = ev.recovery_delta(base, template)
+                write("scripts/ios_evidence.py", f'RECOVERY_DELTA = "{digest}"\nreviewed\n')
+                git("add", ".")
+                git("commit", "-q", "--amend", "--no-edit")
+                tip = git("rev-parse", "HEAD")
+                with patch.object(ev, "RECOVERY_DELTA", digest), patch.dict(os.environ, GITHUB_SHA=tip):
+                    ev.require_recovery_squash()
+                    ev.check_main_beta_source(record, exact_recovery=True)
+                    with self.assertRaises(rc.ReleaseError):
+                        ev.check_main_beta_source(record)
+                    with patch.object(ev, "RECOVERY_EXPIRY", "2000-01-09T00:00:00Z"), self.assertRaises(rc.ReleaseError):
+                        ev.require_recovery_squash()
+                    with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"), self.assertRaises(rc.ReleaseError):
+                        ev.require_recovery_squash()
+                Path(directory, "scripts/ios_beta.py").chmod(0o755)
+                git("update-index", "--chmod=+x", "scripts/ios_beta.py")
+                git("commit", "-q", "--amend", "--no-edit")
+                tip = git("rev-parse", "HEAD")
+                with patch.object(ev, "RECOVERY_DELTA", digest), patch.dict(os.environ, GITHUB_SHA=tip):
+                    with self.assertRaises(rc.ReleaseError):
+                        ev.require_recovery_squash()
+                git("checkout", "-q", "--detach", docs)
+                write("scripts/ios_beta.py", "changed\n")
+                commit("change")
+                write("scripts/ios_beta.py", "original\n")
+                tip = commit("revert")
+                self.assertFalse(git("diff", "--name-only", docs, tip))
+                with patch.dict(os.environ, GITHUB_SHA=tip):
+                    with self.assertRaises(rc.ReleaseError):
+                        ev.check_main_beta_source(record)
+                    with self.assertRaises(rc.ReleaseError):
+                        ev.require_recovery_squash()
 
 
 class WorkflowScope(unittest.TestCase):
@@ -401,6 +552,38 @@ class Beta(unittest.TestCase):
                 )
         self.assertFalse(self.calls)
 
+    def test_exact_apple_time_needs_agreement_from_direct_and_inventory(self):
+        self.record.update(channel="beta", ref=ev.MAIN, upload_start="2027-01-02T01:08:26Z",
+                           upload_end="2027-01-02T01:09:52Z")
+        exact = "2027-01-02T01:10:43Z"
+        self.attrs["uploadedDate"] = exact
+        original = self.get_all
+        for direct, inventory, other in (
+            (exact, "2027-01-02T01:10:42Z", []),
+            ("2027-01-02T01:10:44Z", exact, []),
+            (exact, exact, [{"id": "other", "attributes": dict(version="601", uploadedDate=exact)}]),
+            (exact, exact, [{"id": "other", "attributes": dict(version="599", uploadedDate=exact)}]),
+        ):
+            self.attrs["uploadedDate"] = direct
+            rows = [dict(id="b", attributes=dict(self.attrs, uploadedDate=inventory)), *other]
+            with (
+                self.subTest(direct=direct, inventory=inventory, other=bool(other)),
+                patch.object(self, "get_all", side_effect=lambda path: rows if path.startswith("/v1/builds?") else original(path)),
+                self.assertRaises(rc.ReleaseError),
+            ):
+                beta.finish(self, self.record, "Verified notes", 0, lambda: None,
+                            recover_main=True, exact_recovery=True)
+            self.assertFalse(self.calls)
+        self.attrs["uploadedDate"] = exact
+        with self.assertRaises(rc.ReleaseError):
+            self.finish()
+        self.assertFalse(self.calls)
+        with patch.object(self, "get_all", side_effect=lambda path: [dict(id="b", attributes=self.attrs)]
+                          if path.startswith("/v1/builds?") else original(path)):
+            self.assertEqual(beta.finish(self, self.record, "Verified notes", 0, lambda: None,
+                                         recover_main=True, exact_recovery=True), "b")
+        self.assertEqual(len(self.calls), 3)
+
     def test_manual_recovery_uses_only_the_original_producer_and_does_not_repeat_completion(self):
         record = dict(self.record, channel="beta", ref=ev.MAIN)
         with (
@@ -410,7 +593,7 @@ class Beta(unittest.TestCase):
             patch.object(rc, "api", return_value={"path": ".github/workflows/testflight.yml"}),
             patch.object(ev, "trusted"),
             patch.object(ev, "upload", return_value=record) as upload,
-            patch.object(ev, "named", side_effect=[[], [{"id": 1}]]),
+            patch.object(ev, "complete_rows", side_effect=[[], [{"id": 1, "name": "ios-beta-21-1", "expired": True}]]),
             patch.object(beta, "check_upload_history"),
             patch.object(ev, "materialize", return_value={"version": record["version"]}) as materialize,
             patch.object(beta.mobile_release_notes, "render", return_value="Verified notes"),
@@ -428,3 +611,11 @@ class Beta(unittest.TestCase):
             with self.assertRaisesRegex(rc.ReleaseError, "Completion already recorded"):
                 beta.main()
             finish.assert_called_once()
+
+    def test_unreadable_completion_inventory_is_not_an_absent_receipt(self):
+        with (
+            patch.dict(os.environ, GITHUB_REPOSITORY=ev.REPO),
+            patch.object(ev.rc, "pages", return_value=[{"total_count": 1, "artifacts": []}]),
+            self.assertRaises(rc.ReleaseError),
+        ):
+            beta.check_no_completion(21, 1)
