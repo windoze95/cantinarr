@@ -23,7 +23,7 @@ RECOVERY_ARTIFACTS = {
     "Seal intent": (18436023022, "2027-01-02T01:03:23Z"),
     "Record upload": (18436412908, "2027-01-02T01:09:54Z"),
 }
-RECOVERY_DELTA = "807f999ea292e51ffc8d379600ee159dba3d1d7d825dff8471d5c4425a5ea198"
+RECOVERY_DELTA = "d2d730551c2d0a9d82fec5e96d2e4b9a7b4251c12d64cfa6c49ed7f3658bc856"
 RECOVERY_PATHS = {
     "docs/store-release.md", "scripts/ios_beta.py", "scripts/ios_evidence.py", "scripts/tests/test_release_ios.py",
 }

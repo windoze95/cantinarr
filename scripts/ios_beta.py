@@ -160,6 +160,8 @@ def check_no_completion(rid, attempt):
 
 def main():
     env = os.environ
+    # The workflow uses the raw producer string in the receipt name.
+    require(re.fullmatch(r"[1-9][0-9]*", env["PRODUCER"]), "Use the exact decimal upload run ID")
     rid, attempt = int(env["PRODUCER"]), int(env["ATTEMPT"])
     run = ev.rc.api(ev.rc.repo_path(f"actions/runs/{rid}"))
     preview = run["path"] == ".github/workflows/mobile-preview.yml"

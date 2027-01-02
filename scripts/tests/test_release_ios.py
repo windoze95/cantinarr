@@ -698,31 +698,44 @@ class Beta(unittest.TestCase):
 
     def test_manual_recovery_uses_only_the_original_producer_and_does_not_repeat_completion(self):
         record = dict(self.record, channel="beta", ref=ev.MAIN)
+        receipts = []
         with (
             patch.dict(os.environ, GITHUB_REPOSITORY=ev.REPO, GITHUB_EVENT_NAME="workflow_dispatch",
                        PRODUCER="21", ATTEMPT="1", GITHUB_RUN_ID="22", GITHUB_RUN_ATTEMPT="1",
                        IOS_READY="true", ASC_KEY_ID="fixture", ASC_ISSUER_ID="fixture", ASC_KEY_B64="ZmFrZQ=="),
-            patch.object(rc, "api", return_value={"path": ".github/workflows/testflight.yml"}),
+            patch.object(rc, "api", return_value={"path": ".github/workflows/testflight.yml"}) as api,
             patch.object(ev, "trusted"),
             patch.object(ev, "upload", return_value=record) as upload,
-            patch.object(ev, "complete_rows", side_effect=[[], [{"id": 1, "name": "ios-beta-21-1", "expired": True}]]),
+            patch.object(ev, "complete_rows", return_value=receipts) as inventory,
             patch.object(beta, "check_upload_history"),
             patch.object(ev, "materialize", return_value={"version": record["version"]}) as materialize,
             patch.object(beta.mobile_release_notes, "render", return_value="Verified notes"),
-            patch.object(beta.tf, "Client"),
+            patch.object(beta.tf, "Client") as client,
             patch.object(beta, "finish", return_value="b") as finish,
             patch.object(ev, "save") as save,
             patch.object(rc, "emit") as emit,
         ):
+            for alias in ("021", "+21", "-21", " 21", "21 ", "21\n", "2_1", "２１", "2١", "0", ""):
+                with self.subTest(producer=alias), patch.dict(os.environ, PRODUCER=alias):
+                    with self.assertRaises(rc.ReleaseError):
+                        beta.main()
+            for action in (api, upload, inventory, materialize, client, finish, save, emit):
+                action.assert_not_called()
+
             beta.main()
             upload.assert_called_once_with(21, 1, False, recover_main=True)
             materialize.assert_called_once_with(record, retained_main=True)
             self.assertTrue(finish.call_args.kwargs["recover_main"])
             save.assert_called_once_with(dict(record, apple_build="b", beta_run=22, beta_attempt=1))
             emit.assert_called_once_with({"completed": "true"})
+            # The workflow names the receipt using the raw input string.
+            name = f"ios-beta-{os.environ['PRODUCER']}-{os.environ['ATTEMPT']}"
+            receipts.append({"id": 1, "name": name, "expired": True})
             with self.assertRaisesRegex(rc.ReleaseError, "Completion already recorded"):
                 beta.main()
-            finish.assert_called_once()
+            inventory.assert_called_with(f"actions/artifacts?name={name}&per_page=100", "artifacts")
+            for action in (client, finish, save, emit):
+                action.assert_called_once()
 
     def test_unreadable_completion_inventory_is_not_an_absent_receipt(self):
         with (
