@@ -580,6 +580,7 @@ type CreateRequest struct {
 	// requests cannot bypass season-choice policy or supply native IDs.
 	tvLibraryScope *tvLibraryScope
 	quotaFree      map[string]string
+	quotaFirst     map[string]bool
 	quotaKey       string
 	previewOnly    bool
 	quotaPreview   *requestquota.Preview
@@ -1797,7 +1798,12 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 			match.TitleSlug = fallbackTitleSlug(title)
 		}
 		for _, mediaType := range missing {
-			book, err := s.addChaptarrBookRecord(client, match, config, title, match.TitleSlug, mediaType)
+			book, err := s.addChaptarrBookRecord(client, match, config, title, match.TitleSlug, mediaType, func(bookID int) error {
+				if r.beforeMonitoredBookSearch != nil {
+					return s.dispatchExactBookSearch(searchClient, r, actorID, instanceID, bookID)
+				}
+				return client.TriggerBookSearch([]int{bookID})
+			})
 			if err != nil {
 				lastErr = err
 				r.bookFormats[mediaType] = StatusUnavailable
@@ -1864,7 +1870,12 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 	// book once per format. Adding at least one record counts as requested; the
 	// last error is surfaced only if every requested format failed.
 	for _, mediaType := range missing {
-		book, err := s.addChaptarrBookRecord(client, match, config, title, titleSlug, mediaType)
+		book, err := s.addChaptarrBookRecord(client, match, config, title, titleSlug, mediaType, func(bookID int) error {
+			if r.beforeMonitoredBookSearch != nil {
+				return s.dispatchExactBookSearch(searchClient, r, actorID, instanceID, bookID)
+			}
+			return client.TriggerBookSearch([]int{bookID})
+		})
 		if err != nil {
 			lastErr = err
 			r.bookFormats[mediaType] = StatusUnavailable
@@ -2234,7 +2245,7 @@ func (s *Service) completeOwnedBook(client *chaptarr.Client, r *resolvedRequest)
 // so the caller can persist the identity Chaptarr actually filed it under.
 // Chaptarr tracks format at the book level via mediaType, so each requested
 // format is its own record.
-func (s *Service) addChaptarrBookRecord(client *chaptarr.Client, match *chaptarr.LookupResult, config bookAddConfig, title, titleSlug, mediaType string) (*chaptarr.Book, error) {
+func (s *Service) addChaptarrBookRecord(client *chaptarr.Client, match *chaptarr.LookupResult, config bookAddConfig, title, titleSlug, mediaType string, exactSearch ...func(int) error) (*chaptarr.Book, error) {
 	qualityProfileID, metadataProfileID, rootFolderPath := config.forFormat(mediaType)
 	addReq := chaptarr.AddBookRequest{
 		ForeignBookID:              match.ForeignBookID,
@@ -2320,7 +2331,13 @@ func (s *Service) addChaptarrBookRecord(client *chaptarr.Client, match *chaptarr
 		if err := client.SetBookMonitored([]int{book.ID}, true); err != nil {
 			return nil, fmt.Errorf("monitor added %s: %w", mediaType, err)
 		}
-		_ = client.TriggerBookSearch([]int{book.ID})
+		if len(exactSearch) > 0 {
+			if err := exactSearch[0](book.ID); err != nil {
+				return nil, err
+			}
+		} else {
+			_ = client.TriggerBookSearch([]int{book.ID})
+		}
 	}
 	return book, nil
 }

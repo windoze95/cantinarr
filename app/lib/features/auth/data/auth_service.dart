@@ -608,6 +608,7 @@ class ServerConfig {
   final bool tvMatchCorrections;
   final bool tvLibraryNavigation;
   final bool requestQuotas;
+  final bool bookFirstSearch;
   final bool requesterTagging;
   final bool instanceAssignments;
   final bool radarrRequestDestinations;
@@ -644,6 +645,7 @@ class ServerConfig {
     this.tvMatchCorrections = false,
     this.tvLibraryNavigation = false,
     this.requestQuotas = false,
+    this.bookFirstSearch = false,
     this.requesterTagging = false,
     this.instanceAssignments = false,
     this.radarrRequestDestinations = false,
@@ -686,6 +688,7 @@ class ServerConfig {
       tvMatchCorrections: json['tv_match_corrections'] as bool? ?? false,
       tvLibraryNavigation: json['tv_library_navigation'] as bool? ?? false,
       requestQuotas: json['request_quotas'] as bool? ?? false,
+      bookFirstSearch: json['book_first_search'] as bool? ?? false,
       requesterTagging: json['requester_tagging'] as bool? ?? false,
       instanceAssignments: json['instance_assignments'] as bool? ?? false,
       radarrRequestDestinations: json['radarr_request_destinations'] == true,

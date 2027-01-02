@@ -157,6 +157,26 @@ func (s *Service) checkBookDispatchPolicy(tx *sql.Tx, id int64, format string) e
  FROM request_log r JOIN users u ON u.id=r.user_id WHERE r.id=?`, id).Scan(&userID, &approver, &role, &approval); err != nil {
 		return err
 	}
+	var explicit bool
+	if err := tx.QueryRow(`SELECT book_first_search FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&explicit); err != nil {
+		return err
+	}
+	if explicit {
+		var consenting int64
+		var requiresApproval bool
+		if err := tx.QueryRow(`SELECT i.user_id,u.role!='admin' AND COALESCE((SELECT require_approval FROM user_request_settings WHERE user_id=u.id),(SELECT json_extract(value,'$.require_approval') FROM settings WHERE key='request_settings'),0) FROM request_quota_items i JOIN users u ON u.id=i.user_id JOIN request_log r ON r.id=i.request_id WHERE i.request_id=? AND i.book_format=? AND i.work='book_first_search' AND i.released_at IS NULL AND (u.role='admin' OR EXISTS(SELECT 1 FROM user_instance_grants g WHERE g.user_id=u.id AND g.instance_id=r.instance_id)) ORDER BY (i.user_id=r.user_id) DESC,i.user_id LIMIT 1`, id, format).Scan(&consenting, &requiresApproval); err != nil {
+			return errBookSearchPolicy
+		}
+		if requiresApproval && approver == 0 {
+			return errBookSearchPolicy
+		}
+		if consenting != userID {
+			userID = consenting
+			if err := tx.QueryRow(`SELECT role FROM users WHERE id=?`, userID).Scan(&role); err != nil {
+				return err
+			}
+		}
+	}
 	if role == "admin" {
 		return nil
 	}

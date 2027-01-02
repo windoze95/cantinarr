@@ -32,6 +32,7 @@ class BookFormatPanel extends StatefulWidget {
   final String? searchTerm;
   final RequestService service;
   final bool previewAllowance;
+  final bool firstSearchSupported;
   final BookOwnership? ownership;
   final bool ownershipStatusKnown;
   final bool identityAmbiguous;
@@ -62,6 +63,7 @@ class BookFormatPanel extends StatefulWidget {
     this.searchTerm,
     required this.service,
     this.previewAllowance = false,
+    this.firstSearchSupported = false,
     this.ownership,
     this.ownershipStatusKnown = true,
     this.identityAmbiguous = false,
@@ -301,9 +303,12 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
           }
         }
       });
+      final message = data['message'];
       _announce(action == 'cancel'
           ? context.l10n.browseRequestCancelled
-          : context.l10n.browseYourRequestIsSavedForAnotherDeliveryAttempt);
+          : message is String && message.isNotEmpty
+              ? message
+              : context.l10n.browseYourRequestIsSavedForAnotherDeliveryAttempt);
       _refresh();
     } on RequestSubmissionException catch (e) {
       if (mounted) _announce(e.message);
@@ -340,19 +345,24 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
   /// whether it registered at all.
   bool _canFirstSearch(BookRequestFormat format) {
     if (!widget.previewAllowance ||
-        !_sameLibrary ||
+        !widget.firstSearchSupported ||
         _loading ||
         _refreshFailed ||
-        !widget.ownershipStatusKnown ||
-        widget.identityAmbiguous ||
+        (_sameLibrary &&
+            (!widget.ownershipStatusKnown || widget.identityAmbiguous)) ||
         !_detail.isKnown ||
         format == BookRequestFormat.both) return false;
     final owns = format == BookRequestFormat.ebook
-        ? widget.ownership?.ebook
-        : widget.ownership?.audiobook;
-    return owns != null &&
-        owns.monitored &&
-        !owns.downloaded &&
+        ? (_sameLibrary
+            ? widget.ownership?.ebook
+            : _serverDetail.ownership?.ebook)
+        : (_sameLibrary
+            ? widget.ownership?.audiobook
+            : _serverDetail.ownership?.audiobook);
+    return (owns != null
+            ? owns.monitored && !owns.downloaded
+            : !_sameLibrary &&
+                _serverDetail.statusFor(format) == RequestStatus.requested) &&
         !_delivery.any(
           (d) =>
               d['format'] == format.value &&
@@ -422,6 +432,17 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
           }
         }
       }
+      if (widget.chooseRequestLibrary || firstSearch) await _check();
+      if (!mounted || requestKey != (widget.foreignId, widget.instanceId))
+        return;
+      if (_refreshFailed ||
+          !_serverDetail.isKnown ||
+          !(firstSearch
+              ? _canFirstSearch(format)
+              : _canRequest(_detail, format))) {
+        _announce(context.l10n.browseRequestAllowancesCouldNotBeLoaded);
+        return;
+      }
       Map<String, int>? quotaMax;
       if (widget.previewAllowance) {
         try {
@@ -489,9 +510,22 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
           return;
         }
       }
+      if (widget.chooseRequestLibrary || firstSearch) await _check();
+      if (!mounted ||
+          requestKey != (widget.foreignId, widget.instanceId) ||
+          _refreshFailed ||
+          !_serverDetail.isKnown ||
+          !(firstSearch
+              ? _canFirstSearch(format)
+              : _canRequest(_detail, format))) return;
+      if (widget.chooseRequestLibrary &&
+          target != null &&
+          !widget.requestLibraries.any((library) => library.id == target))
+        return;
       BookRequestSubmission? submission;
       String? failureMessage;
       var definitiveFailure = false;
+      var explicitlyRefused = false;
       try {
         submission = await widget.service.requestBook(
           foreignId: widget.foreignId,
@@ -509,6 +543,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
         }
         failureMessage = e.message;
         definitiveFailure = e.definitive;
+        explicitlyRefused = e.explicitlyRefused;
       }
       if (!mounted || requestKey != (widget.foreignId, widget.instanceId))
         return;
@@ -524,7 +559,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
             landed == RequestStatus.downloading ||
             landed == RequestStatus.available ||
             landed == RequestStatus.pending;
-        if (covered) {
+        if (covered && !explicitlyRefused && !firstSearch) {
           _announce(_formatOutcome(format, landed));
           return;
         }
@@ -772,8 +807,8 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
                         if (d['code'] == 'book_search_uncertain')
                           Text(d['format'] == 'ebook'
                               ? context.l10n.browseFirstSearchUncertainEbook
-                              : context.l10n.browseFirstSearchUncertainAudiobook),
-
+                              : context
+                                  .l10n.browseFirstSearchUncertainAudiobook),
                         if ({'attention', 'retry'}.contains(d['state']) &&
                             d['can_manage'] != false &&
                             d['code'] != 'catalog_retired' &&

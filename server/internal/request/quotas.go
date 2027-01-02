@@ -178,6 +178,7 @@ func catalogQuotaKey(mediaType, foreignID, provider, sourceID string) string {
 func (s *Service) prepareCatalogQuota(userID int64, req *CreateRequest, instanceID, foreignID, provider, sourceID string) {
 	req.quotaKey = catalogQuotaKey(req.MediaType, foreignID, provider, sourceID)
 	req.quotaFree = map[string]string{}
+	req.quotaFirst = map[string]bool{}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	if req.MediaType == "book" {
@@ -223,7 +224,7 @@ func (s *Service) prepareCatalogQuota(userID int64, req *CreateRequest, instance
 		for _, f := range expandBookFormat(normalizeBookFormat(req.BookFormat)) {
 			for _, book := range records[f] {
 				phase, err := s.priorBookSearch(0, instanceID, canonical, f, book.ID)
-				if err != nil || phase == "claimed" {
+				if err != nil {
 					delete(req.quotaFree, f)
 					break
 				}
@@ -231,10 +232,15 @@ func (s *Service) prepareCatalogQuota(userID int64, req *CreateRequest, instance
 					req.quotaFree[f] = StatusAvailable
 					break
 				}
+				if book.Monitored && phase == "claimed" {
+					req.quotaFree[f] = StatusRequested
+					break
+				}
 				if book.Monitored {
 					if req.BookFirstSearch && len(records[f]) == 1 && phase == "" && bookFirstSearchEligible(books, book) {
 						queued, e := client.HasBookQueueEntry(book.ID)
 						if e != nil || !queued {
+							req.quotaFirst[f] = true
 							delete(req.quotaFree, f)
 							break
 						}

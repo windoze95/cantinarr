@@ -350,11 +350,13 @@ class RequestSubmissionException implements Exception {
   final String message;
   final bool definitive;
   final bool quotaExceeded;
+  final bool explicitlyRefused;
 
   const RequestSubmissionException(
     this.message, {
     this.definitive = false,
     this.quotaExceeded = false,
+    this.explicitlyRefused = false,
   });
 
   @override
@@ -1232,6 +1234,10 @@ class RequestService {
         return null;
       }
 
+      if (data?['success'] == false) {
+        throw RequestSubmissionException('The library refused this request.',
+            definitive: true, explicitlyRefused: true);
+      }
       final status = parseStatus(data?['status']);
       var isKnown = status != null;
       final formats = <BookRequestFormat, RequestStatus>{};
@@ -1277,6 +1283,8 @@ class RequestService {
         quotaExceeded: requestQuotaError(e) != null,
           definitive: _requestErrorIsDefinitive(e),
       );
+    } on RequestSubmissionException {
+      rethrow;
     } catch (_) {
       return null;
     }

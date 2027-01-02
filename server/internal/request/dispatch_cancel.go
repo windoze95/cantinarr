@@ -144,6 +144,14 @@ func (s *Service) cancelDelivery(userID, id int64, r *resolvedRequest, admin boo
 	if err = s.Quotas.Release(tx, id, refundUser, "*", "", "cancelled"); err != nil {
 		return nil, err
 	}
+	if shared {
+		if _, err = tx.Exec(`UPDATE request_dispatch SET book_first_search=0,state='complete',code='requested',message='',next_attempt_at=0 WHERE request_id=? AND book_first_search=1 AND delivery_started_at=0 AND book_search_phase='' AND NOT EXISTS(SELECT 1 FROM request_quota_items i WHERE i.request_id=request_dispatch.request_id AND i.book_format=request_dispatch.format AND i.work='book_first_search' AND i.released_at IS NULL)`, id); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(`UPDATE request_log SET status='requested',park_reason=NULL,completed_at=CURRENT_TIMESTAMP WHERE id=? AND NOT EXISTS(SELECT 1 FROM request_dispatch WHERE request_id=? AND state NOT IN ('complete','cancelled'))`, id, id); err != nil {
+			return nil, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}

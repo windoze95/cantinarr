@@ -283,7 +283,29 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 				free = true
 			}
 		}
-		units = append(units, requestquota.Unit{Key: requestquota.Key{MediaType: req.MediaType, BookFormat: f}, RequestID: id, InstanceID: instanceID, UnitKey: key, Free: free})
+		work := ""
+		if req.MediaType == "book" && req.quotaFirst[f] {
+			work = "book_first_search"
+			if id != 0 {
+				var reserved bool
+				if e := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_quota_items WHERE request_id=? AND book_format=? AND work='book_first_search' AND released_at IS NULL AND charge_id IS NOT NULL)`, id, f).Scan(&reserved); e != nil {
+					return nil, false, e
+				}
+				free = reserved
+				// A legacy reservation on a verified monitored format is
+				// interest, not consent. Once a reader explicitly opts in,
+				// refund the former reservation without losing subscriptions.
+				if !reserved && !req.previewOnly {
+					if _, e := tx.Exec(`UPDATE request_quota_charges SET refunded_at=?,refund_reason='monitored_interest' WHERE id IN (SELECT charge_id FROM request_quota_items WHERE request_id=? AND book_format=? AND work!='book_first_search' AND delivery_started_at=0) AND refunded_at IS NULL AND NOT EXISTS(SELECT 1 FROM request_quota_items i WHERE i.charge_id=request_quota_charges.id AND i.delivery_started_at>0)`, s.Quotas.Now().UTC().UnixNano(), id, f); e != nil {
+						return nil, false, e
+					}
+					if _, e := tx.Exec(`UPDATE request_quota_items SET charge_id=NULL WHERE request_id=? AND book_format=? AND work!='book_first_search' AND delivery_started_at=0 AND charge_id IN (SELECT id FROM request_quota_charges WHERE refunded_at IS NOT NULL)`, id, f); e != nil {
+						return nil, false, e
+					}
+				}
+			}
+		}
+		units = append(units, requestquota.Unit{Work: work, Key: requestquota.Key{MediaType: req.MediaType, BookFormat: f}, RequestID: id, InstanceID: instanceID, UnitKey: key, Free: free})
 	}
 	preview, _, err := s.Quotas.Price(tx, userID, units)
 	if err != nil {
@@ -356,7 +378,7 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 			if req.quotaFree[f] != "" {
 				jobState = "complete"
 			}
-			if _, e = tx.Exec(`INSERT INTO request_dispatch(request_id,format,state,code,book_first_search) VALUES (?,?,?,?,?)`, id, f, jobState, req.quotaFree[f], req.MediaType == "book" && req.BookFirstSearch); e != nil {
+			if _, e = tx.Exec(`INSERT INTO request_dispatch(request_id,format,state,code,book_first_search) VALUES (?,?,?,?,?)`, id, f, jobState, req.quotaFree[f], req.MediaType == "book" && req.quotaFirst[f]); e != nil {
 				return nil, false, e
 			}
 			covered[f] = id
@@ -406,13 +428,29 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 	if _, err = s.Quotas.Accept(tx, userID, units); err != nil {
 		return nil, false, err
 	}
+	for _, u := range units {
+		if u.Work != "book_first_search" {
+			continue
+		}
+		if _, err = tx.Exec(`UPDATE request_dispatch SET book_first_search=1,state=CASE WHEN ? AND state IN ('queued','retry','approval','complete') THEN 'approval' WHEN state='complete' AND code='requested' THEN 'queued' ELSE state END,code=CASE WHEN state='complete' AND code='requested' THEN '' ELSE code END WHERE request_id=? AND format=? AND delivery_started_at=0 AND book_search_phase=''`, approval, u.RequestID, u.BookFormat); err != nil {
+			return nil, false, err
+		}
+		if approval {
+			if _, err = tx.Exec(`UPDATE request_log SET approved_by=NULL,decided_at=NULL WHERE id=? AND EXISTS(SELECT 1 FROM request_dispatch WHERE request_id=? AND format=? AND state='approval')`, u.RequestID, u.RequestID, u.BookFormat); err != nil {
+				return nil, false, err
+			}
+		}
+		if _, err = tx.Exec(`UPDATE request_log SET park_reason=CASE WHEN EXISTS(SELECT 1 FROM request_dispatch WHERE request_id=? AND state='approval') THEN NULL ELSE 'delivery' END WHERE id=? AND status='pending'`, u.RequestID, u.RequestID); err != nil {
+			return nil, false, err
+		}
+	}
 	// Link free subscriptions to the single acquisition charge so an owner
 	// withdrawal cannot refund the reservation while another reader still needs it.
 	for _, u := range units {
 		if u.MediaType != "book" || !u.Free {
 			continue
 		}
-		if _, err = tx.Exec(`UPDATE request_quota_items SET charge_id=(SELECT charge_id FROM request_quota_items WHERE request_id=? AND book_format=? AND charge_id IS NOT NULL AND released_at IS NULL LIMIT 1) WHERE request_id=? AND user_id=? AND book_format=? AND charge_id IS NULL AND released_at IS NULL`, u.RequestID, u.BookFormat, u.RequestID, userID, u.BookFormat); err != nil {
+		if _, err = tx.Exec(`UPDATE request_quota_items SET charge_id=(SELECT charge_id FROM request_quota_items WHERE request_id=? AND book_format=? AND charge_id IS NOT NULL AND released_at IS NULL AND (work!='book_first_search' OR ?='book_first_search') LIMIT 1) WHERE request_id=? AND user_id=? AND book_format=? AND charge_id IS NULL AND released_at IS NULL`, u.RequestID, u.BookFormat, u.Work, u.RequestID, userID, u.BookFormat); err != nil {
 			return nil, false, err
 		}
 	}

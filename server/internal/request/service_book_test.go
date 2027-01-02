@@ -1665,6 +1665,7 @@ func TestBookRequestMonitorsAndSearchesNewAuthorBook(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/command":
 			_ = json.NewDecoder(r.Body).Decode(&searchCmd)
 			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[44]}}`))
 		default:
 			http.Error(w, "unexpected route", http.StatusNotFound)
 		}

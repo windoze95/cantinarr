@@ -91,7 +91,7 @@ func TestExistingBookRequestConfiguresOnlyMissingFormat(t *testing.T) {
 						if command.Name != "BookSearch" || len(command.BookIDs) != 1 || command.BookIDs[0] != 11 {
 							t.Errorf("unexpected search: %+v", command)
 						}
-						fmt.Fprint(w, `{}`)
+						fmt.Fprint(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[11]}}`)
 					default:
 						t.Errorf("unexpected provider call: %s %s", r.Method, r.URL.Path)
 						http.NotFound(w, r)

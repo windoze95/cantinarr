@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cantinarr/features/request/data/book_ownership.dart';
-import 'package:cantinarr/features/request/data/request_service.dart' hide RequestOptions;
+import 'package:cantinarr/features/request/data/request_service.dart'
+    hide RequestOptions;
 import 'package:cantinarr/features/request/ui/book_format_panel.dart';
+import 'package:cantinarr/features/request/ui/request_options_sheet.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,7 +14,8 @@ import 'package:flutter_test/flutter_test.dart';
 class _Books implements HttpClientAdapter {
   final bool monitored;
   final bool free;
-  _Books({this.monitored = false, this.free = false});
+  final bool refused;
+  _Books({this.monitored = false, this.free = false, this.refused = false});
   final previews = <Map<String, dynamic>>[];
   final submissions = <Map<String, dynamic>>[];
   @override
@@ -37,6 +40,7 @@ class _Books implements HttpClientAdapter {
       submissions.add(Map<String, dynamic>.from(options.data as Map));
       data = {
         'status': 'requested',
+        'success': !refused,
         'book_formats': {'ebook': 'requested'}
       };
     } else {
@@ -59,7 +63,8 @@ class _Books implements HttpClientAdapter {
 }
 
 void main() {
-  Future<void> mount(WidgetTester tester, _Books adapter) async {
+  Future<void> mount(WidgetTester tester, _Books adapter,
+      {bool choose = false, bool supported = true}) async {
     final service = RequestService(
         backendDio: Dio(BaseOptions(baseUrl: 'http://localhost'))
           ..httpClientAdapter = adapter);
@@ -72,6 +77,13 @@ void main() {
           instanceId: 'library',
           service: service,
           previewAllowance: true,
+          firstSearchSupported: supported,
+          chooseRequestLibrary: choose,
+          requestLibraries: const [
+            LibraryChoice(id: "library", name: "Library A"),
+            LibraryChoice(id: "other", name: "Library B")
+          ],
+          defaultRequestLibraryId: "other",
           ownership: adapter.monitored
               ? const BookOwnership(ebook: FormatOwnership(monitored: true))
               : null),
@@ -84,7 +96,8 @@ void main() {
     final adapter = _Books();
     await mount(tester, adapter);
     await tester.tap(find.text('Request').first);
-    await tester.pump(); await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
     expect(adapter.submissions, isEmpty);
     expect(adapter.previews.single['instance_id'], 'library');
     expect(find.text('eBook: 1'), findsOneWidget);
@@ -113,7 +126,8 @@ void main() {
     final adapter = _Books(monitored: true);
     await mount(tester, adapter);
     await tester.tap(find.byKey(const ValueKey('book-first-search:ebook')));
-    await tester.pump(); await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
     expect(adapter.previews.single['book_first_search'], true);
     expect(adapter.submissions, isEmpty);
     await tester.tap(find.descendant(
@@ -122,5 +136,44 @@ void main() {
     expect(adapter.submissions.single['book_first_search'], true);
     expect(adapter.submissions.single['book_quota_max'],
         {'ebook': 1, 'audiobook': 0});
+  });
+
+  testWidgets(
+      'explicit search changes library and previews the selected target',
+      (tester) async {
+    final adapter = _Books(monitored: true);
+    await mount(tester, adapter, choose: true);
+    await tester.tap(find.byKey(const ValueKey('book-first-search:ebook')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Request').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds:500));
+    expect(adapter.previews.single['instance_id'], 'other');
+    expect(adapter.submissions, isEmpty);
+    await tester.tap(find.descendant(
+        of: find.byType(AlertDialog), matching: find.text('Request')));
+    await tester.pumpAndSettle();
+    expect(adapter.submissions.single['instance_id'], 'other');
+  });
+  testWidgets('general quotas alone do not advertise explicit search',
+      (tester) async {
+    final adapter = _Books(monitored: true);
+    await mount(tester, adapter, supported: false);
+    expect(find.byKey(const ValueKey('book-first-search:ebook')), findsNothing);
+    expect(adapter.submissions, isEmpty);
+  });
+  testWidgets(
+      'refused explicit search never reports existing monitored state as success',
+      (tester) async {
+    final adapter = _Books(monitored: true, refused: true);
+    await mount(tester, adapter);
+    await tester.tap(find.byKey(const ValueKey('book-first-search:ebook')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds:500));
+    await tester.tap(find.descendant(
+        of: find.byType(AlertDialog), matching: find.text('Request')));
+    await tester.pumpAndSettle();
+    expect(find.text('The library refused this request.'), findsOneWidget);
+    expect(find.text('eBook requested.'), findsNothing);
   });
 }

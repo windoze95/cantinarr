@@ -417,7 +417,29 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 		}
 	}
 
-	_, err = tx.Exec(`UPDATE request_dispatch SET state=CASE WHEN (SELECT park_reason FROM request_log WHERE id=?) IS NULL THEN 'approval' ELSE 'queued' END,attempts=0,next_attempt_at=0,message='',code=CASE WHEN code IN ('import_failed','import_cancelled','manual_import_retry') THEN 'manual_import_retry' ELSE '' END WHERE request_id=? AND (?='' OR format=?) AND state IN ('attention','needs_match','retry') AND EXISTS(SELECT 1 FROM request_log WHERE id=? AND status='pending')`, id, id, format, format, id)
+	if r.mediaType == "book" {
+		if _, err = tx.Exec(`UPDATE request_dispatch SET state='approval',code='',message='',next_attempt_at=0 WHERE request_id=? AND (?='' OR format=?) AND state='attention' AND code='book_search_policy' AND book_search_phase='' AND EXISTS(SELECT 1 FROM request_log r JOIN users u ON u.id=r.user_id WHERE r.id=request_dispatch.request_id AND r.approved_by IS NULL AND u.role!='admin' AND COALESCE((SELECT require_approval FROM user_request_settings WHERE user_id=u.id),(SELECT json_extract(value,'$.require_approval') FROM settings WHERE key='request_settings'),0))`, id, format, format); err != nil {
+			return nil, err
+		}
+		for _, f := range []string{BookFormatEbook, BookFormatAudiobook} {
+			if format != "" && format != f {
+				continue
+			}
+			var code string
+			if e := tx.QueryRow(`SELECT code FROM request_dispatch WHERE request_id=? AND format=? AND state='attention'`, id, f).Scan(&code); e != nil || code != "book_search_policy" {
+				continue
+			}
+			if s.checkBookDispatchPolicy(tx, id, f) == nil {
+				if _, err = tx.Exec(`UPDATE request_dispatch SET state='queued',code='',message='',next_attempt_at=0,attempts=0 WHERE request_id=? AND format=? AND state='attention' AND code='book_search_policy'`, id, f); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if _, err = tx.Exec(`UPDATE request_log SET park_reason=NULL WHERE id=? AND EXISTS(SELECT 1 FROM request_dispatch WHERE request_id=? AND state='approval')`, id, id); err != nil {
+			return nil, err
+		}
+	}
+	_, err = tx.Exec(`UPDATE request_dispatch SET state=CASE WHEN (SELECT park_reason FROM request_log WHERE id=?) IS NULL THEN 'approval' ELSE 'queued' END,attempts=0,next_attempt_at=0,message='',code=CASE WHEN code IN ('import_failed','import_cancelled','manual_import_retry') THEN 'manual_import_retry' ELSE '' END WHERE request_id=? AND (?='' OR format=?) AND state IN ('attention','needs_match','retry') AND code!='book_search_uncertain' AND code!='book_search_policy' AND EXISTS(SELECT 1 FROM request_log WHERE id=? AND status='pending')`, id, id, format, format, id)
 	if err != nil {
 		return nil, err
 	}
