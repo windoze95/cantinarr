@@ -1,6 +1,7 @@
 package request
 
 import (
+	"database/sql"
 	"sort"
 	"strings"
 
@@ -10,10 +11,16 @@ import (
 // bookIdentityWhere follows explicitly verified native delivery bindings only
 // within the chosen library. Conflicting bindings are not transitive aliases.
 func (s *Service) bookIdentityWhere(db identityReader, instanceID, foreignID string) (string, []any, error) {
+	group, ambiguous := s.projectedBookBindings(instanceID, foreignID)
+	return bookIdentityWhereWithBindings(db, instanceID, foreignID, group, ambiguous)
+}
+
+func bookIdentityWhereWithBindings(db identityReader, instanceID, foreignID string, group map[string]string, ambiguous bool) (string, []any, error) {
 	rows, err := db.Query(`SELECT DISTINCT r.foreign_id,d.canonical_foreign_id
  FROM request_log r JOIN request_dispatch d ON d.request_id=r.id
  WHERE r.media_type='book' AND r.instance_id=? AND COALESCE(r.foreign_id,'')!=''
- AND d.canonical_foreign_id!='' AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)`, instanceID)
+ AND d.canonical_foreign_id!='' AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)
+ UNION SELECT foreign_id,canonical_foreign_id FROM book_request_identity_bindings WHERE instance_id=?`, instanceID, instanceID)
 	if err != nil {
 		return "", nil, err
 	}
@@ -39,29 +46,11 @@ func (s *Service) bookIdentityWhere(db identityReader, instanceID, foreignID str
 	}
 	// The current cached provider identity index can corroborate explicit aliases
 	// without adding network latency to durable intake. Never bind by title.
-	if projection, ok := s.cachedBookProjection("book-live:" + instanceID); ok {
-		if canonical, e := projection.Identities.Resolve(foreignID, nil); e == nil && canonical != "" {
-			add(foreignID, canonical)
-			for key := range projection.Identities {
-				var candidate string
-				switch {
-				case strings.HasPrefix(key, "hc-book:"):
-					candidate = "hc:" + strings.TrimPrefix(key, "hc-book:")
-				case strings.HasPrefix(key, "gr-work:"):
-					candidate = "gr:" + strings.TrimPrefix(key, "gr-work:")
-				case strings.HasPrefix(key, "ol-work:"):
-					candidate = "ol:" + strings.TrimPrefix(key, "ol-work:")
-				default:
-					continue
-				}
-				if bound, e := projection.Identities.Resolve(candidate, nil); e == nil && bound == canonical {
-					add(candidate, bound)
-				}
-			}
-		} else if e == chaptarr.ErrBookIdentityAmbiguous {
-			// Preserve durable intent, but do not merge an unresolved match.
-			// The existing worker will surface attention rather than mutate.
-			return "r.foreign_id=?", []any{foreignID}, nil
+	if ambiguous {
+		return "r.foreign_id=?", []any{foreignID}, nil
+	} else {
+		for alias, canonical := range group {
+			add(alias, canonical)
 		}
 	}
 	canonical := foreignID
@@ -93,4 +82,47 @@ func (s *Service) bookIdentityWhere(db identityReader, instanceID, foreignID str
 		args = append(args, id)
 	}
 	return "r.foreign_id IN (" + placeholders + ")", args, nil
+}
+
+// The projection contains explicit provider links only; persist its exact
+// unambiguous group with admitted intent, never by name or fuzzy lookup.
+func (s *Service) projectedBookBindings(instanceID, foreignID string) (map[string]string, bool) {
+	group := map[string]string{}
+	projection, ok := s.cachedBookProjection("book-live:" + instanceID)
+	if !ok {
+		return group, false
+	}
+	canonical, err := projection.Identities.Resolve(foreignID, nil)
+	if err != nil {
+		return group, err == chaptarr.ErrBookIdentityAmbiguous
+	}
+	if canonical == "" || projection.Unresolved[canonical] {
+		return group, false
+	}
+	group[foreignID] = canonical
+	for key := range projection.Identities {
+		var candidate string
+		switch {
+		case strings.HasPrefix(key, "hc-book:"):
+			candidate = "hc:" + strings.TrimPrefix(key, "hc-book:")
+		case strings.HasPrefix(key, "gr-work:"):
+			candidate = "gr:" + strings.TrimPrefix(key, "gr-work:")
+		case strings.HasPrefix(key, "ol-work:"):
+			candidate = "ol:" + strings.TrimPrefix(key, "ol-work:")
+		default:
+			continue
+		}
+		if bound, e := projection.Identities.Resolve(candidate, nil); e == nil && bound == canonical {
+			group[candidate] = bound
+		}
+	}
+	return group, false
+}
+func persistBookBindings(tx *sql.Tx, instanceID string, group map[string]string) error {
+	for alias, canonical := range group {
+		if _, err := tx.Exec(`INSERT INTO book_request_identity_bindings(instance_id,foreign_id,canonical_foreign_id) VALUES(?,?,?) ON CONFLICT DO NOTHING`, instanceID, alias, canonical); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -304,33 +304,49 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     unawaited(_check());
   }
 
-  Future<void> _checkSaved() async {
+  Future<bool> _checkSaved({bool requireCurrentPermission = false}) async {
     final generation = ++_savedGeneration;
-    final data = await widget.service
-        .bookDeliveryStatus(widget.foreignId, instanceId: _instanceId);
-    if (!mounted || generation != _savedGeneration) return;
+    Map<String, dynamic>? data;
+    try {
+      data = await widget.service.bookDeliveryStatus(widget.foreignId,
+          instanceId: _instanceId,
+          requireCurrentPermission: requireCurrentPermission);
+    } on RequestSubmissionException {
+      if (mounted && generation == _savedGeneration) {
+        setState(() {
+          _savedRefreshFailed = true;
+          _refreshFailed = true;
+        });
+      }
+      return false;
+    }
+    if (!mounted || generation != _savedGeneration) return false;
     if (data == null) {
       setState(() => _savedRefreshFailed = true);
-      return;
+      return true;
     }
+    final saved = data;
     setState(() {
       _savedRefreshFailed = false;
-      _hasNarrationRequests = data['has_narration_requests'] == true;
-      _delivery = ((data['delivery'] as List?) ?? [])
+      _hasNarrationRequests = saved['has_narration_requests'] == true;
+      _delivery = ((saved['delivery'] as List?) ?? [])
           .map((d) => Map<String, dynamic>.from(d as Map))
           .toList();
       for (final d in _delivery) {
         final format =
             BookRequestFormat.tryFromValue(d['format'] as String? ?? '');
         if (format != null &&
-            d['state'] == 'cancelled' &&
-            !_isSupersededCancellation(format, d)) {
+            (d['state'] == 'cancelled' &&
+                    !_isSupersededCancellation(format, d) ||
+                d['state'] == 'complete' &&
+                    _submitted[format]?.requestId == d['request_id'])) {
           _submitted.remove(format);
         }
       }
       _loading = !_hasLiveDetail;
     });
     _syncPendingRecheck();
+    return true;
   }
 
   Future<void> _deliveryAction(int id, String action, {String? format}) async {
@@ -440,13 +456,20 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
             _submitted.clear();
             _delivery = const [];
           });
-          await _check();
-          if (!mounted || requestKey != (widget.foreignId, widget.instanceId))
-            return;
-          if (!_canRequest(_detail, format)) {
-            _announce(_formatOutcome(format, _detail.statusFor(format)));
-            return;
-          }
+        }
+        // The chooser was opened against an earlier status/grant snapshot.
+        // Revalidate even when the selected library did not change.
+        await _check();
+        final permissionCurrent =
+            await _checkSaved(requireCurrentPermission: true);
+        if (!mounted || requestKey != (widget.foreignId, widget.instanceId)) {
+          return;
+        }
+        if (!permissionCurrent ||
+            !widget.requestLibraries.any((library) => library.id == target) ||
+            !_canRequest(_detail, format)) {
+          _announce(_formatOutcome(format, _detail.statusFor(format)));
+          return;
         }
       }
       BookRequestSubmission? submission;

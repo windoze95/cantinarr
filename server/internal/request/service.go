@@ -2862,9 +2862,9 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT COALESCE(d.format,r.book_format, 'both'), r.status, COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0), COALESCE(r.park_reason,''), r.requested_at FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE (r.user_id = ? OR r.status = 'pending') AND r.media_type = 'book'"
-	query += " AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)"
-	args := []any{userID}
+	query := "SELECT COALESCE(d.format,r.book_format, 'both'), r.status, COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0), COALESCE(r.park_reason,''), r.requested_at FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE (r.user_id = ? OR r.status = 'pending' OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=? AND bw.book_format IN (COALESCE(d.format,r.book_format,'both'),'both'))) AND r.media_type = 'book'"
+	query += " AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id) AND NOT EXISTS(SELECT 1 FROM book_request_withdrawals w WHERE w.history_id=r.id AND w.format=d.format AND w.superseded=1)"
+	args := []any{userID, userID}
 	if instanceID != "" {
 		where, identityArgs, e := s.bookIdentityWhere(s.db, instanceID, foreignID)
 		if e != nil {
@@ -3054,7 +3054,8 @@ func (s *Service) bookFormatHasReaderRequest(userID int64, instanceID, requested
         WHERE r.media_type='book' AND COALESCE(d.format,r.book_format,'both') IN (?, 'both')
           AND ((r.user_id=? AND NOT EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=r.user_id))
                OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=? AND bw.book_format IN (?, 'both')))
-          AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)`
+          AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)
+ AND NOT EXISTS(SELECT 1 FROM book_request_withdrawals w WHERE w.history_id=r.id AND w.format=d.format AND w.superseded=1)`
 	args := []any{userID, format, format, userID, userID, format}
 	if instanceID != "" {
 		if requestedInstanceID != "" {
@@ -3113,6 +3114,9 @@ func (s *Service) bookFormatHasReaderRequest(userID int64, instanceID, requested
 		}
 		if !matched {
 			continue
+		}
+		if state == "complete" && !ended && subscribed {
+			return true, nil
 		}
 		if status == StatusDenied || state == "cancelled" {
 			ended = true
@@ -5159,10 +5163,36 @@ func (s *Service) DenyRequest(adminID, requestID int64, reason string) error {
 			if subscriber.UserID == r.userID {
 				continue
 			}
+			// A shared reader's completed sibling has its own terminal result.
+			// Record a denial only for formats which this decision cancels.
+			deniedFormat := subscriber.BookFormat
+			var dispatchCount int
+			if err = tx.QueryRow(`SELECT COUNT(*) FROM request_dispatch WHERE request_id=?`, requestID).Scan(&dispatchCount); err != nil {
+				return err
+			}
+			if dispatchCount > 0 {
+				deniedFormat = ""
+				for _, f := range expandBookFormat(subscriber.BookFormat) {
+					var cancelled bool
+					if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_dispatch WHERE request_id=? AND format=? AND state='cancelled')`, requestID, f).Scan(&cancelled); err != nil {
+						return err
+					}
+					if cancelled {
+						if deniedFormat == "" {
+							deniedFormat = f
+						} else {
+							deniedFormat = BookFormatBoth
+						}
+					}
+				}
+				if deniedFormat == "" {
+					continue
+				}
+			}
 			if _, err := tx.Exec(
 				`INSERT INTO request_log (user_id, tmdb_id, foreign_id, book_format, instance_id, media_type, title, status, deny_reason, approved_by, decided_at)
 				 VALUES (?, 0, ?, ?, ?, 'book', ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-				subscriber.UserID, r.foreignID, subscriber.BookFormat, sqlNullStr(r.instanceID), r.title, StatusDenied, sqlNullStr(reason), adminID,
+				subscriber.UserID, r.foreignID, deniedFormat, sqlNullStr(r.instanceID), r.title, StatusDenied, sqlNullStr(reason), adminID,
 			); err != nil {
 				return fmt.Errorf("store waiter denial: %w", err)
 			}

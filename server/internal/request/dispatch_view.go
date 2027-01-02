@@ -171,6 +171,15 @@ func (s *Service) deliveryResponse(userID int64, ids []int64, title, instanceID 
 			out.Title = strings.TrimSpace(savedTitle)
 		}
 		for _, d := range states {
+			if mediaType == "book" && d.State == "cancelled" && len(ids) > 1 {
+				var superseded bool
+				if err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM book_request_withdrawals WHERE history_id=? AND format=? AND superseded=1)`, id, d.Format).Scan(&superseded); err != nil {
+					return nil, err
+				}
+				if superseded {
+					continue
+				}
+			}
 			// Callers pass newest requests first. An old cancellation must never
 			// replace a later request, and a subscriber only owns their formats.
 			if subscribedFormat != "" && !bookFormatIncludes(subscribedFormat, d.Format) {
@@ -254,6 +263,17 @@ func (s *Service) deliveryResponse(userID int64, ids []int64, title, instanceID 
 				out.BookFormatWaits[d.Format] = BookFormatWait{Reason: reason, WaitingSince: requestedAt, LastAttemptAt: d.LastAttemptAt}
 			}
 		}
+	}
+	if len(out.Delivery) > 0 && out.Delivery[0].Format != "" {
+		// Superseded withdrawal rows are still history, but may not be
+		// the ID an aggregate response presents for the visible delivery.
+		var latest int64
+		for _, d := range out.Delivery {
+			if d.RequestID > latest {
+				latest = d.RequestID
+			}
+		}
+		out.RequestID = latest
 	}
 	return out, nil
 }

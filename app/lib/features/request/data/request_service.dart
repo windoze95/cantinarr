@@ -1119,7 +1119,7 @@ class RequestService {
 
   /// Saved intent is independent of library availability and never waits on Chaptarr.
   Future<Map<String, dynamic>?> bookDeliveryStatus(String foreignId,
-      {String? instanceId}) async {
+      {String? instanceId, bool requireCurrentPermission = false}) async {
     try {
       final response = await _backendDio
           .get('/api/requests/delivery-status', queryParameters: {
@@ -1130,6 +1130,12 @@ class RequestService {
       });
       final data = Map<String, dynamic>.from(response.data as Map);
       return data['success'] == true ? data : null;
+    } on DioException catch (e) {
+      if (requireCurrentPermission &&
+          {403, 409}.contains(e.response?.statusCode)) {
+        throw RequestSubmissionException(_requestErrorMessage(e));
+      }
+      return null;
     } catch (_) {
       return null;
     }

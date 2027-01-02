@@ -177,6 +177,7 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 	}
 	defer tx.Rollback()
 	covered := map[string]int64{}
+	var bookBindings map[string]string
 	legacy := map[int64]struct{ format, park string }{}
 	query := `SELECT r.id,COALESCE(r.book_format,'both'),COALESCE(r.park_reason,''),EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id) FROM request_log r
  WHERE r.media_type=? AND COALESCE(r.instance_id,'')=? AND (?!='' OR COALESCE(r.foreign_id,'')=? OR EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id AND d.canonical_foreign_id=?))
@@ -197,7 +198,9 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 		args = []any{userID, instanceID, foreignID, req.narration.Key}
 	}
 	if req.MediaType == "book" && req.narration == nil && provider == "" {
-		where, identityArgs, e := s.bookIdentityWhere(tx, instanceID, foreignID)
+		var ambiguous bool
+		bookBindings, ambiguous = s.projectedBookBindings(instanceID, foreignID)
+		where, identityArgs, e := bookIdentityWhereWithBindings(tx, instanceID, foreignID, bookBindings, ambiguous)
 		if e != nil {
 			return nil, false, e
 		}
@@ -308,6 +311,12 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 	if e := preview.Failure(); e != nil {
 		return nil, false, e
 	}
+	if req.MediaType == "book" && req.narration == nil && provider == "" {
+		if err = persistBookBindings(tx, instanceID, bookBindings); err != nil {
+			return nil, false, err
+		}
+	}
+
 	for id, row := range legacy {
 		// Revisited pre-upgrade requests retain their approval/import gate.
 		state := "approval"
@@ -396,6 +405,11 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
  lease_token='',lease_until=0,message='',tag_label='',applied_at=NULL,updated_at=CURRENT_TIMESTAMP
  WHERE request_tag_jobs.state='cancelled'`, userID, f, id, id == createdID, userID, f, userID, f)
 			if err != nil {
+				return nil, false, err
+			}
+			// A rejoin supersedes the withdrawal of this exact shared format.
+			if _, err = tx.Exec(`UPDATE book_request_withdrawals SET superseded=1
+     WHERE shared_id=? AND format=? AND history_id IN (SELECT id FROM request_log WHERE user_id=?)`, id, f, userID); err != nil {
 				return nil, false, err
 			}
 			_, err = tx.Exec(`INSERT INTO book_request_waiters(request_id,user_id,book_format) VALUES (?,?,?)
