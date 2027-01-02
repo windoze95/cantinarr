@@ -46,7 +46,7 @@ func TestBuildLibraryAuthorsCountsTitlesNotRecords(t *testing.T) {
 		authorBook(12, 1, "fb-2", "ebook", 0),
 	}
 
-	got := sortLibraryAuthors(buildLibraryAuthors(authors, books), AuthorSortBooks, 10)
+	got := sortLibraryAuthors(buildLibraryAuthors(authors, books, fixtureBookArtworkPolicy), AuthorSortBooks, 10)
 	if len(got) != 1 {
 		t.Fatalf("authors = %+v, want one", got)
 	}
@@ -68,7 +68,7 @@ func TestBuildLibraryAuthorsDropsAuthorsWithNoBooks(t *testing.T) {
 	}
 	books := []chaptarr.Book{authorBook(10, 1, "fb-1", "ebook", 1)}
 
-	got := sortLibraryAuthors(buildLibraryAuthors(authors, books), AuthorSortBooks, 10)
+	got := sortLibraryAuthors(buildLibraryAuthors(authors, books, fixtureBookArtworkPolicy), AuthorSortBooks, 10)
 	if len(got) != 1 || got[0].Name != "Has Books" {
 		t.Fatalf("authors = %+v, want only the author with books", got)
 	}
@@ -94,7 +94,7 @@ func TestBuildLibraryAuthorsOrdersByWhatIsOnDisk(t *testing.T) {
 
 	want := []string{"Adams Owns Two", "Zed Owns One", "Ames Owns None", "Bell Owns None"}
 	for run := 0; run < 2; run++ {
-		got := sortLibraryAuthors(buildLibraryAuthors(authors, books), AuthorSortBooks, 10)
+		got := sortLibraryAuthors(buildLibraryAuthors(authors, books, fixtureBookArtworkPolicy), AuthorSortBooks, 10)
 		if len(got) != len(want) {
 			t.Fatalf("authors = %+v, want %d", got, len(want))
 		}
@@ -122,7 +122,7 @@ func TestSortLibraryAuthorsRespectsLimit(t *testing.T) {
 		books = append(books, authorBook(100+i, i, "fb", "ebook", 1))
 	}
 
-	built := buildLibraryAuthors(authors, books)
+	built := buildLibraryAuthors(authors, books, fixtureBookArtworkPolicy)
 	if got := sortLibraryAuthors(built, AuthorSortBooks, 5); len(got) != 5 {
 		t.Errorf("len = %d, want 5", len(got))
 	}
@@ -168,7 +168,7 @@ func TestClientReachableAuthorImageNeverLeaksAnArrOrigin(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := clientReachableAuthorImage(authorRecord(1, "fa-1", "Author", tc.images...))
+			got := clientReachableAuthorImage(authorRecord(1, "fa-1", "Author", tc.images...), fixtureBookArtworkPolicy)
 			if got != tc.want {
 				t.Errorf("image = %q, want %q", got, tc.want)
 			}
@@ -301,7 +301,7 @@ func TestReduceLibraryKeepsTheYearWhenRecordsCarryNoAuthorObject(t *testing.T) {
 	book.Author = nil // exactly what /book?authorId= returns
 	book.ReleaseDate = &released
 
-	digest := reduceLibrary([]chaptarr.Book{book})
+	digest := reduceLibrary([]chaptarr.Book{book}, fixtureBookArtworkPolicy)
 
 	if len(digest.Titles) != 1 {
 		t.Fatalf("titles = %+v, want one", digest.Titles)
@@ -323,7 +323,7 @@ func TestReduceLibraryPrefersTheFirstDatedRecordInAGroup(t *testing.T) {
 	audiobook := authorBook(12, 1, "fb-1", "audiobook", 1)
 	audiobook.ReleaseDate = &second
 
-	digest := reduceLibrary([]chaptarr.Book{undated, ebook, audiobook})
+	digest := reduceLibrary([]chaptarr.Book{undated, ebook, audiobook}, fixtureBookArtworkPolicy)
 
 	if got := digest.Titles[0].Year; got != 2019 {
 		t.Errorf("Year = %d, want the first dated record's 2019", got)
@@ -501,7 +501,7 @@ func TestBuildLibraryAuthorsCachesEveryAuthorSoTheOrderSeesTheWholeLibrary(t *te
 		}
 	}
 
-	built := buildLibraryAuthors(authors, books)
+	built := buildLibraryAuthors(authors, books, fixtureBookArtworkPolicy)
 	if len(built) != total {
 		t.Fatalf("cached authors = %d, want all %d — the cap belongs on the way out", len(built), total)
 	}

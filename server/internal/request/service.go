@@ -5520,13 +5520,14 @@ func (s *Service) SearchBooksForUserInInstance(userID int64, query, requestedIns
 		return nil, fmt.Errorf("book lookup: %w", err)
 	}
 	out := make([]BookSearchResult, 0, len(results))
+	policy := client.ArtworkPolicy()
 	for _, r := range results {
 		if strings.TrimSpace(r.ForeignBookID) == "" {
 			continue // not addressable by any request flow
 		}
-		cover := externalCoverURL(r.RemoteCover)
+		cover := policy.Provider(r.RemoteCover)
 		for _, img := range r.Images {
-			if remote := externalCoverURL(img.RemoteURL); remote != "" {
+			if remote := policy.Provider(img.RemoteURL); remote != "" {
 				cover = remote // images[].remoteUrl is the repo-preferred source
 				break
 			}
@@ -5573,8 +5574,8 @@ func (s *Service) CachedBookByForeignIDInInstance(userID int64, foreignID, reque
 	if s.libraryCache == nil {
 		return nil, false
 	}
-	_, instanceID, err := s.resolveChaptarr(userID, requestedInstanceID)
-	if err != nil || instanceID == "" {
+	client, instanceID, err := s.resolveChaptarr(userID, requestedInstanceID)
+	if err != nil || client == nil || instanceID == "" {
 		return nil, false
 	}
 	data, ok := s.libraryCache.Get(bookSearchCacheKey(instanceID, strings.TrimSpace(foreignID)))
@@ -5585,5 +5586,6 @@ func (s *Service) CachedBookByForeignIDInInstance(userID int64, foreignID, reque
 	if json.Unmarshal(data, &result) != nil {
 		return nil, false
 	}
+	result.RemoteCover = client.ArtworkPolicy().Provider(result.RemoteCover)
 	return &result, true
 }

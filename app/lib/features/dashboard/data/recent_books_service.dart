@@ -1,3 +1,4 @@
+import '../../../core/network/book_artwork.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/network/backend_client.dart';
@@ -29,7 +30,9 @@ class RecentBook {
         foreignBookId: json['foreign_book_id'] as String? ?? '',
         title: json['title'] as String? ?? '',
         format: json['format'] as String? ?? '',
-        cover: json['cover'] as String? ?? '',
+        cover: verifiedBookArtwork(json['cover'] as String?,
+                verified: json['artwork_verified'] == true) ??
+            '',
         importedAt: DateTime.tryParse(json['imported_at'] as String? ?? ''),
       );
 
@@ -54,7 +57,8 @@ class RecentBooksService {
 
   RecentBooksService({required Dio backendDio}) : _dio = backendDio;
 
-  Future<List<RecentBook>> fetchRecent({String? instanceId, int limit = 20}) async {
+  Future<List<RecentBook>> fetchRecent(
+      {String? instanceId, int limit = 20}) async {
     final resp = await _dio.get(
       '/api/requests/book-recent',
       queryParameters: {
@@ -80,7 +84,8 @@ class RecentBooksService {
 final recentBooksForInstanceProvider = FutureProvider.autoDispose
     .family<List<RecentBook>, String?>((ref, instanceId) async {
   final dio = ref.read(backendClientProvider);
-  return RecentBooksService(backendDio: dio).fetchRecent(instanceId: instanceId);
+  return RecentBooksService(backendDio: dio)
+      .fetchRecent(instanceId: instanceId);
 });
 
 /// The row follows the drawer's active Chaptarr instance, like search does.

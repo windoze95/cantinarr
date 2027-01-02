@@ -8,6 +8,8 @@
 /// be imported by the request service without creating an import cycle.
 library;
 
+import '../../../core/network/book_artwork.dart';
+
 /// Whether the user already has a given format (ebook or audiobook) of a title.
 ///
 /// A format counts as [owned] — and therefore unrequestable — once it is
@@ -117,7 +119,9 @@ class OwnedTitle {
         year: json['year'] as int? ?? 0,
         series: json['series'] as String? ?? '',
         seriesPosition: json['series_position'] as String? ?? '',
-        cover: json['cover'] as String? ?? '',
+        cover: verifiedBookArtwork(json['cover'] as String?,
+                verified: json['artwork_verified'] == true) ??
+            '',
         foreignBookId: json['foreign_book_id'] as String? ?? '',
         identityKeys:
             (json['identity_keys'] as List?)?.whereType<String>().toList() ??

@@ -365,8 +365,9 @@ type MediaResultItem struct {
 	// Book identity/artwork. Books have no TMDB id (ID stays 0): ForeignID is
 	// the Chaptarr foreignBookId the detail route keys on, and PosterURL is an
 	// absolute external metadata-CDN cover (never an arr-origin URL).
-	ForeignID string `json:"foreign_id,omitempty"`
-	PosterURL string `json:"poster_url,omitempty"`
+	ForeignID         string `json:"foreign_id,omitempty"`
+	PosterURL         string `json:"poster_url,omitempty"`
+	PosterURLVerified bool   `json:"poster_url_verified,omitempty"`
 }
 
 // ToolResult holds the plain-text output (for LLM consumption) and optional
@@ -809,7 +810,7 @@ func (s *ToolServer) searchBooks(input json.RawMessage, userID int64) (*ToolResu
 		}
 		items = append(items, MediaResultItem{
 			Title: r.Title, Year: year, Overview: r.Overview,
-			MediaType: "book", ForeignID: r.ForeignBookID, PosterURL: r.RemoteCover, InstanceID: r.InstanceID,
+			MediaType: "book", ForeignID: r.ForeignBookID, PosterURL: r.RemoteCover, PosterURLVerified: r.RemoteCover != "", InstanceID: r.InstanceID,
 		})
 	}
 	sb.WriteString("\nUse the foreign_book_id with check_request_status, request_media, and display_media.")
@@ -1283,7 +1284,7 @@ func (s *ToolServer) displayMedia(ctx context.Context, input json.RawMessage, us
 			}
 			items = append(items, MediaResultItem{
 				Title: match.Title, Year: year, Overview: match.Overview,
-				MediaType: "book", ForeignID: match.ForeignBookID, PosterURL: match.RemoteCover, InstanceID: p.InstanceID,
+				MediaType: "book", ForeignID: match.ForeignBookID, PosterURL: match.RemoteCover, PosterURLVerified: match.RemoteCover != "", InstanceID: p.InstanceID,
 			})
 		case "music":
 			foreignID := strings.TrimSpace(p.ForeignID)

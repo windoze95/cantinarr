@@ -50,7 +50,7 @@ func TestReduceLibraryMergesFormatsByForeignBookID(t *testing.T) {
 		},
 	}
 
-	digest := reduceLibrary(books)
+	digest := reduceLibrary(books, fixtureBookArtworkPolicy)
 	if len(digest.Titles) != 1 {
 		t.Fatalf("len(titles) = %d, want 1 (digest %+v)", len(digest.Titles), digest.Titles)
 	}
@@ -109,7 +109,7 @@ func TestReduceLibraryRoutesByLoneEditionFormat(t *testing.T) {
 		},
 	}
 
-	digest := reduceLibrary(books)
+	digest := reduceLibrary(books, fixtureBookArtworkPolicy)
 	lt := findTitle(t, digest, "Some Ebook")
 	if !lt.Ebook.Monitored || !lt.Ebook.Downloaded {
 		t.Errorf("ebook = %+v, want monitored && downloaded (routed from lone EPUB edition)", lt.Ebook)
@@ -128,7 +128,7 @@ func TestReduceLibraryDoesNotMergeWithoutForeignBookID(t *testing.T) {
 		{ID: 11, Title: "Book Eleven", MediaType: "ebook", Author: &chaptarr.AuthorContext{AuthorName: "B"}},
 	}
 
-	digest := reduceLibrary(books)
+	digest := reduceLibrary(books, fixtureBookArtworkPolicy)
 	if len(digest.Titles) != 2 {
 		t.Fatalf("len(titles) = %d, want 2 (digest %+v)", len(digest.Titles), digest.Titles)
 	}
@@ -137,7 +137,7 @@ func TestReduceLibraryDoesNotMergeWithoutForeignBookID(t *testing.T) {
 // TestReduceLibraryEmptyInputNonNilSlice asserts an empty library reduces to a
 // non-nil empty Titles slice (so it serializes as [] not null).
 func TestReduceLibraryEmptyInputNonNilSlice(t *testing.T) {
-	digest := reduceLibrary(nil)
+	digest := reduceLibrary(nil, fixtureBookArtworkPolicy)
 	if digest.Titles == nil {
 		t.Fatalf("Titles is nil, want non-nil empty slice")
 	}
@@ -162,7 +162,7 @@ func TestReduceLibraryDownloadedUsesBookFileCount(t *testing.T) {
 		},
 	}
 
-	digest := reduceLibrary(books)
+	digest := reduceLibrary(books, fixtureBookArtworkPolicy)
 	lt := findTitle(t, digest, "Monitored Not Downloaded")
 	if !lt.Ebook.Monitored {
 		t.Errorf("ebook.monitored = false, want true")
@@ -177,7 +177,7 @@ func TestReduceLibraryAggregatesDuplicateFormatTruth(t *testing.T) {
 		{ID: 31, Title: "Duplicate", ForeignBookID: "dup", MediaType: "ebook", Monitored: true, Statistics: chaptarr.BookStatistics{BookFileCount: 1}},
 		{ID: 32, Title: "Duplicate", ForeignBookID: "dup", MediaType: "ebook", Monitored: false, Statistics: chaptarr.BookStatistics{BookFileCount: 0}},
 	}
-	digest := reduceLibrary(books)
+	digest := reduceLibrary(books, fixtureBookArtworkPolicy)
 	if len(digest.Titles) != 1 {
 		t.Fatalf("titles = %d, want one grouped title", len(digest.Titles))
 	}
@@ -209,7 +209,7 @@ func TestReduceLibraryExtractsSeriesFirstStatingRecordWins(t *testing.T) {
 		},
 	}
 
-	digest := reduceLibrary(books)
+	digest := reduceLibrary(books, fixtureBookArtworkPolicy)
 	lt := findTitle(t, digest, "Lady of Shadows")
 	if lt.Series != "Lady of Darkness" || lt.SeriesPosition != "2" {
 		t.Fatalf("series = %+v, want Lady of Darkness / 2", lt)
@@ -223,7 +223,7 @@ func TestReduceLibraryNoSeriesLeavesFieldsEmpty(t *testing.T) {
 		{ID: 40, Title: "Standalone", ForeignBookID: "fb-standalone", MediaType: "ebook"},
 	}
 
-	digest := reduceLibrary(books)
+	digest := reduceLibrary(books, fixtureBookArtworkPolicy)
 	lt := findTitle(t, digest, "Standalone")
 	if lt.Series != "" || lt.SeriesPosition != "" {
 		t.Fatalf("series = %+v, want both empty", lt)
@@ -237,7 +237,7 @@ func TestStampAuthorsFromLibraryFillsBlankAuthor(t *testing.T) {
 	books := []chaptarr.Book{
 		{ID: 1, Title: "Lady of Shadows", ForeignBookID: "fb-lady", MediaType: "ebook", AuthorID: 7},
 	}
-	titles := reduceLibrary(books).Titles
+	titles := reduceLibrary(books, fixtureBookArtworkPolicy).Titles
 	authors := []chaptarr.Author{{ID: 7, AuthorName: "Melissa K. Roehrich"}}
 
 	stampAuthorsFromLibrary(titles, books, authors)
@@ -259,7 +259,7 @@ func TestStampAuthorsFromLibraryNeverOverwritesStatedName(t *testing.T) {
 			AuthorID: 9, Author: &chaptarr.AuthorContext{AuthorName: "Timothy Zahn"},
 		},
 	}
-	titles := reduceLibrary(books).Titles
+	titles := reduceLibrary(books, fixtureBookArtworkPolicy).Titles
 	authors := []chaptarr.Author{{ID: 9, AuthorName: "Wrong Name"}}
 
 	stampAuthorsFromLibrary(titles, books, authors)
@@ -275,7 +275,7 @@ func TestStampAuthorsFromLibraryUnmatchedAuthorIDStaysBlank(t *testing.T) {
 	books := []chaptarr.Book{
 		{ID: 1, Title: "Orphaned", ForeignBookID: "fb-orphan", MediaType: "ebook", AuthorID: 99},
 	}
-	titles := reduceLibrary(books).Titles
+	titles := reduceLibrary(books, fixtureBookArtworkPolicy).Titles
 	authors := []chaptarr.Author{{ID: 1, AuthorName: "Someone Else"}}
 
 	stampAuthorsFromLibrary(titles, books, authors)
@@ -292,7 +292,7 @@ func TestStampAuthorsFromLibraryFillsForeignAuthorID(t *testing.T) {
 	books := []chaptarr.Book{
 		{ID: 1, Title: "Lady of Shadows", ForeignBookID: "fb-lady", MediaType: "ebook", AuthorID: 7},
 	}
-	titles := reduceLibrary(books).Titles
+	titles := reduceLibrary(books, fixtureBookArtworkPolicy).Titles
 	authors := []chaptarr.Author{
 		{ID: 7, AuthorName: "Melissa K. Roehrich", ForeignAuthorID: "hc:auth-42"},
 	}
@@ -316,7 +316,7 @@ func TestStampAuthorsFromLibraryStampsForeignIDWhenNameAlreadyStated(t *testing.
 			AuthorID: 9, Author: &chaptarr.AuthorContext{AuthorName: "Timothy Zahn"},
 		},
 	}
-	titles := reduceLibrary(books).Titles
+	titles := reduceLibrary(books, fixtureBookArtworkPolicy).Titles
 	authors := []chaptarr.Author{
 		{ID: 9, AuthorName: "Wrong Name", ForeignAuthorID: "gr:auth-9"},
 	}
@@ -338,7 +338,7 @@ func TestStampAuthorsFromLibraryUnmatchedAuthorIDLeavesForeignIDBlank(t *testing
 	books := []chaptarr.Book{
 		{ID: 1, Title: "Orphaned", ForeignBookID: "fb-orphan", MediaType: "ebook", AuthorID: 99},
 	}
-	titles := reduceLibrary(books).Titles
+	titles := reduceLibrary(books, fixtureBookArtworkPolicy).Titles
 	authors := []chaptarr.Author{{ID: 1, AuthorName: "Someone Else", ForeignAuthorID: "hc:auth-1"}}
 
 	stampAuthorsFromLibrary(titles, books, authors)
@@ -374,7 +374,7 @@ func TestReduceLibraryPreservesMixedKnownAndUnknownCanonicalRows(t *testing.T) {
 	digest := reduceLibrary([]chaptarr.Book{
 		{ID: 1, Title: "Known", ForeignBookID: "known", MediaType: "ebook", Monitored: true},
 		{ID: 2, Title: "Unknown", ForeignBookID: "unknown", MediaType: "paperback", Monitored: true},
-	})
+	}, fixtureBookArtworkPolicy)
 	if len(digest.Titles) != 2 {
 		t.Fatalf("titles = %+v, want both known and unresolved canonical rows", digest.Titles)
 	}
@@ -412,7 +412,7 @@ func TestReduceLibraryCoverIsClientReachable(t *testing.T) {
 		},
 	}
 
-	digest := reduceLibrary(books)
+	digest := reduceLibrary(books, fixtureBookArtworkPolicy)
 	if got := findTitle(t, digest, "Relative").Cover; got != "/MediaCover/Books/1/cover.jpg" {
 		t.Errorf("relative cover = %q, want the proxied /MediaCover path", got)
 	}

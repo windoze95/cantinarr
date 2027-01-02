@@ -3,3 +3,5 @@ On an iPad with the sidebar visible, open TV Shows and scroll down. Tap the Cant
 Collapse it again and reopen the app. Check that the sidebar stays compact. If you have multiple libraries or pending approvals, check that you can switch instances and open the relevant queues without expanding the sidebar.
 
 Narrow the window or switch to an iPhone. Check that the drawer and bottom navigation work as before.
+
+On a disposable Chaptarr library, open a book whose cover has only a provider URL, then a book whose local cover is missing and whose same image entry supplies a public provider URL. Check that book details show provider art, with no additional account or instance credentials in the requests to the provider.

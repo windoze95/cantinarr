@@ -69,7 +69,8 @@ type LibraryAuthor struct {
 	// Image is a client-reachable author image: the relative /MediaCover path
 	// (resolved by the app through the authenticated instance proxy) or the
 	// metadata CDN copy. An arr-origin absolute URL is never passed through.
-	Image string `json:"image"`
+	Image           string `json:"image"`
+	ArtworkVerified bool   `json:"artwork_verified"`
 	// TitleCount is how many distinct titles by this author the library tracks.
 	TitleCount int `json:"title_count"`
 	// AvailableCount is how many of those have a file on disk in any format.
@@ -122,7 +123,7 @@ func (s *Service) GetLibraryAuthorsForInstance(userID int64, requestedInstanceID
 	if s.libraryCache != nil {
 		if data, ok := s.libraryCache.Get(cacheKey); ok {
 			var digest BookAuthorsDigest
-			if err := json.Unmarshal(data, &digest); err == nil {
+			if err := json.Unmarshal(data, &digest); err == nil && authorArtworkValid(digest.Authors, client.ArtworkPolicy()) {
 				return &BookAuthorsDigest{
 					Authors: sortLibraryAuthors(digest.Authors, order, bookAuthorsMaxItems),
 					Total:   len(digest.Authors),
@@ -143,7 +144,7 @@ func (s *Service) GetLibraryAuthorsForInstance(userID int64, requestedInstanceID
 		return nil, err
 	}
 
-	all := buildLibraryAuthors(authors, books)
+	all := buildLibraryAuthors(authors, books, client.ArtworkPolicy())
 	if s.libraryCache != nil {
 		if data, err := json.Marshal(BookAuthorsDigest{Authors: all}); err == nil {
 			s.libraryCache.Set(cacheKey, data, bookAuthorsCacheTTL)
@@ -196,14 +197,14 @@ func (s *Service) GetLibraryAuthorDetailForInstance(userID int64, foreignAuthorI
 	if err != nil {
 		return nil, err
 	}
-	titles := reduceLibrary(books).Titles
+	titles := reduceLibrary(books, client.ArtworkPolicy()).Titles
 	// The reduction fills the author name from each record's embedded author
 	// object, which this list does not carry. We looked this author up by id,
 	// so stamp what we already know rather than emitting blank authors.
 	stampAuthorName(titles, match.AuthorName)
 	sortAuthorTitles(titles)
 
-	author := libraryAuthorFrom(*match)
+	author := libraryAuthorFrom(*match, client.ArtworkPolicy())
 	author.TitleCount, author.AvailableCount = countAuthorTitles(books)
 	return &BookAuthorDetail{Author: author, Titles: titles}, nil
 }
@@ -215,7 +216,7 @@ func (s *Service) GetLibraryAuthorDetailForInstance(userID int64, foreignAuthorI
 // and an author with nothing behind them opens onto an empty page. That happens
 // for real — a failed or still-pending metadata import leaves the author record
 // behind — so it is a state to omit, not one to render as an empty shelf.
-func buildLibraryAuthors(authors []chaptarr.Author, books []chaptarr.Book) []LibraryAuthor {
+func buildLibraryAuthors(authors []chaptarr.Author, books []chaptarr.Book, policy chaptarr.ArtworkPolicy) []LibraryAuthor {
 	byAuthor := make(map[int][]chaptarr.Book, len(authors))
 	for _, book := range books {
 		if book.AuthorID <= 0 {
@@ -230,7 +231,7 @@ func buildLibraryAuthors(authors []chaptarr.Author, books []chaptarr.Book) []Lib
 		if len(owned) == 0 {
 			continue
 		}
-		entry := libraryAuthorFrom(a)
+		entry := libraryAuthorFrom(a, policy)
 		if entry.Name == "" {
 			continue
 		}
@@ -287,11 +288,12 @@ func sortLibraryAuthors(items []LibraryAuthor, order string, limit int) []Librar
 	return sorted
 }
 
-func libraryAuthorFrom(a chaptarr.Author) LibraryAuthor {
+func libraryAuthorFrom(a chaptarr.Author, policy chaptarr.ArtworkPolicy) LibraryAuthor {
 	return LibraryAuthor{
 		ForeignAuthorID: strings.TrimSpace(a.ForeignAuthorID),
 		Name:            strings.TrimSpace(a.AuthorName),
-		Image:           clientReachableAuthorImage(a),
+		Image:           clientReachableAuthorImage(a, policy),
+		ArtworkVerified: true,
 		Added:           a.Added,
 	}
 }
@@ -358,6 +360,15 @@ func confirmedPublicationYear(year, currentYear int) int {
 // clientReachableAuthorImage returns an author image the app can load, under
 // the same rule as book covers: a relative /MediaCover path or the metadata
 // CDN copy, never an arr-origin absolute URL.
-func clientReachableAuthorImage(a chaptarr.Author) string {
-	return clientReachableImage(a.Images, "poster")
+func clientReachableAuthorImage(a chaptarr.Author, policy chaptarr.ArtworkPolicy) string {
+	return clientReachableImage(a.Images, "poster", policy)
+}
+
+func authorArtworkValid(authors []LibraryAuthor, policy chaptarr.ArtworkPolicy) bool {
+	for _, author := range authors {
+		if !verifiedArtwork(policy, author.ArtworkVerified, author.Image) {
+			return false
+		}
+	}
+	return true
 }

@@ -3,7 +3,6 @@ package request
 import (
 	"encoding/json"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -28,12 +27,13 @@ const recentBooksFanOut = 4
 
 // RecentBook is one library record that recently gained a file.
 type RecentBook struct {
-	BookID        int       `json:"book_id"`
-	ForeignBookID string    `json:"foreign_book_id"`
-	Title         string    `json:"title"`
-	Format        string    `json:"format"`
-	Cover         string    `json:"cover"`
-	ImportedAt    time.Time `json:"imported_at"`
+	BookID          int       `json:"book_id"`
+	ForeignBookID   string    `json:"foreign_book_id"`
+	Title           string    `json:"title"`
+	Format          string    `json:"format"`
+	Cover           string    `json:"cover"`
+	ArtworkVerified bool      `json:"artwork_verified"`
+	ImportedAt      time.Time `json:"imported_at"`
 }
 
 // BookRecentDigest is the newest-first list of book records that gained a file.
@@ -62,7 +62,7 @@ func (s *Service) GetRecentBooksForInstance(userID int64, requestedInstanceID st
 	if s.libraryCache != nil {
 		if data, ok := s.libraryCache.Get(cacheKey); ok {
 			var digest BookRecentDigest
-			if err := json.Unmarshal(data, &digest); err == nil {
+			if err := json.Unmarshal(data, &digest); err == nil && recentArtworkValid(digest.Items, client.ArtworkPolicy()) {
 				return &BookRecentDigest{Items: takeRecentBooks(digest.Items, limit)}, nil
 			}
 		}
@@ -79,7 +79,7 @@ func (s *Service) GetRecentBooksForInstance(userID int64, requestedInstanceID st
 		return nil, err
 	}
 
-	items := buildRecentBooks(books, filesByBook, recentBooksMaxItems)
+	items := buildRecentBooks(books, filesByBook, recentBooksMaxItems, client.ArtworkPolicy())
 	if s.libraryCache != nil {
 		if data, err := json.Marshal(BookRecentDigest{Items: items}); err == nil {
 			s.libraryCache.Set(cacheKey, data, bookRecentCacheTTL)
@@ -173,7 +173,7 @@ func recentBookFiles(client *chaptarr.Client, books []chaptarr.Book) (map[int][]
 // Grouping is the same groupKey the ownership digest uses, so a record with no
 // foreignBookId can never merge into another title — and two records that do
 // share one are, by the library's own identity rule, the same book.
-func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.BookFile, limit int) []RecentBook {
+func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.BookFile, limit int, policy chaptarr.ArtworkPolicy) []RecentBook {
 	type group struct {
 		item    RecentBook
 		formats map[string]struct{}
@@ -206,7 +206,7 @@ func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.Book
 		key := groupKey(book)
 		g, ok := groups[key]
 		if !ok {
-			g = &group{formats: make(map[string]struct{}, 2)}
+			g = &group{item: RecentBook{ArtworkVerified: true}, formats: make(map[string]struct{}, 2)}
 			groups[key] = g
 			order = append(order, key)
 		}
@@ -240,7 +240,7 @@ func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.Book
 		// arrival's own path never becomes correct on a later refresh, so this
 		// was permanent). Ties break on the lower record id to stay stable
 		// across fetches.
-		if cover := clientReachableCover(book); cover != "" {
+		if cover := clientReachableCover(book, policy); cover != "" {
 			better := g.item.Cover == "" ||
 				newest.Before(g.coverFrom) ||
 				(newest.Equal(g.coverFrom) && book.ID < g.coverID)
@@ -282,40 +282,53 @@ func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.Book
 }
 
 // clientReachableCover returns a cover the app can actually load.
-func clientReachableCover(book chaptarr.Book) string {
-	return clientReachableImage(book.Images, "cover")
+func clientReachableCover(book chaptarr.Book, policy chaptarr.ArtworkPolicy) string {
+	return clientReachableImage(book.Images, "cover", policy)
 }
 
-// clientReachableImage picks one image from an arr record that a client is
-// allowed to dereference.
-//
-// Clients must never dereference an arr-origin URL, so only the relative
-// /MediaCover path (which the app resolves through the authenticated instance
-// proxy) is passed through. An absolute arr-origin URL falls back to the
-// metadata provider's CDN copy, and anything else yields "" so the app draws
-// its placeholder instead of a broken image. The preferred cover type wins when
-// the record carries it; otherwise the first usable image does.
-func clientReachableImage(images []chaptarr.Image, preferred string) string {
-	pick := func(match func(chaptarr.Image) bool) (chaptarr.Image, bool) {
-		for _, img := range images {
-			if img.URL != "" && match(img) {
-				return img, true
+// Preserve local instance-proxy art, then use the independent provider copy.
+// A rejected preferred entry does not hide the next usable image.
+func clientReachableImage(images []chaptarr.Image, preferred string, policy chaptarr.ArtworkPolicy) string {
+	usable := func(img chaptarr.Image) string {
+		if local := policy.Local(img.URL); local != "" {
+			return local
+		}
+		return policy.Provider(img.RemoteURL)
+	}
+	for _, img := range images {
+		if img.CoverType == preferred {
+			if path := usable(img); path != "" {
+				return path
 			}
 		}
-		return chaptarr.Image{}, false
 	}
-	img, ok := pick(func(i chaptarr.Image) bool { return i.CoverType == preferred })
-	if !ok {
-		img, ok = pick(func(chaptarr.Image) bool { return true })
-	}
-	if !ok {
-		return ""
-	}
-	if strings.HasPrefix(img.URL, "/") {
-		return img.URL
-	}
-	if strings.HasPrefix(img.RemoteURL, "http") {
-		return img.RemoteURL
+	for _, img := range images {
+		if path := usable(img); path != "" {
+			return path
+		}
 	}
 	return ""
+}
+
+// A cache generated under old code or before an instance's origin changed
+// must not certify an invalid URL. Rebuild it only if this check fails.
+func verifiedArtwork(policy chaptarr.ArtworkPolicy, verified bool, values ...string) bool {
+	if !verified {
+		return false
+	}
+	for _, value := range values {
+		if value != "" && policy.ClientURL(value) != value {
+			return false
+		}
+	}
+	return true
+}
+
+func recentArtworkValid(items []RecentBook, policy chaptarr.ArtworkPolicy) bool {
+	for _, item := range items {
+		if !verifiedArtwork(policy, item.ArtworkVerified, item.Cover) {
+			return false
+		}
+	}
+	return true
 }

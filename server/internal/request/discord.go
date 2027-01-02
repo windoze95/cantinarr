@@ -627,22 +627,23 @@ func (s *Service) bookPoster(ctx context.Context, subject discordnotify.Subject,
 // A URL from Chaptarr metadata is not necessarily public. Only known cover
 // CDN hosts may be passed to external destinations; unrecognized art is optional.
 func publicCoverURL(raw, library string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
-		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Port() != "" ||
-		u.Path == "" || u.Path == "/" {
+	original, err := url.Parse(raw)
+	if err != nil || original.Port() != "" {
 		return ""
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	switch host {
+	safe := chaptarr.NewArtworkPolicy(library).Provider(raw)
+	u, err := url.Parse(safe)
+	if safe == "" || err != nil || u.Scheme != "https" ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Port() != "" {
+		return ""
+	}
+	// External notification recipients retain the existing, narrower host
+	// allowlist and no-query policy, independent of requester artwork.
+	switch u.Hostname() {
 	case hardcover.CoverAssetHost, "m.media-amazon.com", "images-na.ssl-images-amazon.com":
-	default:
-		return ""
+		return safe
 	}
-	if coverUsesLibraryHost(host, library) {
-		return ""
-	}
-	return raw
+	return ""
 }
 
 func coverUsesLibraryHost(host, library string) bool {

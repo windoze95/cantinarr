@@ -66,9 +66,10 @@ type LibraryTitle struct {
 	// instance proxy), or the metadata CDN copy when the record carries only an
 	// absolute URL. An arr-origin absolute URL is never passed through —
 	// clients must not dereference arr-origin URLs.
-	Cover     string          `json:"cover"`
-	Ebook     FormatOwnership `json:"ebook"`
-	Audiobook FormatOwnership `json:"audiobook"`
+	Cover           string          `json:"cover"`
+	ArtworkVerified bool            `json:"artwork_verified"`
+	Ebook           FormatOwnership `json:"ebook"`
+	Audiobook       FormatOwnership `json:"audiobook"`
 }
 
 // BookLibraryDigest is the lean per-title ownership digest the app uses to mark
@@ -88,7 +89,7 @@ type BookLibraryDigest struct {
 // book-level mediaType when set, else the format of its lone edition (else
 // unknown), matching the Dart ChaptarrBook.format fallback. Downloaded is keyed
 // off Statistics.BookFileCount (the hasFiles field is unreliable here).
-func reduceLibrary(books []chaptarr.Book) BookLibraryDigest {
+func reduceLibrary(books []chaptarr.Book, policy chaptarr.ArtworkPolicy) BookLibraryDigest {
 	type group struct {
 		title    *LibraryTitle
 		haveMeta bool // title/author/year already filled from a record with an author
@@ -101,7 +102,7 @@ func reduceLibrary(books []chaptarr.Book) BookLibraryDigest {
 		key := groupKey(book)
 		g, ok := groups[key]
 		if !ok {
-			g = &group{title: &LibraryTitle{StatusKnown: true}}
+			g = &group{title: &LibraryTitle{StatusKnown: true, ArtworkVerified: true}}
 			groups[key] = g
 			order = append(order, key)
 		}
@@ -134,7 +135,7 @@ func reduceLibrary(books []chaptarr.Book) BookLibraryDigest {
 		}
 		// Take the cover from the first record in the group that has one.
 		if g.title.Cover == "" {
-			g.title.Cover = clientReachableCover(book)
+			g.title.Cover = clientReachableCover(book, policy)
 		}
 		if g.title.ForeignBookID == "" {
 			g.title.ForeignBookID = book.ForeignBookID
@@ -332,7 +333,7 @@ func (s *Service) GetBookLibraryDigestForInstance(userID int64, requestedInstanc
 	if s.libraryCache != nil {
 		if data, ok := s.libraryCache.Get(cacheKey); ok {
 			var digest BookLibraryDigest
-			if err := json.Unmarshal(data, &digest); err == nil {
+			if err := json.Unmarshal(data, &digest); err == nil && libraryArtworkValid(digest, client.ArtworkPolicy()) {
 				if digest.Titles == nil {
 					digest.Titles = []LibraryTitle{}
 				}
@@ -345,7 +346,7 @@ func (s *Service) GetBookLibraryDigestForInstance(userID int64, requestedInstanc
 	if err != nil {
 		return nil, err
 	}
-	digest := reduceLibrary(books)
+	digest := reduceLibrary(books, client.ArtworkPolicy())
 
 	// The full-library book list carries no embedded author object (Chaptarr
 	// only nests it on per-author reads), so the name is joined from the
@@ -359,7 +360,7 @@ func (s *Service) GetBookLibraryDigestForInstance(userID int64, requestedInstanc
 	// response, so an upstream host in an error string can never surface here.
 	if authors, err := client.GetAllAuthors(); err == nil {
 		stampAuthorsFromLibrary(digest.Titles, books, authors)
-		digest.Authors = buildLibraryAuthors(authors, books)
+		digest.Authors = buildLibraryAuthors(authors, books, client.ArtworkPolicy())
 	}
 
 	if s.libraryCache != nil {
@@ -445,4 +446,13 @@ func (s *Service) getChaptarrWithID(userID int64) (*chaptarr.Client, string) {
 		}
 	}
 	return nil, ""
+}
+
+func libraryArtworkValid(digest BookLibraryDigest, policy chaptarr.ArtworkPolicy) bool {
+	for _, title := range digest.Titles {
+		if !verifiedArtwork(policy, title.ArtworkVerified, title.Cover) {
+			return false
+		}
+	}
+	return authorArtworkValid(digest.Authors, policy)
 }

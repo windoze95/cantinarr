@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:dio/dio.dart';
 import '../../../core/network/long_request_options.dart';
@@ -46,6 +47,36 @@ class ChaptarrApiService {
       : _dio = backendDio,
         _instanceId = instanceId;
 
+  // No cached capability survives a downgrade or reconnect. Each request
+  // carries its own unpredictable challenge; the authentication interceptor
+  // retries the original options and only the final response can prove it.
+  Options _artworkOptions([Options? base]) {
+    final random = Random.secure();
+    final proof =
+        base64UrlEncode(List<int>.generate(24, (_) => random.nextInt(256)));
+    final options = base ?? Options();
+    return options.copyWith(headers: {
+      ...?options.headers,
+      bookArtworkProofHeader: proof,
+    });
+  }
+
+  bool _artworkVerified(Response response) {
+    final proof = response.requestOptions.headers[bookArtworkProofHeader];
+    final values = response.headers[bookArtworkProofHeader];
+    final requested = response.requestOptions.uri;
+    final received = response.realUri;
+    return (response.statusCode == 200 || response.statusCode == 201) &&
+        requested.scheme == received.scheme &&
+        requested.host == received.host &&
+        requested.port == received.port &&
+        proof is String &&
+        proof.length == 32 &&
+        values != null &&
+        values.length == 1 &&
+        values.single == proof;
+  }
+
   /// Returns the base path prefix for API calls.
   String get _basePath => '/api/instances/$_instanceId/api/v1';
 
@@ -57,16 +88,19 @@ class ChaptarrApiService {
   /// Fetches the entire author library in one unpaginated response — slow for
   /// large libraries.
   Future<List<ChaptarrAuthor>> getAuthors() async {
-    final resp =
-        await _dio.get('$_basePath/author', options: longRequestOptions());
+    final resp = await _dio.get('$_basePath/author',
+        options: _artworkOptions(longRequestOptions()));
     return (resp.data as List<dynamic>)
-        .map((a) => ChaptarrAuthor.fromJson(a as Map<String, dynamic>))
+        .map((a) => ChaptarrAuthor.fromJson(a as Map<String, dynamic>,
+            serverVerifiedArtwork: _artworkVerified(resp)))
         .toList();
   }
 
   Future<ChaptarrAuthor> getAuthorById(int id) async {
-    final resp = await _dio.get('$_basePath/author/$id');
-    return ChaptarrAuthor.fromJson(resp.data as Map<String, dynamic>);
+    final resp =
+        await _dio.get('$_basePath/author/$id', options: _artworkOptions());
+    return ChaptarrAuthor.fromJson(resp.data as Map<String, dynamic>,
+        serverVerifiedArtwork: _artworkVerified(resp));
   }
 
   Future<List<ChaptarrAuthor>> lookupAuthor(String term,
@@ -74,11 +108,12 @@ class ChaptarrApiService {
     final resp = await _dio.get('$_basePath/author/lookup',
         queryParameters: {'term': term},
         cancelToken: cancelToken,
-        options: Options(
+        options: _artworkOptions(Options(
             sendTimeout: const Duration(seconds: 10),
-            receiveTimeout: const Duration(seconds: 10)));
+            receiveTimeout: const Duration(seconds: 10))));
     return _jsonList(resp.data)
-        .map((a) => ChaptarrAuthor.fromJson(a as Map<String, dynamic>))
+        .map((a) => ChaptarrAuthor.fromJson(a as Map<String, dynamic>,
+            serverVerifiedArtwork: _artworkVerified(resp)))
         .toList();
   }
 
@@ -92,16 +127,19 @@ class ChaptarrApiService {
       queryParameters: {
         if (authorId != null) 'authorId': authorId,
       },
-      options: longRequestOptions(),
+      options: _artworkOptions(longRequestOptions()),
     );
     return (resp.data as List<dynamic>)
-        .map((b) => ChaptarrBook.fromJson(b as Map<String, dynamic>))
+        .map((b) => ChaptarrBook.fromJson(b as Map<String, dynamic>,
+            serverVerifiedArtwork: _artworkVerified(resp)))
         .toList();
   }
 
   Future<ChaptarrBook> getBookById(int id) async {
-    final resp = await _dio.get('$_basePath/book/$id');
-    return ChaptarrBook.fromJson(resp.data as Map<String, dynamic>);
+    final resp =
+        await _dio.get('$_basePath/book/$id', options: _artworkOptions());
+    return ChaptarrBook.fromJson(resp.data as Map<String, dynamic>,
+        serverVerifiedArtwork: _artworkVerified(resp));
   }
 
   Future<List<ChaptarrBook>> lookupBook(String term,
@@ -109,11 +147,12 @@ class ChaptarrApiService {
     final resp = await _dio.get('$_basePath/book/lookup',
         queryParameters: {'term': term},
         cancelToken: cancelToken,
-        options: Options(
+        options: _artworkOptions(Options(
             sendTimeout: const Duration(seconds: 10),
-            receiveTimeout: const Duration(seconds: 10)));
+            receiveTimeout: const Duration(seconds: 10))));
     return _jsonList(resp.data)
-        .map((b) => ChaptarrBook.fromJson(b as Map<String, dynamic>))
+        .map((b) => ChaptarrBook.fromJson(b as Map<String, dynamic>,
+            serverVerifiedArtwork: _artworkVerified(resp)))
         .toList();
   }
 
@@ -153,19 +192,25 @@ class ChaptarrApiService {
   }
 
   Future<ChaptarrAuthor> addAuthor(Map<String, dynamic> body) async {
-    final resp = await _dio.post('$_basePath/author', data: body);
-    return ChaptarrAuthor.fromJson(resp.data as Map<String, dynamic>);
+    final resp = await _dio.post('$_basePath/author',
+        data: body, options: _artworkOptions());
+    return ChaptarrAuthor.fromJson(resp.data as Map<String, dynamic>,
+        serverVerifiedArtwork: _artworkVerified(resp));
   }
 
   Future<ChaptarrBook> addBook(Map<String, dynamic> body) async {
-    final resp = await _dio.post('$_basePath/book', data: body);
-    return ChaptarrBook.fromJson(resp.data as Map<String, dynamic>);
+    final resp = await _dio.post('$_basePath/book',
+        data: body, options: _artworkOptions());
+    return ChaptarrBook.fromJson(resp.data as Map<String, dynamic>,
+        serverVerifiedArtwork: _artworkVerified(resp));
   }
 
   Future<ChaptarrBook> updateBook(Map<String, dynamic> body) async {
     final id = body['id'];
-    final resp = await _dio.put('$_basePath/book/$id', data: body);
-    return ChaptarrBook.fromJson(resp.data as Map<String, dynamic>);
+    final resp = await _dio.put('$_basePath/book/$id',
+        data: body, options: _artworkOptions());
+    return ChaptarrBook.fromJson(resp.data as Map<String, dynamic>,
+        serverVerifiedArtwork: _artworkVerified(resp));
   }
 
   Future<void> deleteAuthor(int id, {bool deleteFiles = false}) async {
@@ -415,7 +460,9 @@ class ChaptarrApiService {
   /// Rescans an author's files on disk (retries imports blocked by a transient
   /// path/permissions problem).
   Future<void> rescanAuthor(int authorId) async {
-    await _dio.post('$_basePath/command',
-        data: {'name': 'RescanFolders', 'authorIds': [authorId]});
+    await _dio.post('$_basePath/command', data: {
+      'name': 'RescanFolders',
+      'authorIds': [authorId]
+    });
   }
 }

@@ -30,7 +30,7 @@ func TestInstanceProxyForwardsChaptarrLookup(t *testing.T) {
 		gotTerm = r.URL.Query().Get("term")
 		gotKey = r.Header.Get("X-Api-Key")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[{"title":"Dune","foreignBookId":"gr:234","author":{"id":0,"authorName":"Frank Herbert"}}]`))
+		_, _ = w.Write([]byte(`[{"title":"Dune","foreignBookId":"gr:234","author":{"id":0,"authorName":"Frank Herbert"},"images":[{"remoteUrl":"http://` + r.Host + `/art/42.jpg","artworkVerified":true},{"remoteUrl":"https://images.example/unsafe.jpg?sig=fixture"},{"remoteUrl":"HTTPS://images.example/safe.jpg?size=large&v=4","url":"/MediaCover/Books/42/cover.jpg"}]}]`))
 	}))
 	defer upstream.Close()
 
@@ -81,6 +81,28 @@ func TestInstanceProxyForwardsChaptarrLookup(t *testing.T) {
 	if !bytes.Contains(body, []byte("Dune")) {
 		t.Errorf("response not passed through verbatim: %s", body)
 	}
+	if bytes.Contains(body, []byte(upstream.URL)) || bytes.Contains(body, []byte("sig=fixture")) || bytes.Contains(body, []byte("unsafe.jpg")) {
+		t.Errorf("unsafe artwork serialized: %s", body)
+	}
+	var books []struct {
+		Images []struct {
+			URL, RemoteURL  string
+			ArtworkVerified bool
+		}
+	}
+	if err := json.Unmarshal(body, &books); err != nil || len(books) != 1 || len(books[0].Images) != 3 {
+		t.Fatalf("unexpected response: %s, %v", body, err)
+	}
+	images := books[0].Images
+	for _, img := range images[:2] {
+		if img.URL != "" || img.RemoteURL != "" || !img.ArtworkVerified {
+			t.Errorf("unsafe artwork accepted: %+v", img)
+		}
+	}
+	if img := images[2]; img.URL != "/MediaCover/Books/42/cover.jpg" || img.RemoteURL != "https://images.example/safe.jpg?size=large&v=4" || !img.ArtworkVerified {
+		t.Errorf("safe artwork lost: %+v", img)
+	}
+
 }
 
 func startTestProxy(t *testing.T, upstream http.Handler) (string, string) {

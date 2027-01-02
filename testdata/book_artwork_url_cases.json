@@ -1,0 +1,485 @@
+[
+  {
+    "name": "ordinary provider",
+    "input": "https://images.example/cover.jpg?size=large&v=4",
+    "local": "",
+    "provider": "https://images.example/cover.jpg?size=large&v=4",
+    "provider_syntax": "https://images.example/cover.jpg?size=large&v=4"
+  },
+  {
+    "name": "uppercase scheme and host root dot/default port",
+    "input": "HTTPS://IMAGES.EXAMPLE.:443/cover.jpg?size=large&v=4",
+    "local": "",
+    "provider": "https://images.example/cover.jpg?size=large&v=4",
+    "provider_syntax": "https://images.example/cover.jpg?size=large&v=4"
+  },
+  {
+    "name": "plain http default port",
+    "input": "http://images.example:80/a.jpg",
+    "local": "",
+    "provider": "http://images.example/a.jpg",
+    "provider_syntax": "http://images.example/a.jpg"
+  },
+  {
+    "name": "conservative prior artwork rule remains intact",
+    "input": "https://images.example/a.jpg?monkey=yes&v=4",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "encoded filename space",
+    "input": "https://images.example/a%20b.jpg",
+    "local": "",
+    "provider": "https://images.example/a%20b.jpg",
+    "provider_syntax": "https://images.example/a%20b.jpg"
+  },
+  {
+    "name": "encoded harmless query semicolon",
+    "input": "https://images.example/a.jpg?size=large%3Bv%3D4",
+    "local": "",
+    "provider": "https://images.example/a.jpg?size=large%3Bv%3D4",
+    "provider_syntax": "https://images.example/a.jpg?size=large%3Bv%3D4"
+  },
+  {
+    "name": "configured origin arbitrary path",
+    "input": "https://library.example/art/42.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": "https://library.example/art/42.jpg"
+  },
+  {
+    "name": "configured origin alias case scheme port root dot",
+    "input": "HTTP://LIBRARY.EXAMPLE.:80/art/42.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": "http://library.example/art/42.jpg"
+  },
+  {
+    "name": "known relative proxy path",
+    "input": "/MediaCover/Books/42/cover.jpg?size=large&v=4",
+    "local": "/MediaCover/Books/42/cover.jpg?size=large&v=4",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "trimmed local path",
+    "input": "  /MediaCover/Books/42/cover.jpg?v=4  ",
+    "local": "/MediaCover/Books/42/cover.jpg?v=4",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "short signature",
+    "input": "https://images.example/a.jpg?sig=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "redacted short signature",
+    "input": "https://images.example/a.jpg?sig=%5BREDACTED%5D",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "uppercase encoded signature key",
+    "input": "https://images.example/a.jpg?s%49g=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "AWS credential",
+    "input": "https://images.example/a.jpg?X-Amz-Credential=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "AWS signature",
+    "input": "https://images.example/a.jpg?X-Amz-Signature=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "access key id",
+    "input": "https://images.example/a.jpg?AWSAccessKeyId=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "password",
+    "input": "https://images.example/a.jpg?passwd=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "passphrase",
+    "input": "https://images.example/a.jpg?passphrase=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "authorization suffix",
+    "input": "https://images.example/a.jpg?my_Authorization=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "key only",
+    "input": "https://images.example/a.jpg?sig",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "duplicate signed and ordinary",
+    "input": "https://images.example/a.jpg?size=large&sig=1&sig=2",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "redacted unknown value",
+    "input": "https://images.example/a.jpg?v=%5BREDACTED%5D",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "local API key",
+    "input": "/MediaCover/Books/42/cover.jpg?apiKey=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "local short signature",
+    "input": "/MediaCover/Books/42/cover.jpg?sig=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "credential userinfo",
+    "input": "https://user:secret@images.example/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "empty userinfo",
+    "input": "https://@images.example/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "protocol relative",
+    "input": "//images.example/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "nondefault port",
+    "input": "https://images.example:8443/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "bad port",
+    "input": "https://images.example:xyz/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "private IPv4",
+    "input": "http://172.16.0.10/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "loopback",
+    "input": "http://127.0.0.1/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "public literal IPv4",
+    "input": "https://8.8.8.8/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "numeric host alternative",
+    "input": "http://0x7f.0.0.1/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "ipv6 literal",
+    "input": "https://[::1]/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "bare hostname",
+    "input": "https://localhost/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "home arpa",
+    "input": "https://router.home.arpa/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "internal host",
+    "input": "https://nas.internal/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "empty DNS label",
+    "input": "https://images..example/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "leading label dash",
+    "input": "https://-images.example/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "non image path root",
+    "input": "https://images.example/",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "fragment",
+    "input": "https://images.example/a.jpg#auth",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "plain traversal",
+    "input": "/MediaCover/Books/../42/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "encoded traversal",
+    "input": "/MediaCover/Books/%2e%2e/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "encoded slash",
+    "input": "/MediaCover/Books%2f42/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "encoded backslash",
+    "input": "/MediaCover/Books%5c42/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "double-encoded traversal",
+    "input": "/MediaCover/Books/%252e%252e/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "raw backslash",
+    "input": "/MediaCover/Books\\42/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "double slash path",
+    "input": "/MediaCover//Books/42/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "bad percent",
+    "input": "https://images.example/a%ZZ.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "invalid UTF8",
+    "input": "https://images.example/a%FF.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "malformed query",
+    "input": "https://images.example/a.jpg?size=large;sig=x",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "encoded control",
+    "input": "https://images.example/a.jpg?size=%0a",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "control in path",
+    "input": "/MediaCover/Books/%00/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "space unescaped",
+    "input": "https://images.example/a b.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "absolute reverse-proxy MediaCover",
+    "input": "https://images.example/chaptarr/api/v1/MediaCover/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "encoded MediaCoverProxy",
+    "input": "https://images.example/%4dediaCoverProxy/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "double-encoded MediaCover",
+    "input": "https://images.example/%254dediaCover/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "FTP provider",
+    "input": "ftp://images.example/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "data URL",
+    "input": "data:image/png;base64,ABC",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "opaque HTTP",
+    "input": "https:images.example/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "lookalike local path",
+    "input": "/MediaCoverProxy/42/a.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "local root",
+    "input": "/MediaCover/",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "token prefix",
+    "input": "https://images.example/a.jpg?token_type=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "key id suffix",
+    "input": "https://images.example/a.jpg?api_key_id=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "auth prefix",
+    "input": "https://images.example/a.jpg?auth-mode=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "double encoded key",
+    "input": "https://images.example/a.jpg?s%2569g=fixture",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "nested library URL",
+    "input": "https://images.example/a.jpg?url=https%3A%2F%2Flibrary.example%2Fart.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "nested encoded twice",
+    "input": "https://images.example/a.jpg?url=https%253A%252F%252Flibrary.example%252Fart.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  },
+  {
+    "name": "nested scheme-relative",
+    "input": "https://images.example/a.jpg?url=%2F%2Flibrary.example%2Fart.jpg",
+    "local": "",
+    "provider": "",
+    "provider_syntax": ""
+  }
+]

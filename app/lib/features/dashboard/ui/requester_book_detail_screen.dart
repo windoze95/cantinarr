@@ -517,24 +517,38 @@ class _RequesterBookDetailScreenState
 
     final requestRefreshTick = ref.watch(libraryRefreshTickProvider);
     ChaptarrImageSource? cover;
+    ChaptarrImageSource? fallbackCover;
     if (instanceId != null) {
       final rawOwnedCover = owned?.cover.trim() ?? '';
-      final ownedCover =
-          rawOwnedCover.toLowerCase().startsWith('http') ? '' : rawOwnedCover;
-      final remoteCover = _firstText([
-        _metadata?.remoteCoverUrl,
-        live?.remoteCoverUrl,
+      final ownedLocal = safeBookLocalCover(rawOwnedCover);
+      final liveLocal = safeBookLocalCover(live?.coverUrl);
+      final ownedRemote = safeBookProviderCover(rawOwnedCover);
+      final local = _firstText([
+        ownedLocal,
+        if (ownedRemote == null) liveLocal,
       ]);
-      // Live Chaptarr book covers are safe only when relative and routed back
-      // through Cantinarr. An absolute arr-origin URL is never surfaced.
-      final liveCover = live?.coverUrl ?? '';
-      final safeLiveCover =
-          liveCover.toLowerCase().startsWith('http') ? '' : liveCover;
-      cover = chaptarrImageSource(
-        ref,
-        _firstText([ownedCover, remoteCover, safeLiveCover]),
-        instanceId,
-      );
+      final remote = _firstText([
+        ownedRemote,
+        live?.remoteCoverUrl,
+        _metadata?.remoteCoverUrl,
+      ]);
+      cover = chaptarrImageSource(ref, _firstText([local, remote]), instanceId);
+      if (local.isNotEmpty) {
+        // Match the precise image entry rather than picking art from a
+        // sibling edition simply because it has the same title.
+        final matchingRemote = _firstText([
+          for (final record in [
+            ..._chaptarrRecords,
+            if (_metadata?.foreignBookId == widget.foreignId) _metadata!,
+          ])
+            for (final image in record.images)
+              if (safeBookLocalCover(image.url) == local)
+                image.verifiedRemoteUrl,
+        ]);
+        if (matchingRemote.isNotEmpty) {
+          fallbackCover = chaptarrImageSource(ref, matchingRemote, instanceId);
+        }
+      }
     }
 
     return CenteredContent(
@@ -550,6 +564,7 @@ class _RequesterBookDetailScreenState
               child: CachedImage(
                 url: cover?.url,
                 headers: cover?.headers,
+                fallbackSource: fallbackCover,
                 width: 132,
                 height: 198,
                 icon: Icons.menu_book,

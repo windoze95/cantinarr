@@ -95,7 +95,7 @@ func TestBuildLibrarySeriesDropsSeriesWithNothingOnDisk(t *testing.T) {
 		seriesBook(4, 10, "fb-4", "Only Metadata #2", 0),
 	}
 
-	got := buildLibrarySeries(books)
+	got := buildLibrarySeries(books, fixtureBookArtworkPolicy)
 
 	if len(got) != 1 || got[0].Name != "Held" {
 		t.Fatalf("series = %+v, want only the one with a file", got)
@@ -115,7 +115,7 @@ func TestBuildLibrarySeriesCountsTitlesNotRecords(t *testing.T) {
 		seriesBook(3, 10, "fb-2", "Discworld #2", 0),
 	}
 
-	got := buildLibrarySeries(books)
+	got := buildLibrarySeries(books, fixtureBookArtworkPolicy)
 
 	if len(got) != 1 {
 		t.Fatalf("series = %+v, want one", got)
@@ -135,7 +135,7 @@ func TestBuildLibrarySeriesUnifiesASeriesAcrossAuthors(t *testing.T) {
 		seriesBook(2, 11, "fb-2", "Realms of the Elderlings #2", 1),
 	}
 
-	got := buildLibrarySeries(books)
+	got := buildLibrarySeries(books, fixtureBookArtworkPolicy)
 
 	if len(got) != 1 || got[0].TitleCount != 2 {
 		t.Fatalf("series = %+v, want one series holding both authors' books", got)
@@ -157,7 +157,7 @@ func TestBuildLibrarySeriesStacksTheEarliestCovers(t *testing.T) {
 		cover(2, "fb-1", "Discworld #1", "/MediaCover/1.jpg"),
 		cover(3, "fb-9", "Discworld #9", "/MediaCover/9.jpg"),
 		cover(4, "fb-2", "Discworld #2", "/MediaCover/2.jpg"),
-	})
+	}, fixtureBookArtworkPolicy)
 
 	if len(got) != 1 {
 		t.Fatalf("series = %+v, want one", got)
@@ -189,7 +189,7 @@ func TestSeriesCoversDropDuplicateArt(t *testing.T) {
 		same(1, "fb-1", "Discworld #1"),
 		same(2, "fb-1", "Discworld #1"),
 		different,
-	})
+	}, fixtureBookArtworkPolicy)
 
 	if len(covers) != 2 || covers[0] != "/MediaCover/1.jpg" || covers[1] != "/MediaCover/2.jpg" {
 		t.Errorf("covers = %v, want each distinct cover once", covers)
@@ -203,7 +203,7 @@ func TestSeriesCoversFallBackToUnpositionedBooks(t *testing.T) {
 	companion := seriesBook(2, 10, "fb-2", "Discworld Companion", 1)
 	companion.Images = []chaptarr.Image{{CoverType: "cover", URL: "/MediaCover/c.jpg"}}
 
-	covers := seriesCovers([]chaptarr.Book{numbered, companion})
+	covers := seriesCovers([]chaptarr.Book{numbered, companion}, fixtureBookArtworkPolicy)
 
 	if len(covers) != 1 || covers[0] != "/MediaCover/c.jpg" {
 		t.Errorf("covers = %v, want the companion's art", covers)
@@ -220,7 +220,7 @@ func TestSeriesCoversStopAtTheStackDepth(t *testing.T) {
 		books = append(books, b)
 	}
 
-	if got := seriesCovers(books); len(got) != seriesCoverDepth {
+	if got := seriesCovers(books, fixtureBookArtworkPolicy); len(got) != seriesCoverDepth {
 		t.Errorf("covers = %v, want %d", got, seriesCoverDepth)
 	}
 }
@@ -335,7 +335,7 @@ func TestSeriesCoversLeadWithBookOne(t *testing.T) {
 		coverBook(1, "fb-box", "Discworld #0", "/MediaCover/boxed-set.jpg"),
 		coverBook(2, "fb-2", "Discworld #2", "/MediaCover/2.jpg"),
 		coverBook(3, "fb-1", "Discworld #1", "/MediaCover/1.jpg"),
-	})
+	}, fixtureBookArtworkPolicy)
 
 	want := []string{"/MediaCover/1.jpg", "/MediaCover/2.jpg", "/MediaCover/boxed-set.jpg"}
 	if len(covers) != len(want) {
@@ -357,7 +357,7 @@ func TestSeriesCoversFallToTheLowestNumberedBook(t *testing.T) {
 		coverBook(2, "fb-9", "Discworld #9", "/MediaCover/9.jpg"),
 		coverBook(3, "fb-box", "Discworld #0", "/MediaCover/boxed-set.jpg"),
 		coverBook(4, "fb-4", "Discworld #4", "/MediaCover/4.jpg"),
-	})
+	}, fixtureBookArtworkPolicy)
 
 	if len(covers) == 0 || covers[0] != "/MediaCover/4.jpg" {
 		t.Fatalf("covers = %v, want the lowest numbered book (4) at the front", covers)
@@ -376,7 +376,7 @@ func TestSeriesCoversSkipABookOneWithNoArt(t *testing.T) {
 		first,
 		coverBook(2, "fb-3", "Discworld #3", "/MediaCover/3.jpg"),
 		coverBook(3, "fb-2", "Discworld #2", "/MediaCover/2.jpg"),
-	})
+	}, fixtureBookArtworkPolicy)
 
 	if len(covers) != 2 || covers[0] != "/MediaCover/2.jpg" {
 		t.Fatalf("covers = %v, want book two at the front", covers)
@@ -389,7 +389,7 @@ func TestSeriesCoversPreferAPrequelOverAnUnnumberedExtra(t *testing.T) {
 	covers := seriesCovers([]chaptarr.Book{
 		coverBook(1, "fb-x", "Discworld Companion Books", "/MediaCover/extra.jpg"),
 		coverBook(2, "fb-half", "Discworld #0.5", "/MediaCover/half.jpg"),
-	})
+	}, fixtureBookArtworkPolicy)
 
 	if len(covers) != 2 || covers[0] != "/MediaCover/half.jpg" {
 		t.Errorf("covers = %v, want the numbered prequel ahead of the extra", covers)
@@ -421,7 +421,7 @@ func TestSeriesCoversLeadWithTheFirstBookOnDisk(t *testing.T) {
 		unownedCoverBook(1, "fb-1", "Discworld #1", "/MediaCover/omnibus.jpg"),
 		coverBook(2, "fb-4", "Discworld #4", "/MediaCover/4.jpg"),
 		coverBook(3, "fb-2", "Discworld #2", "/MediaCover/2.jpg"),
-	})
+	}, fixtureBookArtworkPolicy)
 
 	if len(covers) == 0 || covers[0] != "/MediaCover/2.jpg" {
 		t.Fatalf("covers = %v, want the lowest-numbered owned book at the front", covers)
@@ -439,7 +439,7 @@ func TestSeriesCoversFallBackToUnownedArt(t *testing.T) {
 	covers := seriesCovers([]chaptarr.Book{
 		unownedCoverBook(1, "fb-2", "Discworld #2", "/MediaCover/2.jpg"),
 		unownedCoverBook(2, "fb-1", "Discworld #1", "/MediaCover/1.jpg"),
-	})
+	}, fixtureBookArtworkPolicy)
 
 	if len(covers) != 2 || covers[0] != "/MediaCover/1.jpg" {
 		t.Fatalf("covers = %v, want book one even though nothing is on disk", covers)
@@ -458,8 +458,8 @@ func TestSeriesCoversAreStableAcrossFetches(t *testing.T) {
 	}
 	reversed := []chaptarr.Book{forward[2], forward[1], forward[0]}
 
-	first := seriesCovers(forward)
-	second := seriesCovers(reversed)
+	first := seriesCovers(forward, fixtureBookArtworkPolicy)
+	second := seriesCovers(reversed, fixtureBookArtworkPolicy)
 
 	if len(first) == 0 || len(second) == 0 || first[0] != second[0] {
 		t.Fatalf("front cover = %v then %v, want the same either way", first, second)

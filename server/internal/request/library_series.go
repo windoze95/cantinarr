@@ -60,7 +60,8 @@ type LibrarySeries struct {
 	// stacks them so a series looks like a run of books rather than one of
 	// them; a series with a single cover simply has one. Capped at
 	// [seriesCoverDepth] because a deeper stack renders as a smudge.
-	Covers []string `json:"covers"`
+	Covers          []string `json:"covers"`
+	ArtworkVerified bool     `json:"artwork_verified"`
 	// TitleCount is how many distinct titles of the series the library tracks.
 	TitleCount int `json:"title_count"`
 	// AvailableCount is how many of those have a file on disk in any format.
@@ -162,7 +163,7 @@ func (s *Service) GetLibrarySeriesForInstance(userID int64, requestedInstanceID,
 	if s.libraryCache != nil {
 		if data, ok := s.libraryCache.Get(cacheKey); ok {
 			var digest BookSeriesDigest
-			if err := json.Unmarshal(data, &digest); err == nil {
+			if err := json.Unmarshal(data, &digest); err == nil && seriesArtworkValid(digest.Series, client.ArtworkPolicy()) {
 				return &BookSeriesDigest{
 					Series: sortLibrarySeries(digest.Series, order, bookSeriesMaxItems),
 					Total:  len(digest.Series),
@@ -175,7 +176,7 @@ func (s *Service) GetLibrarySeriesForInstance(userID int64, requestedInstanceID,
 	if err != nil {
 		return nil, err
 	}
-	all := buildLibrarySeries(books)
+	all := buildLibrarySeries(books, client.ArtworkPolicy())
 	if s.libraryCache != nil {
 		if data, err := json.Marshal(BookSeriesDigest{Series: all}); err == nil {
 			s.libraryCache.Set(cacheKey, data, bookSeriesCacheTTL)
@@ -248,7 +249,7 @@ func (s *Service) GetLibrarySeriesDetailForInstance(userID int64, name, requeste
 		}
 	}
 
-	reduced := reduceLibrary(matched).Titles
+	reduced := reduceLibrary(matched, client.ArtworkPolicy()).Titles
 	titles := make([]SeriesTitle, 0, len(reduced))
 	for _, title := range reduced {
 		id := strings.TrimSpace(title.ForeignBookID)
@@ -259,7 +260,7 @@ func (s *Service) GetLibrarySeriesDetailForInstance(userID int64, name, requeste
 	}
 	sortSeriesTitles(titles)
 
-	series := buildLibrarySeries(matched)
+	series := buildLibrarySeries(matched, client.ArtworkPolicy())
 	detail := &BookSeriesDetail{Titles: titles}
 	if len(series) > 0 {
 		detail.Series = series[0]
@@ -268,9 +269,10 @@ func (s *Service) GetLibrarySeriesDetailForInstance(userID int64, name, requeste
 		// file for, so buildLibrarySeries drops it. The page still exists and
 		// still lists the gap; only the counts have to be derived here.
 		detail.Series = LibrarySeries{
-			Name:       wanted,
-			TitleCount: len(titles),
-			Covers:     seriesCovers(matched),
+			Name:            wanted,
+			TitleCount:      len(titles),
+			Covers:          seriesCovers(matched, client.ArtworkPolicy()),
+			ArtworkVerified: true,
 		}
 	}
 	return detail, nil
@@ -283,7 +285,7 @@ func (s *Service) GetLibrarySeriesDetailForInstance(userID int64, name, requeste
 // than it holds — on the library this was built against, 817 series exist and
 // 143 have a file. Listing all of them would make a shelf of things you own out
 // of mostly things you do not.
-func buildLibrarySeries(books []chaptarr.Book) []LibrarySeries {
+func buildLibrarySeries(books []chaptarr.Book, policy chaptarr.ArtworkPolicy) []LibrarySeries {
 	type group struct {
 		name    string
 		titles  map[string]bool // group key -> has a file
@@ -326,10 +328,11 @@ func buildLibrarySeries(books []chaptarr.Book) []LibrarySeries {
 			continue
 		}
 		items = append(items, LibrarySeries{
-			Name:           g.name,
-			Covers:         seriesCovers(g.records),
-			TitleCount:     len(g.titles),
-			AvailableCount: available,
+			Name:            g.name,
+			Covers:          seriesCovers(g.records, policy),
+			ArtworkVerified: true,
+			TitleCount:      len(g.titles),
+			AvailableCount:  available,
 		})
 	}
 	return items
@@ -376,7 +379,7 @@ func seriesCoverRank(position string) (tier int, key float64) {
 // several records at the same position (Discworld has twenty at #1, including
 // two omnibuses) picks the same one on every fetch instead of following
 // whatever order the arr happened to answer in.
-func seriesCovers(books []chaptarr.Book) []string {
+func seriesCovers(books []chaptarr.Book, policy chaptarr.ArtworkPolicy) []string {
 	type candidate struct {
 		owned bool
 		tier  int
@@ -386,7 +389,7 @@ func seriesCovers(books []chaptarr.Book) []string {
 	}
 	candidates := make([]candidate, 0, len(books))
 	for _, book := range books {
-		cover := clientReachableCover(book)
+		cover := clientReachableCover(book, policy)
 		if cover == "" {
 			continue
 		}
@@ -479,4 +482,13 @@ func sortSeriesTitles(titles []SeriesTitle) {
 		}
 		return strings.ToLower(titles[i].Title) < strings.ToLower(titles[j].Title)
 	})
+}
+
+func seriesArtworkValid(series []LibrarySeries, policy chaptarr.ArtworkPolicy) bool {
+	for _, item := range series {
+		if !verifiedArtwork(policy, item.ArtworkVerified, item.Covers...) {
+			return false
+		}
+	}
+	return true
 }
