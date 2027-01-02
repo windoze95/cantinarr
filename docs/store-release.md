@@ -324,6 +324,22 @@ Failed-job retries can use a receipt from an earlier successful job in that same
 submissions never silently substitute a different build. If branch ownership or source changed,
 dispatch the current source instead of retrying an obsolete one.
 
+For Cantinarr `1.5.0 (460)`, obtain separate maintainer approval before any dispatch.
+Confirm protected `main` is the single reviewed squash directly over the producer's commit,
+both exact checkouts have green CI, and no completion receipt exists. If approved, dispatch
+**Complete TestFlight** on `main` with `producer=53224736116`. Keep `main` on that squash
+through completion. The exception expires at **2027-01-09 00:00 UTC**. A release freeze,
+another possible upload or any change to `main` stops recovery.
+
+This check uses the original first attempt's reviewed job, step times, artifact IDs, ZIP
+sizes and digests, and original CI receipt ID. The previously reviewed high-resolution
+step output ties those IDs to the two uploads even if logs are unavailable. Replacement
+artifacts with identical contents cannot substitute. Apple's upload time was 51 seconds
+after the successful upload step ended. Only that exact instant qualifies, and the unique
+build lookup, direct record and complete iOS build history must agree on the build.
+No other build gets extra time. Reconcile any partial writes in App Store Connect before
+retrying completion. Remove the incident exception after completion or expiry.
+
 ## App catalogs
 
 Image channels publish an amd64 and arm64 index, except `pr-N` previews, which are amd64.
@@ -656,6 +672,14 @@ selected text blob, including PR and merge identity for previews. Public builds 
 timeout (45 minutes), a missing audience or unavailable evidence blocks completion. Retry
 completion after processing or approval; the job reads existing notes, review and membership
 before writes. Check actual tester access too. Never rerun an already recorded completion.
+
+For automatic main betas and ordinary manual retries, GitHub can report creation of the
+two upload artifacts up to one second after their successful steps end. A late artifact
+requires its ID and size in the matching attempt's upload step log. For a late intent,
+the adjacent trusted checkout must still be running. Missing logs, an unrecognized log
+format or ambiguous attribution stop completion. Previews, candidates, production and
+other artifact types keep their existing timing checks. These checks cannot prove binary
+origin on a compromised signing runner.
 
 Recording and production both require the original upload and its exact `ios-beta-<run>-1`
 completion. Old schema-1 receipts and combined records remain historical evidence; they do
