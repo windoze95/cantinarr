@@ -3,7 +3,7 @@ import hashlib
 import io
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import sys
@@ -15,6 +15,18 @@ REPO = "windoze95/cantinarr"
 MAIN = "refs/heads/main"
 FASTLANE = "app/ios/fastlane/"
 ENV = os.environ
+RECOVERY_RUN = 53224736116
+RECOVERY_BASE = "a1b26b941ef5471ed2467d205b1c25170c3b8305"
+RECOVERY_EXPIRY = "2027-01-09T00:00:00Z"
+RECOVERY_ZIP = (351, "sha256:75226672937ddc708fe84aa79fdface9099c2ed29fcb0b52b657078346ece2b6")
+RECOVERY_ARTIFACTS = {
+    "Seal intent": (18436023022, "2027-01-02T01:03:23Z"),
+    "Record upload": (18436412908, "2027-01-02T01:09:54Z"),
+}
+RECOVERY_DELTA = "d2d730551c2d0a9d82fec5e96d2e4b9a7b4251c12d64cfa6c49ed7f3658bc856"
+RECOVERY_PATHS = {
+    "docs/store-release.md", "scripts/ios_beta.py", "scripts/ios_evidence.py", "scripts/tests/test_release_ios.py",
+}
 
 
 def require(ok, message="Invalid iOS publishing evidence"):
@@ -57,7 +69,7 @@ def source_check(source):
     verify_ci(source)
 
 
-def verify_ci(source):
+def verify_ci(source, *, original=False):
     # The shared gate waits. At the write boundary require the current successful
     # attempt's own checkout evidence, not a suffix match from a prior attempt.
     head = source["ci_head"]
@@ -70,21 +82,60 @@ def verify_ci(source):
             and run["path"] == ".github/workflows/ci.yml" and run["status"] == "completed"
             and run["conclusion"] == "success", "Require current green CI for the selected source")
     attempt = run["run_attempt"]
+    if original:
+        require((run["id"], attempt) == (53224736099, 1), "Original CI attempt is required")
     jobs = rc.pages(rc.repo_path(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100"))
     job = one(j for p in jobs for j in p["jobs"] if j["name"] == "Test catalog")
     require(job["conclusion"] == "success" and job["run_id"] == run["id"] and job["head_sha"] == head)
-    proof = artifact(run, job, "Record CI evidence", f"ci-source-{attempt}", "ci-source.json")
+    proof = artifact(run, job, "Record CI evidence", f"ci-source-{attempt}", "ci-source.json",
+                     expected_id=18435612974 if original else None)
     require(proof == {"sha": source["sha"]}, "CI tested another checkout")
 
 
-def check_main_beta_source(record):
+def completion_context(event):
+    return (ENV.get("GITHUB_EVENT_NAME") == event
+            and ENV.get("GITHUB_WORKFLOW_REF") == f"{REPO}/.github/workflows/testflight-complete.yml@{MAIN}")
+
+
+def recovery_request(rid, attempt):
+    return (rid, attempt) == (RECOVERY_RUN, 1) and completion_context("workflow_dispatch")
+
+
+def recovery_delta(base, tip):
+    paths = rc.command("git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--no-renames", base, tip)
+    paths = paths.decode().split("\0")[:-1]
+    require(set(paths) == RECOVERY_PATHS, "Unexpected recovery squash paths")
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        mode, kind, oid = rc.command("git", "ls-tree", tip, "--", path).split(b"\t", 1)[0].split()
+        require(mode == b"100644" and kind == b"blob")
+        data = rc.command("git", "cat-file", "blob", oid.decode())
+        if path == "scripts/ios_evidence.py":
+            data, count = re.subn(rb'^RECOVERY_DELTA = "[0-9a-f]{64}"$', b'RECOVERY_DELTA = ""', data, flags=re.M)
+            require(count == 1)
+        digest.update(path.encode() + b"\0" + mode + b"\0" + hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
+def require_recovery_squash():
+    trusted()
+    require(ENV.get("GITHUB_RUN_ATTEMPT") == "1" and datetime.now(timezone.utc) < date(RECOVERY_EXPIRY),
+            "The exact beta recovery requires a first attempt before expiry")
+    tip = ENV["GITHUB_SHA"]
+    require(rc.command("git", "rev-list", "--parents", "-n", "1", tip).decode().split() == [tip, RECOVERY_BASE]
+            and recovery_delta(RECOVERY_BASE, tip) == RECOVERY_DELTA,
+            "The exact beta recovery requires the reviewed single-parent squash")
+
+
+def check_main_beta_source(record, *, exact_recovery=False):
     tip = ENV["GITHUB_SHA"]
     require(rc.channel_for(MAIN, tip, rc.branch_state()) == "beta",
             "Completion recovery requires current main and no release freeze")
     # run_job already proved the producer SHA is on this checkout's first-parent history.
     changed = rc.command("git", "log", "--first-parent", "--diff-merges=first-parent", "--no-renames",
                          "--format=", "--name-only", "-z", f"{record['sha']}..{tip}")
-    require(all(path in (b"AGENTS.md", b"README.md")
+    require(all((exact_recovery and path.decode() in RECOVERY_PATHS)
+                or path in (b"AGENTS.md", b"README.md")
                 or (path.startswith(b"docs/") and path.endswith(b".md"))
                 for path in changed.split(b"\0") if path),
             "Since upload, main changed outside the permitted documentation paths")
@@ -119,7 +170,7 @@ def materialize(source, listing=False, *, retained_main=False):
                 min_server_version=re.search(r"const String minServerVersion = '([^']+)'", (root / paths[3]).read_text())[1])
 
 
-def run_job(rid, attempt, workflow, event, name, *, failed=False):
+def run_job(rid, attempt, workflow, event, name, *, failed=False, exact_recovery=False):
     require(type(rid) is int and rid > 0 and type(attempt) is int and attempt > 0)
     prefix = f"actions/runs/{rid}"
     run = rc.api(rc.repo_path(prefix))
@@ -138,6 +189,10 @@ def run_job(rid, attempt, workflow, event, name, *, failed=False):
     if workflow == "mobile-preview":
         policy.append(".github/workflows/testflight.yml")
     if not failed:  # Historical GET-only observation can outlive a policy change.
+        if exact_recovery:
+            require(recovery_request(rid, attempt) and workflow == "testflight" and sha == RECOVERY_BASE)
+            require_recovery_squash()
+            policy.remove("scripts/ios_evidence.py")  # Already compared by the exact squash check.
         require(not rc.command("git", "diff", "--name-only", sha, "HEAD", "--", *policy))
     jobs = rc.pages(rc.repo_path(f"{prefix}/attempts/{attempt}/jobs?per_page=100"))
     job = one(j for page in jobs for j in page["jobs"] if j["name"] == name)
@@ -145,19 +200,33 @@ def run_job(rid, attempt, workflow, event, name, *, failed=False):
     return run, job
 
 
-def step(job, name):
+def successful_step(job, name):
     result = one(s for s in job["steps"] if s["name"] == name)
     require(result["conclusion"] == "success")
-    return date(result["started_at"]), date(result["completed_at"])
+    return result
 
 
-def artifact(run, job, label, name, filename="release.json"):
+def step(job, name):
+    result = successful_step(job, name)
+    start, end = date(result["started_at"]), date(result["completed_at"])
+    require(start <= end)
+    return start, end
+
+
+def artifact(run, job, label, name, filename="release.json", *, rounded=None, expected_id=None):
     pages = rc.pages(rc.repo_path(f"actions/runs/{run['id']}/artifacts?per_page=100"))
     a = one(a for p in pages for a in p["artifacts"] if a["name"] == name)
     start, end = step(job, label)
+    created = date(a["created_at"])
     require(not a["expired"] and a["workflow_run"]["id"] == run["id"]
             and a["workflow_run"]["head_sha"] == run["head_sha"]
-            and start <= date(a["created_at"]).replace(microsecond=0) <= end and a["size_in_bytes"] < 65536)
+            and a["size_in_bytes"] < 65536 and (expected_id is None or a["id"] == expected_id))
+    if rounded is None:
+        require(start <= created.replace(microsecond=0) <= end)
+    else:
+        require(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", a["created_at"]))
+        require(start <= created <= end + timedelta(seconds=1))
+        rounded(label, a, start, end, created)
     raw = rc.command("gh", "api", rc.repo_path(f"actions/artifacts/{a['id']}/zip"))
     require(a["digest"] == "sha256:" + hashlib.sha256(raw).hexdigest())
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
@@ -165,18 +234,84 @@ def artifact(run, job, label, name, filename="release.json"):
         return json.loads(z.read(filename))
 
 
+def upload_log_attribution(run, job):
+    """Only the named upload action's platform-separated step log can bind a late artifact ID."""
+    raw = rc.command("gh", "api", rc.repo_path(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/logs"))
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        for label in ("Seal intent", "Record upload"):
+            number = successful_step(job, label)["number"]
+            require(type(number) is int and number > 0)
+            entry = one(i for i in z.infolist() if re.fullmatch(rf"deploy/0*{number}_{label}\.txt", i.filename))
+            require(entry.file_size < 65536)
+            yield label, z.read(entry).decode()
+
+
+def require_recovery_job(job):
+    require(job["id"] == 164830004155 and job["started_at"] == "2027-01-02T01:02:30Z"
+            and job["completed_at"] == "2027-01-02T01:10:04Z")
+    for label, number, start, end in (
+        ("Seal intent", 7, "01:03:21", "01:03:22"),
+        ("Checkout selected source", 8, "01:03:22", "01:03:32"),
+        ("Upload to TestFlight", 21, "01:08:26", "01:09:52"),
+        ("Record upload", 22, "01:09:52", "01:09:53"),
+    ):
+        row = successful_step(job, label)
+        require(row["number"] == number and row["started_at"] == f"2027-01-02T{start}Z"
+                and row["completed_at"] == f"2027-01-02T{end}Z")
+
+
 def upload(rid, attempt, preview, *, recover_main=False):
     workflow = "mobile-preview" if preview else "testflight"
-    run, job = run_job(rid, attempt, workflow, ["workflow_dispatch", "push"], "ios / deploy" if preview else "deploy")
-    record = artifact(run, job, "Seal intent", f"ios-intent-{attempt}")
-    require(artifact(run, job, "Record upload", f"ios-release-record-{attempt}") == record)
+    exact_recovery = recover_main and recovery_request(rid, attempt)
+    run, job = run_job(rid, attempt, workflow, ["push"] if exact_recovery else ["workflow_dispatch", "push"],
+                       "ios / deploy" if preview else "deploy", exact_recovery=exact_recovery)
+    if exact_recovery:
+        require_recovery_job(job)
     start, end = step(job, "Upload to TestFlight")
     require(step(job, "Seal intent")[1] <= step(job, "Checkout selected source")[0] <= start
             and end <= step(job, "Record upload")[0])
+    logs = {}
+
+    def corroborate(label, item, step_start, step_end, created):
+        if created <= step_end and not exact_recovery:
+            return
+        upload_step = successful_step(job, "Upload to TestFlight")
+        recording = successful_step(job, "Record upload")
+        numbers = [s["number"] for s in job["steps"]]
+        require(numbers == sorted(set(numbers)) and recording["number"] == upload_step["number"] + 1)
+        if label == "Seal intent":
+            seal = successful_step(job, label)
+            checkout = successful_step(job, "Checkout selected source")
+            checkout_start, checkout_end = step(job, "Checkout selected source")
+            require(checkout["number"] == seal["number"] + 1
+                    and checkout_start <= created < checkout_end <= start
+                    and all(s["number"] in (seal["number"], checkout["number"])
+                            or date(s["completed_at"]) <= step_start or date(s["started_at"]) > created
+                            for s in job["steps"]))
+        if exact_recovery:
+            # The reviewed high-resolution output binds these immutable IDs.
+            # Check the pins even if a replacement claims an in-window timestamp.
+            require((item["id"], item["created_at"]) == RECOVERY_ARTIFACTS[label]
+                    and (item["size_in_bytes"], item["digest"]) == RECOVERY_ZIP)
+            return
+        if not logs:
+            logs.update(upload_log_attribution(run, job))
+        line = (rf"(\S+) Artifact {re.escape(item['name'])} has been successfully uploaded! "
+                r"Final size is (\d+) bytes\. Artifact ID is (\d+)")
+        stamp, size, aid = one(m.groups() for text in logs[label].splitlines() if (m := re.fullmatch(line, text)))
+        require(int(size) == item["size_in_bytes"] and int(aid) == item["id"]
+                and step_end <= date(stamp) < created)
+
+    completion = completion_context("workflow_dispatch" if recover_main else "workflow_run")
+    rounded = corroborate if not preview and completion else None
+    record = artifact(run, job, "Seal intent", f"ios-intent-{attempt}", rounded=rounded)
+    require(artifact(run, job, "Record upload", f"ios-release-record-{attempt}", rounded=rounded) == record)
     require(record["repository"] == REPO and record["platform"] == "ios" and record["schema"] == 1
             and record["policy"] == run["head_sha"] and record["run_id"] == rid
             and record["run_attempt"] == attempt == 1
             and re.fullmatch("[1-9][0-9]*", record["build_number"]) and rc.SHA.fullmatch(record["sha"]))
+    if exact_recovery:
+        require(record["channel"] == "beta" and record["version"] == "1.5.0" and record["build_number"] == "460")
     if preview:
         require(run["event"] == "workflow_dispatch" and record["channel"] == "preview"
                 and run["display_title"] == f"Phone preview PR {record['pr']} at {record['reviewed_sha']}")
@@ -185,13 +320,18 @@ def upload(rid, attempt, preview, *, recover_main=False):
         require(approvals and all(a["state"].lower() == "approved" and a["user"]["login"] == "windoze95"
                                   for a in approvals))
     elif record["channel"] == "candidate":
+        require(not logs)
         require(run["event"] == "workflow_dispatch" and record["ref"].startswith("refs/heads/release/"))
     else:
         require(record["channel"] == "beta" and record["ref"] == MAIN and record["sha"] == run["head_sha"])
     if recover_main and record["channel"] == "beta":
         require(not preview and record["ci_head"] == record["sha"])
-        check_main_beta_source(record)
-        verify_ci(record)
+        check_main_beta_source(record, exact_recovery=exact_recovery)
+        if exact_recovery:
+            verify_ci(record, original=True)
+            verify_ci(dict(record, sha=ENV["GITHUB_SHA"], ci_head=ENV["GITHUB_SHA"]))
+        else:
+            verify_ci(record)
     else:
         source_check(record)
     return dict(record, upload_start=start.isoformat(), upload_end=end.isoformat())
