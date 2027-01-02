@@ -7,6 +7,7 @@ on:
     branches: [main, 'release/**']
     paths:
       - "app/android/fastlane/metadata/**"
+      - "!app/android/fastlane/metadata/**/changelogs/**"
       - "app/ios/fastlane/metadata/**"
       - "app/ios/fastlane/screenshots/**"
   workflow_dispatch:

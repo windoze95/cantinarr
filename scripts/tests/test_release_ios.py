@@ -220,19 +220,27 @@ class WorkflowScope(unittest.TestCase):
             self.assertNotEqual(beta.completion_readiness(True), "true")
 
     def test_candidate_paths_do_not_trigger_store_writes(self):
+        changelogs = tuple(
+            f"app/android/fastlane/metadata/android/{locale}/changelogs/{filename}"
+            for locale in ("en-US", "fr-FR")
+            for filename in ("default.txt", "2147483647.txt")
+        )
+        beta_paths = (changelogs[0], "app/ios/fastlane/what_to_test.txt", "app/pubspec.yaml")
         changed = (
             ".github/workflows/storelisting.yml", ".github/workflows/testflight-complete.yml",
             ".github/workflows/appstore-status.yml", ".github/workflows/testflight.yml",
             "scripts/ios_evidence.py", "scripts/ios_beta.py", "app/ios/fastlane/store_release.rb",
             "scripts/tests/test_release_ios.py", "scripts/tests/test_ios_store.rb", "docs/store-release.md",
             "docs/testing/catalog/baseline-operations-release.md",
-        )
+        ) + changelogs
         positive = {
             "playstore": ("app/lib/main.dart", "app/pubspec.yaml", "app/android/app/build.gradle.kts"),
             "testflight": ("app/lib/main.dart", "app/pubspec.yaml", "app/ios/Runner/Info.plist",
                            "app/ios/fastlane/Fastfile", "app/ios/fastlane/gallery.rb",
                            "app/ios/fastlane/what_to_test.txt"),
             "storelisting": ("app/android/fastlane/metadata/android/en-US/title.txt",
+                             "app/android/fastlane/metadata/android/en-US/images/featureGraphic.png",
+                             "app/android/fastlane/metadata/android/fr-FR/images/phoneScreenshots/01.png",
                              "app/ios/fastlane/metadata/en-US/name.txt",
                              "app/ios/fastlane/screenshots/en-US/iphone69_01_discover.png"),
         }
@@ -247,17 +255,29 @@ class WorkflowScope(unittest.TestCase):
                 if line.startswith("      - "):
                     paths.append(line[8:].strip("'\""))
             self.assertTrue(paths, name)
-            for path in changed + positive[name]:
+            def includes(path):
                 included = False
                 for pattern in paths:
                     if fnmatchcase(path, pattern.removeprefix("!")):
                         included = not pattern.startswith("!")
-                self.assertEqual(included, path in positive[name], (name, path))
+                return included
+
+            for path in changed + positive[name]:
+                with self.subTest(workflow=name, path=path):
+                    self.assertEqual(includes(path), path in positive[name])
+            with self.subTest(workflow=name, paths=beta_paths):
+                self.assertEqual(any(map(includes, beta_paths)), name != "storelisting")
             if name == "storelisting":
                 for pattern in ("app/android/fastlane/metadata/**", "app/ios/fastlane/metadata/**",
                                 "app/ios/fastlane/screenshots/**"):
                     self.assertIn(pattern, paths)
+                self.assertIn("    branches: [main, 'release/**']", push)
                 self.assertIn("\n  workflow_dispatch:", workflow)
+                for listing in positive[name]:
+                    for changelog in changelogs:
+                        for files in ((listing, changelog), (changelog, listing)):
+                            with self.subTest(workflow=name, paths=files):
+                                self.assertTrue(any(map(includes, files)))
 
 
 class Status(unittest.TestCase):

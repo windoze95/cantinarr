@@ -266,6 +266,8 @@
   "shellSearchOrAsk": "Search or ask AI...",
   "shellSearchTitlesPeople": "Search by title or person...",
   "shellOpenNavigation": "Open navigation",
+  "shellCollapseSidebar": "Collapse sidebar",
+  "shellExpandSidebar": "Expand sidebar",
   "shellPressSendAi": "Press send to ask AI",
   "shellTypeSend": "Type anything, then press send",
   "shellBrowse": "Browse",
