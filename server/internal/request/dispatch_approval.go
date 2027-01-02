@@ -47,6 +47,44 @@ func (s *Service) reconcileBookApprovals(ctx context.Context) {
 		if err != nil {
 			continue
 		}
+		books, err := client.GetAllBooks()
+		if err != nil {
+			continue
+		}
+		_, records, unresolved := recordsForForeignID(books, canonicalID)
+		if unresolved {
+			continue
+		}
+		for format, status := range live {
+			if status != StatusRequested && status != StatusDownloading {
+				continue
+			}
+			phase, e := s.priorBookSearch(id, instanceID, canonicalID, format, 0)
+			if e != nil || phase == "claimed" {
+				delete(live, format)
+				continue
+			}
+			if len(records[format]) != 1 {
+				continue
+			}
+			rec := records[format][0]
+			phase, e = s.priorBookSearch(id, instanceID, canonicalID, format, rec.ID)
+			if e != nil || phase == "claimed" {
+				delete(live, format)
+				continue
+			}
+			var consent bool
+			if e := s.db.QueryRow(`SELECT book_first_search OR code='book_search_resume' FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&consent); e != nil {
+				delete(live, format)
+				continue
+			}
+			if consent && phase == "" && bookFirstSearchEligible(books, rec) {
+				queued, e := client.HasBookQueueEntry(rec.ID)
+				if e != nil || !queued {
+					delete(live, format)
+				}
+			}
+		}
 		if _, _, err = s.resolveChaptarr(r.userID, instanceID); err != nil {
 			continue
 		}

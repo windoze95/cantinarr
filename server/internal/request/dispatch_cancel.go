@@ -84,6 +84,26 @@ func (s *Service) cancelDelivery(userID, id int64, r *resolvedRequest, admin boo
 		if _, err = tx.Exec(`UPDATE request_log SET user_id=?,book_format=? WHERE id=?`, owner, needed, id); err != nil {
 			return nil, err
 		}
+		if owner != r.userID {
+			// An approval was granted under the departing reader's policy.
+			// It cannot authorize newly acquired work for another reader.
+			if _, err = tx.Exec(`UPDATE request_log SET approved_by=NULL,decided_at=NULL WHERE id=?`, id); err != nil {
+				return nil, err
+			}
+			var approval bool
+			if err = tx.QueryRow(`SELECT role!='admin' AND COALESCE((SELECT require_approval FROM user_request_settings WHERE user_id=u.id),(SELECT json_extract(value,'$.require_approval') FROM settings WHERE key='request_settings'),0) FROM users u WHERE id=?`, owner).Scan(&approval); err != nil {
+				return nil, err
+			}
+			if approval {
+				if _, err = tx.Exec(`UPDATE request_dispatch SET state='approval',code='',message='',next_attempt_at=0 WHERE request_id=? AND state IN ('queued','retry','approval') AND delivery_started_at=0 AND book_search_phase=''`, id); err != nil {
+					return nil, err
+				}
+				if _, err = tx.Exec(`UPDATE request_log SET park_reason=NULL WHERE id=? AND EXISTS(SELECT 1 FROM request_dispatch WHERE request_id=? AND state='approval')`, id, id); err != nil {
+					return nil, err
+				}
+			}
+		}
+
 		for _, format := range []string{BookFormatEbook, BookFormatAudiobook} {
 			if !bookFormatIncludes(needed, format) {
 				if _, err = tx.Exec(`UPDATE request_dispatch SET state='cancelled',message='',next_attempt_at=0 WHERE request_id=? AND format=? AND state!='complete'`, id, format); err != nil {
@@ -123,6 +143,14 @@ func (s *Service) cancelDelivery(userID, id int64, r *resolvedRequest, admin boo
 	}
 	if err = s.Quotas.Release(tx, id, refundUser, "*", "", "cancelled"); err != nil {
 		return nil, err
+	}
+	if shared {
+		if _, err = tx.Exec(`UPDATE request_dispatch SET book_first_search=0,state='complete',code='requested',message='',next_attempt_at=0 WHERE request_id=? AND book_first_search=1 AND delivery_started_at=0 AND book_search_phase='' AND NOT EXISTS(SELECT 1 FROM request_quota_items i WHERE i.request_id=request_dispatch.request_id AND i.book_format=request_dispatch.format AND i.work='book_first_search' AND i.released_at IS NULL)`, id); err != nil {
+			return nil, err
+		}
+		if _, err = tx.Exec(`UPDATE request_log SET status='requested',park_reason=NULL,completed_at=CURRENT_TIMESTAMP WHERE id=? AND NOT EXISTS(SELECT 1 FROM request_dispatch WHERE request_id=? AND state NOT IN ('complete','cancelled'))`, id, id); err != nil {
+			return nil, err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err

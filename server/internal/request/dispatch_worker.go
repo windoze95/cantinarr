@@ -3,6 +3,7 @@ package request
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"github.com/windoze95/cantinarr-server/internal/chaptarr"
@@ -198,6 +199,29 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 		return
 	}
 	r.beforeMutation = func() error { return s.startDelivery(ctx, id, format, token) }
+	priorFirstSearchPhase := ""
+	if r.mediaType == "book" {
+		r.beforeMutation = func() error {
+			return s.startDeliveryChecked(ctx, id, format, token, func(tx *sql.Tx) error { return s.checkBookDispatchPolicy(tx, id, format) })
+		}
+		if err := s.db.QueryRow(`SELECT book_first_search OR code='book_search_resume' FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&r.bookFirstSearch); err != nil {
+			s.finishDelivery(id, format, token, "attention", "request_unavailable", err)
+			return
+		}
+		r.priorMonitoredBookSearch = func(foreignID string, bookID int) (string, error) {
+			return s.priorBookSearch(id, instanceID, foreignID, format, bookID)
+		}
+		phase, err := r.priorMonitoredBookSearch(r.foreignID, 0)
+		priorFirstSearchPhase = phase
+		if err != nil || phase == "claimed" {
+			s.finishDelivery(id, format, token, "attention", "book_search_uncertain", err)
+			return
+		}
+		r.beforeMonitoredBookSearch = func(bookID int) (bool, error) {
+			return s.claimMonitoredBookSearch(ctx, id, format, token, instanceID, bookID)
+		}
+		r.afterMonitoredBookSearch = func(bookID int) error { return s.acceptMonitoredBookSearch(id, format, token, bookID) }
+	}
 	var music *musicDelivery
 	if r.mediaType == "music" {
 		music = &musicDelivery{s: s, ctx: ctx, requestID: id, lease: token}
@@ -247,7 +271,7 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 		var retryCode string
 		s.db.QueryRow(`SELECT attempts,code FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&attempts, &retryCode)
 		manualImportRetry := retryCode == "manual_import_retry"
-		if attempts > 1 || manualImportRetry {
+		if priorFirstSearchPhase == "" && (attempts > 1 || manualImportRetry) {
 			client, _, e := s.resolveChaptarr(r.userID, instanceID)
 			if e != nil || client == nil {
 				s.finishDelivery(id, format, token, "attention", "access_unavailable", nil)
@@ -325,6 +349,10 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 			s.finishDelivery(id, format, token, "retry", "music_metadata_refresh", err)
 		case errors.Is(err, errMusicTargetChanged):
 			s.finishDelivery(id, format, token, "attention", "music_target_changed", err)
+		case errors.Is(err, errBookSearchPolicy):
+			s.finishDelivery(id, format, token, "attention", "book_search_policy", err)
+		case errors.Is(err, errBookFirstSearchUncertain):
+			s.finishDelivery(id, format, token, "attention", "book_search_uncertain", err)
 		case errors.Is(err, errMusicSearchUncertain):
 			s.finishDelivery(id, format, token, "attention", "music_search_uncertain", err)
 		case errors.As(err, &bookConfigErr):

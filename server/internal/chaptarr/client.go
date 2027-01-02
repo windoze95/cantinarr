@@ -171,9 +171,29 @@ type Author struct {
 // BookStatistics is the per-book file rollup Chaptarr returns on a book.
 type BookStatistics struct {
 	BookFileCount  int     `json:"bookFileCount"`
+	FileCountKnown bool    `json:"-"`
 	BookCount      int     `json:"bookCount"`
 	SizeOnDisk     int64   `json:"sizeOnDisk"`
 	PercentOfBooks float64 `json:"percentOfBooks"`
+}
+
+// UnmarshalJSON retains whether the file count was explicitly supplied.
+// A missing count is not evidence that acquiring a file is necessary.
+func (s *BookStatistics) UnmarshalJSON(data []byte) error {
+	type alias BookStatistics
+	var value alias
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	var presence struct {
+		BookFileCount *int `json:"bookFileCount"`
+	}
+	if err := json.Unmarshal(data, &presence); err != nil {
+		return err
+	}
+	*s = BookStatistics(value)
+	s.FileCountKnown = presence.BookFileCount != nil && *presence.BookFileCount >= 0
+	return nil
 }
 
 // Edition is one published edition of a book (a specific format/ISBN). Chaptarr
@@ -214,6 +234,9 @@ type Book struct {
 	Overview          string     `json:"overview"`
 	ReleaseDate       *time.Time `json:"releaseDate,omitempty"`
 	Monitored         bool       `json:"monitored"`
+	// Chaptarr's BookResource omits null lastSearchTime on some versions.
+	// Preserve absence versus a timestamp for capability-aware first delivery.
+	LastSearchTime json.RawMessage `json:"lastSearchTime,omitempty"`
 	// MediaType is the book-level format Chaptarr returns on library books
 	// ("ebook"/"audiobook"); this fork tracks a title's ebook and audiobook as
 	// separate records sharing a foreignBookId, distinguished by this field.
@@ -1301,6 +1324,40 @@ func (c *Client) GetQueueDetailed() ([]DetailedQueueItem, error) {
 		seenIDs[item.ID] = struct{}{}
 	}
 	return resp.Records, nil
+}
+
+// HasBookQueueEntry checks only IDs from the complete bounded local queue.
+// Unknown records fail closed because they cannot prove the book is absent.
+func (c *Client) HasBookQueueEntry(bookID int) (bool, error) {
+	if bookID <= 0 {
+		return false, fmt.Errorf("invalid library book id")
+	}
+	var resp struct {
+		TotalRecords *int `json:"totalRecords"`
+		Records      *[]struct {
+			ID     int `json:"id"`
+			BookID int `json:"bookId"`
+		} `json:"records"`
+	}
+	path := fmt.Sprintf("/api/v1/queue?page=1&pageSize=%d&includeAuthor=false&includeBook=false&includeUnknownAuthorItems=true&sortKey=id&sortDirection=ascending", queueMaxRecords)
+	if err := c.do("GET", path, nil, &resp); err != nil {
+		return false, err
+	}
+	if resp.TotalRecords == nil || resp.Records == nil || *resp.TotalRecords < 0 || *resp.TotalRecords > queueMaxRecords || *resp.TotalRecords != len(*resp.Records) {
+		return false, fmt.Errorf("book queue snapshot incomplete")
+	}
+	seen := map[int]bool{}
+	found := false
+	for _, item := range *resp.Records {
+		if item.ID <= 0 || item.BookID <= 0 || seen[item.ID] {
+			return false, fmt.Errorf("book queue identity unresolved")
+		}
+		seen[item.ID] = true
+		if item.BookID == bookID {
+			found = true
+		}
+	}
+	return found, nil
 }
 
 // RemoveQueueItem removes an item from the download queue. removeFromClient

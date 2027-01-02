@@ -66,9 +66,10 @@ func (c *Client) AddWantedNarration(bookID, editionID int) (int, error) {
 }
 
 type narrationCommand struct {
-	ID   int
-	Name string
-	Body struct{ BookIDs []int }
+	ID     int
+	Name   string
+	Status string
+	Body   struct{ BookIDs []int }
 }
 
 func (cmd narrationCommand) targets(bookID int) bool {
@@ -139,4 +140,21 @@ func (c *Client) NarrationFiles(bookID, authorID int) (map[int]int, error) {
 		}
 	}
 	return linked, nil
+}
+
+// SearchBookExact accepts only an acknowledged command for this single copy.
+// No success is inferred from a 2xx response lacking the command receipt.
+func (c *Client) SearchBookExact(bookID int) (int, error) {
+	var cmd narrationCommand
+	if err := c.do("POST", "/api/v1/command", map[string]any{"name": "BookSearch", "bookIds": []int{bookID}}, &cmd); err != nil {
+		return 0, err
+	}
+	if !cmd.targets(bookID) {
+		return 0, fmt.Errorf("library did not confirm the book search")
+	}
+	switch cmd.Status {
+	case "queued", "started", "completed":
+		return cmd.ID, nil
+	}
+	return 0, fmt.Errorf("library did not acknowledge the book search")
 }

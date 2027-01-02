@@ -470,7 +470,7 @@ func requestErrorStatus(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, ErrChaptarrInstanceInvalid), errors.Is(err, ErrLidarrInstanceInvalid), errors.Is(err, ErrArrInstanceInvalid):
 		return http.StatusBadRequest
-	case errors.Is(err, ErrBookFormatUnresolved):
+	case errors.Is(err, ErrBookFormatUnresolved), errors.Is(err, errBookQuotaCostChanged):
 		return http.StatusConflict
 	case errors.Is(err, ErrBookAuthorNotFound), errors.Is(err, ErrBookSeriesNotFound), errors.Is(err, ErrMusicArtistNotFound):
 		return http.StatusNotFound

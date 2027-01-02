@@ -76,7 +76,7 @@ func TestAcceptedBookAddRecoversAfterWorkerRestart(t *testing.T) {
 						t.Errorf("search did not target a monitored book: %+v", body)
 					}
 					searches.Add(1)
-					fmt.Fprint(w, `{}`)
+					fmt.Fprintf(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[%d]}}`, body.BookIDs[0])
 				default:
 					stub.server.Config.Handler.ServeHTTP(w, r)
 				}

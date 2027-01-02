@@ -232,16 +232,17 @@ func TestQuotaBooksAtomicSubscribersOwnershipAndSelectiveRefund(t *testing.T) {
 	subscriber, _ := res.LastInsertId()
 	s.db.Exec(`INSERT INTO user_instance_grants(user_id,instance_id) VALUES(?,?)`, subscriber, first.InstanceID)
 	quotaLimit(t, s, admin, subscriber, "book", "audiobook", 0)
-	_, e = s.CreateMediaRequest(subscriber, req("both"))
-	quotaMustExceed(t, e)
-	if quotaUsed(t, s, subscriber, "book", "ebook") != 0 || quotaRows(t, s, "book_request_waiters") != 1 {
-		t.Fatal("subscription rejection was not atomic")
+	if _, e = s.CreateMediaRequest(subscriber, req("ebook")); e != nil {
+		t.Fatal(e)
+	}
+	if quotaUsed(t, s, subscriber, "book", "ebook") != 0 || quotaRows(t, s, "book_request_waiters") != 2 {
+		t.Fatal("shared acquisition charged a second reader")
 	}
 	if _, e = s.CreateMediaRequest(subscriber, req("ebook")); e != nil {
 		t.Fatal(e)
 	}
-	if quotaUsed(t, s, subscriber, "book", "ebook") != 1 {
-		t.Fatal("subscriber was not charged")
+	if quotaUsed(t, s, subscriber, "book", "ebook") != 0 {
+		t.Fatal("subscriber was charged for shared acquisition")
 	}
 	// Only the ebook write has become consequential; reads/retries of audio have not.
 	token, _, ok := s.claimDelivery(first.RequestID, "ebook")
@@ -266,14 +267,14 @@ func TestQuotaBooksAtomicSubscribersOwnershipAndSelectiveRefund(t *testing.T) {
 	if _, e = s.CreateMediaRequest(subscriber, req("ebook")); e != nil {
 		t.Fatal(e)
 	}
-	if quotaUsed(t, s, subscriber, "book", "ebook") != 1 {
-		t.Fatal("transfer changed the subscriber's charge")
+	if quotaUsed(t, s, subscriber, "book", "ebook") != 0 {
+		t.Fatal("transfer charged shared subscriber")
 	}
 	if _, e = s.DeliveryAction(context.Background(), subscriber, first.RequestID, "cancel", ""); e != nil {
 		t.Fatal(e)
 	}
-	if quotaUsed(t, s, subscriber, "book", "ebook") != 1 {
-		t.Fatal("subscriber refunded a started delivery")
+	if quotaUsed(t, s, subscriber, "book", "ebook") != 0 {
+		t.Fatal("subscriber charged upon cancellation")
 	}
 }
 

@@ -3,3 +3,5 @@ On an iPad with the sidebar visible, open TV Shows and scroll down. Tap the Cant
 Collapse it again and reopen the app. Check that the sidebar stays compact. If you have multiple libraries or pending approvals, check that you can switch instances and open the relevant queues without expanding the sidebar.
 
 Narrow the window or switch to an iPhone. Check that the drawer and bottom navigation work as before.
+
+On a disposable mock library, request both formats when only the eBook is monitored; verify the cost only includes the missing audiobook. Request monitored interest without a prompt, and choose the separate first-search action to inspect the selected format’s cost. Check that an unconfirmed command names the affected format and does not offer another search.

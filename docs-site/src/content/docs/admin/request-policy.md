@@ -83,7 +83,7 @@ Allowances can cover these categories independently:
 
 Choose a rolling 1-, 7-, or 30-day window. All allowances start unlimited. Kids inherit ordinary User defaults. Administrators are exempt.
 
-Accepted work counts even when it is pending approval. Duplicate requests, delivery retries, and already available or fully monitored work do not charge again. TV specials are excluded from the ordinary season allowance. Selecting both book formats must fit both categories together.
+Accepted work counts even when it is pending approval. Duplicate requests, delivery retries, and already available or fully monitored work do not charge again. Saving interest in a monitored format is free. Explicitly requesting its first search is a new acquisition if no previous search or queued work is verified; the app shows the per-format cost for the selected library before submitting. A shared acquisition charges once, and a change of requester does not bypass current approval or allowance rules. TV specials are excluded from the ordinary season allowance. Selecting both book formats must fit both categories together.
 
 A rolling window does not reset for everyone at midnight. Each accepted request ages out of its configured window. Users can inspect their own allowance in Account settings.
 

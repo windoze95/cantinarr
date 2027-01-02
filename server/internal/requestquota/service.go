@@ -231,7 +231,7 @@ func (s *Service) Price(q Queryer, userID int64, units []Unit) (*Preview, []Unit
 		var priorWork string
 		err = q.QueryRow(`SELECT charge_id,work FROM request_quota_items WHERE request_id=? AND user_id=? AND media_type=? AND book_format=? AND unit_key=? AND released_at IS NULL`, u.RequestID, userID, u.MediaType, u.BookFormat, u.UnitKey).Scan(&prior, &priorWork)
 		if err == nil {
-			if priorWork != "pilot" || u.Work != "season" {
+			if (priorWork != "pilot" || u.Work != "season") && (u.Work != "book_first_search" || priorWork == u.Work) {
 				u.chargeID, u.existing = prior.Int64, true
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {

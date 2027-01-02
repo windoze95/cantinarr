@@ -31,6 +31,8 @@ class BookFormatPanel extends StatefulWidget {
   /// notification or deep-link arrival simply has none.
   final String? searchTerm;
   final RequestService service;
+  final bool previewAllowance;
+  final bool firstSearchSupported;
   final BookOwnership? ownership;
   final bool ownershipStatusKnown;
   final bool identityAmbiguous;
@@ -60,6 +62,8 @@ class BookFormatPanel extends StatefulWidget {
     this.chooseRequestLibrary = false,
     this.searchTerm,
     required this.service,
+    this.previewAllowance = false,
+    this.firstSearchSupported = false,
     this.ownership,
     this.ownershipStatusKnown = true,
     this.identityAmbiguous = false,
@@ -254,15 +258,16 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
   }
 
   void _refresh() {
-    unawaited(_checkSaved());
+    unawaited(_checkSaved().then<void>((_) {}));
     unawaited(_check());
   }
 
-  Future<void> _checkSaved() async {
+  Future<bool> _checkSaved() async {
     final generation = ++_savedGeneration;
     final data = await widget.service
         .bookDeliveryStatus(widget.foreignId, instanceId: _instanceId);
-    if (!mounted || generation != _savedGeneration || data == null) return;
+    if (!mounted || generation != _savedGeneration || data == null)
+      return false;
     setState(() {
       _hasNarrationRequests = data['has_narration_requests'] == true;
       _delivery = ((data['delivery'] as List?) ?? [])
@@ -271,6 +276,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       _loading = !_hasLiveDetail;
     });
     _syncPendingRecheck();
+    return true;
   }
 
   Future<void> _deliveryAction(int id, String action, {String? format}) async {
@@ -299,9 +305,12 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
           }
         }
       });
+      final message = data['message'];
       _announce(action == 'cancel'
           ? context.l10n.browseRequestCancelled
-          : context.l10n.browseYourRequestIsSavedForAnotherDeliveryAttempt);
+          : message is String && message.isNotEmpty
+              ? message
+              : context.l10n.browseYourRequestIsSavedForAnotherDeliveryAttempt);
       _refresh();
     } on RequestSubmissionException catch (e) {
       if (mounted) _announce(e.message);
@@ -336,13 +345,45 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
   /// Submits exactly the tapped [format]. Every outcome is named back to the
   /// requester: a tap that changed nothing visible would leave them guessing
   /// whether it registered at all.
-  Future<void> _request(BookRequestFormat format) async {
+  bool _canFirstSearch(BookRequestFormat format) {
+    if (!widget.previewAllowance ||
+        !widget.firstSearchSupported ||
+        _loading ||
+        _refreshFailed ||
+        (_sameLibrary &&
+            (!widget.ownershipStatusKnown || widget.identityAmbiguous)) ||
+        !_detail.isKnown ||
+        format == BookRequestFormat.both) return false;
+    final owns = format == BookRequestFormat.ebook
+        ? (_sameLibrary
+            ? widget.ownership?.ebook
+            : _serverDetail.ownership?.ebook)
+        : (_sameLibrary
+            ? widget.ownership?.audiobook
+            : _serverDetail.ownership?.audiobook);
+    return (owns != null
+            ? owns.monitored && !owns.downloaded
+            : !_sameLibrary &&
+                _serverDetail.statusFor(format) == RequestStatus.requested) &&
+        !_delivery.any(
+          (d) =>
+              d['format'] == format.value &&
+              !{'complete', 'cancelled'}.contains(d['state']),
+        );
+  }
+
+  Future<void> _request(
+    BookRequestFormat format, {
+    bool firstSearch = false,
+  }) async {
     final selected = format == BookRequestFormat.both
         ? [BookRequestFormat.ebook, BookRequestFormat.audiobook]
         : [format];
     if (_choosingLibrary ||
         selected.any(_inFlight.contains) ||
-        !_canRequest(_detail, format) ||
+        !(firstSearch
+            ? _canFirstSearch(format)
+            : _canRequest(_detail, format)) ||
         (widget.chooseRequestLibrary &&
             widget.requestLibraries.length > 1 &&
             _inFlight.isNotEmpty)) {
@@ -353,9 +394,11 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     if (widget.chooseRequestLibrary) {
       setState(() => _choosingLibrary = true);
       try {
-        target = await confirmRequestLibrary(context,
-            libraries: widget.requestLibraries,
-            defaultLibraryId: widget.defaultRequestLibraryId);
+        target = await confirmRequestLibrary(
+          context,
+          libraries: widget.requestLibraries,
+          defaultLibraryId: widget.defaultRequestLibraryId,
+        );
       } finally {
         if (mounted) setState(() => _choosingLibrary = false);
       }
@@ -383,15 +426,152 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
           await _check();
           if (!mounted || requestKey != (widget.foreignId, widget.instanceId))
             return;
-          if (!_canRequest(_detail, format)) {
-            _announce(_formatOutcome(format, _detail.statusFor(format)));
+          if (!(firstSearch
+              ? _canFirstSearch(format)
+              : _canRequest(_detail, format))) {
+            _announce(context.l10n.browseRequestAllowancesCouldNotBeLoaded);
             return;
           }
         }
       }
+      if ((widget.chooseRequestLibrary && widget.requestLibraries.length > 1) ||
+          firstSearch) {
+        if (!await _checkSaved() && firstSearch) return;
+        await _check();
+      }
+      if (!mounted || requestKey != (widget.foreignId, widget.instanceId))
+        return;
+      if (_refreshFailed ||
+          !_serverDetail.isKnown ||
+          !(firstSearch
+              ? _canFirstSearch(format)
+              : _canRequest(_detail, format))) {
+        _announce(context.l10n.browseRequestAllowancesCouldNotBeLoaded);
+        return;
+      }
+      Map<String, int>? quotaMax;
+      if (widget.previewAllowance) {
+        try {
+          final preview = await widget.service.previewBookRequest(
+            foreignId: widget.foreignId,
+            title: widget.title,
+            format: format,
+            instanceId: _instanceId,
+            searchTerm: widget.searchTerm,
+            firstSearch: firstSearch,
+          );
+          if (!mounted || requestKey != (widget.foreignId, widget.instanceId))
+            return;
+          final raw = preview['allowances'];
+          if (raw is! List || preview['fits'] is! bool)
+            throw StateError('Invalid allowance preview');
+          quotaMax = <String, int>{};
+          for (final a in raw) {
+            if (a is Map &&
+                a['media_type'] == 'book' &&
+                a['book_format'] is String &&
+                (a['requested_units'] == null || a['requested_units'] is int)) {
+              quotaMax[a['book_format'] as String] =
+                  (a['requested_units'] as int?) ?? 0;
+            }
+          }
+          if (selected.any((f) => !quotaMax!.containsKey(f.value)))
+            throw StateError('Missing format allowance');
+          if (preview['fits'] != true) {
+            _announce(context.l10n.browseRequestLimitReached);
+            return;
+          }
+          if (quotaMax.values.any((n) => n > 0)) {
+            final accepted = await showDialog<bool>(
+              context: context,
+              builder: (dialogContext) => AlertDialog(
+                title: Text(context.l10n.browseRequestAllowance),
+                content: Text(
+                  selected
+                      .map(
+                        (f) =>
+                            '${browseLabel(context, f.label)}: ${quotaMax![f.value]}',
+                      )
+                      .join('\n'),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(dialogContext, false),
+                    child: Text(context.l10n.commonCancel),
+                  ),
+                  TextButton(
+                    onPressed: () => Navigator.pop(dialogContext, true),
+                    child: Text(context.l10n.browseRequest),
+                  ),
+                ],
+              ),
+            );
+            if (accepted != true ||
+                !mounted ||
+                requestKey != (widget.foreignId, widget.instanceId)) return;
+          }
+        } catch (_) {
+          if (mounted)
+            _announce(context.l10n.browseRequestAllowancesCouldNotBeLoaded);
+          return;
+        }
+      }
+      if ((widget.chooseRequestLibrary && widget.requestLibraries.length > 1) ||
+          firstSearch ||
+          quotaMax != null) {
+        if (!await _checkSaved() && firstSearch) return;
+        await _check();
+      }
+      // Legacy servers ignore book_quota_max; never send a costlier selection
+      // than the one confirmed. Re-price after checking selected library.
+      if (quotaMax != null && !widget.firstSearchSupported) {
+        try {
+          final current = await widget.service.previewBookRequest(
+            foreignId: widget.foreignId,
+            title: widget.title,
+            format: format,
+            instanceId: _instanceId,
+            searchTerm: widget.searchTerm,
+          );
+          final allowances = current['allowances'];
+          if (current['fits'] != true ||
+              !_serverDetail.isKnown ||
+              selected.any((f) =>
+                  quotaMax![f.value] == 0 && _serverDetail.isRequestable(f)) ||
+              allowances is! List ||
+              selected.any((f) => !allowances.any((a) =>
+                  a is Map &&
+                  a['media_type'] == 'book' &&
+                  a['book_format'] == f.value &&
+                  (a['requested_units'] == null ||
+                      a['requested_units'] is int) &&
+                  ((a['requested_units'] as int?) ?? 0) <=
+                      quotaMax![f.value]!))) {
+            if (mounted)
+              _announce(context.l10n.browseRequestAllowancesCouldNotBeLoaded);
+            return;
+          }
+        } catch (_) {
+          if (mounted)
+            _announce(context.l10n.browseRequestAllowancesCouldNotBeLoaded);
+          return;
+        }
+      }
+      if (!mounted ||
+          requestKey != (widget.foreignId, widget.instanceId) ||
+          _refreshFailed ||
+          !_serverDetail.isKnown ||
+          !(firstSearch
+              ? _canFirstSearch(format)
+              : _canRequest(_detail, format))) return;
+      if (widget.chooseRequestLibrary &&
+          target != null &&
+          !widget.requestLibraries.any((library) => library.id == target))
+        return;
       BookRequestSubmission? submission;
       String? failureMessage;
       var definitiveFailure = false;
+      var explicitlyRefused = false;
       try {
         submission = await widget.service.requestBook(
           foreignId: widget.foreignId,
@@ -399,6 +579,8 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
           format: format,
           instanceId: _instanceId,
           searchTerm: widget.searchTerm,
+          firstSearch: firstSearch,
+          quotaMax: quotaMax,
         );
       } on RequestSubmissionException catch (e) {
         if (e.quotaExceeded) {
@@ -407,6 +589,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
         }
         failureMessage = e.message;
         definitiveFailure = e.definitive;
+        explicitlyRefused = e.explicitlyRefused;
       }
       if (!mounted || requestKey != (widget.foreignId, widget.instanceId))
         return;
@@ -422,7 +605,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
             landed == RequestStatus.downloading ||
             landed == RequestStatus.available ||
             landed == RequestStatus.pending;
-        if (covered) {
+        if (covered && !explicitlyRefused && !firstSearch) {
           _announce(_formatOutcome(format, landed));
           return;
         }
@@ -535,13 +718,19 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       };
 
   bool _canRequest(BookRequestStatusDetail detail, BookRequestFormat format) {
-    if (format != BookRequestFormat.both) return detail.isRequestable(format);
+    if (format != BookRequestFormat.both) {
+      return detail.isRequestable(format) ||
+          (_canFirstSearch(format) &&
+              !_submitted.containsKey(format) &&
+              !_delivery.any((d) =>
+                  d['format'] == format.value && d['state'] != 'cancelled'));
+    }
     // One owned or already requested format does not block requesting the pair.
     // The worker leaves that format alone and delivers the missing one.
     const formats = [BookRequestFormat.ebook, BookRequestFormat.audiobook];
-    return formats.any(detail.isRequestable) &&
+    return formats.any((f) => _canRequest(detail, f)) &&
         formats.every((f) =>
-            detail.isRequestable(f) ||
+            _canRequest(detail, f) ||
             {
               RequestStatus.available,
               RequestStatus.downloading,
@@ -627,6 +816,23 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
                     icon: const Icon(Icons.add),
                     label: Text(context.l10n.browseRequestBoth),
                   )),
+              for (final f in [
+                BookRequestFormat.ebook,
+                BookRequestFormat.audiobook,
+              ])
+                if (_canFirstSearch(f))
+                  TextButton.icon(
+                    key: ValueKey('book-first-search:${f.value}'),
+                    onPressed: _inFlight.isEmpty && !_choosingLibrary
+                        ? () => _request(f, firstSearch: true)
+                        : null,
+                    icon: const Icon(Icons.search),
+                    label: Text(
+                      f == BookRequestFormat.ebook
+                          ? context.l10n.browseFirstSearchEbook
+                          : context.l10n.browseFirstSearchAudiobook,
+                    ),
+                  ),
               if (_instanceId != null &&
                   (_hasNarrationRequests || narrationBook != null))
                 BookNarrations(
@@ -650,9 +856,15 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
                   Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 16),
                       child: Wrap(spacing: 12, children: [
+                        if (d['code'] == 'book_search_uncertain')
+                          Text(d['format'] == 'ebook'
+                              ? context.l10n.browseFirstSearchUncertainEbook
+                              : context
+                                  .l10n.browseFirstSearchUncertainAudiobook),
                         if ({'attention', 'retry'}.contains(d['state']) &&
                             d['can_manage'] != false &&
-                            d['code'] != 'catalog_retired')
+                            d['code'] != 'catalog_retired' &&
+                            d['code'] != 'book_search_uncertain')
                           TextButton(
                               onPressed: _actions.contains(d['request_id'])
                                   ? null
@@ -773,7 +985,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     // A waiting format is covered, so isRequestable already refuses it: the
     // request is saved and re-requesting would only make a second row for the
     // same wait.
-    final requestable = !_loading && detail.isRequestable(format);
+    final requestable = !_loading && _canRequest(detail, format);
     // A denied format keeps its verdict visible; any other requestable row is
     // fully described by its action, so it carries no status pill as well.
     final denied = detail.statusFor(format) == RequestStatus.denied;

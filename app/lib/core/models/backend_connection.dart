@@ -104,6 +104,7 @@ class BackendConnection {
   final bool tvMatchCorrections;
   final bool tvLibraryNavigation;
   final bool requestQuotas;
+  final bool bookFirstSearch;
   final bool requesterTagging;
   final bool instanceAssignments;
   final bool radarrRequestDestinations;
@@ -153,6 +154,7 @@ class BackendConnection {
     this.tvMatchCorrections = false,
     this.tvLibraryNavigation = false,
     this.requestQuotas = false,
+    this.bookFirstSearch = false,
     this.requesterTagging = false,
     this.instanceAssignments = false,
     this.radarrRequestDestinations = false,
@@ -187,6 +189,7 @@ class BackendConnection {
     bool? tvMatchCorrections,
     bool? tvLibraryNavigation,
     bool? requestQuotas,
+    bool? bookFirstSearch,
     bool? requesterTagging,
     bool? instanceAssignments,
     bool? radarrRequestDestinations,
@@ -213,6 +216,7 @@ class BackendConnection {
         tvMatchCorrections: tvMatchCorrections ?? this.tvMatchCorrections,
         tvLibraryNavigation: tvLibraryNavigation ?? this.tvLibraryNavigation,
         requestQuotas: requestQuotas ?? this.requestQuotas,
+        bookFirstSearch: bookFirstSearch ?? this.bookFirstSearch,
         requesterTagging: requesterTagging ?? this.requesterTagging,
         instanceAssignments: instanceAssignments ?? this.instanceAssignments,
         radarrRequestDestinations:
