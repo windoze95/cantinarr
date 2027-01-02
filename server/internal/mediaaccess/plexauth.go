@@ -12,9 +12,15 @@ func (s *Service) SetPlexAuth(a *auth.Service) { s.plexAuth = a; a.SetPlexDirect
 
 // OnPlexClaim is the auth service's OIDC observer: the provider said which Plex
 // account a user who just signed in has. Off the request, because plex.tv may
-// be slow or down and a missing link must never hold up sign-in.
+// be slow or down and a missing link must never hold up sign-in. Sign-ins that
+// overlap share one pass.
 func (h *Handler) OnPlexClaim(userID, plexAccountID int64) {
+	claim := [2]int64{userID, plexAccountID}
+	if _, running := h.svc.plexClaims.LoadOrStore(claim, true); running {
+		return
+	}
 	h.svc.background(func() {
+		defer h.svc.plexClaims.Delete(claim)
 		ctx, cancel := context.WithTimeout(context.Background(), inviteBudget)
 		defer cancel()
 		linked, err := h.svc.linkClaimedPlex(ctx, userID, plexAccountID)
@@ -32,27 +38,17 @@ func (h *Handler) OnPlexClaim(userID, plexAccountID int64) {
 // an existing link, a link removed by hand, and an account that belongs to
 // another user all stay as they are, and sharing in Plex is never changed.
 func (s *Service) linkClaimedPlex(ctx context.Context, userID, plexAccountID int64) (int, error) {
-	unlinked, err := s.plexServersToLink(userID)
-	if err != nil || len(unlinked) == 0 {
+	open, err := s.plexServersToLink(userID, plexAccountID)
+	if err != nil || len(open) == 0 {
 		return 0, err
 	}
-	var conflict bool
-	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM plex_identities WHERE (user_id=? AND plex_account_id!=?) OR (plex_account_id=? AND user_id!=?))", userID, plexAccountID, plexAccountID, userID).Scan(&conflict); err != nil {
-		return 0, err
-	}
-	if conflict {
-		return 0, auth.ErrPlexConflict
-	}
-	servers, err := s.PlexAccounts(ctx)
+	servers, err := s.plexAccounts(ctx, open)
 	if err != nil {
 		return 0, err
 	}
 	linked := 0
 	var failed error
 	for _, server := range servers {
-		if !unlinked[server.InstanceID] {
-			continue
-		}
 		if server.Error != "" {
 			failed = auth.ErrPlexUnavailable
 			continue
@@ -61,9 +57,12 @@ func (s *Service) linkClaimedPlex(ctx context.Context, userID, plexAccountID int
 			if !p.Accepted || p.Account.ID != plexAccountID {
 				continue
 			}
-			account, err := s.LinkAccount(ctx, userID, server.InstanceID, p.Account.Email)
+			account, err := s.linkClaimedServer(ctx, userID, plexAccountID, server.InstanceID, p.Account.Email, open[server.InstanceID])
 			if err != nil {
 				failed = err
+				break
+			}
+			if account == nil {
 				break
 			}
 			linked++
@@ -76,12 +75,44 @@ func (s *Service) linkClaimedPlex(ctx context.Context, userID, plexAccountID int
 	return linked, failed
 }
 
+// linkClaimedServer links one server unless that is no longer wanted: reading
+// Plex takes time, and what an administrator decided meanwhile wins. It then
+// returns no account. wasGranted is whether the user held the server's grant
+// before Plex was read.
+func (s *Service) linkClaimedServer(ctx context.Context, userID, plexAccountID int64, instanceID, email string, wasGranted bool) (*Account, error) {
+	unlock := s.lock(userID, instanceID)
+	defer unlock()
+	open, err := s.plexServersToLink(userID, plexAccountID)
+	if err != nil {
+		return nil, err
+	}
+	granted, wanted := open[instanceID]
+	if !wanted || (wasGranted && !granted) {
+		return nil, nil
+	}
+	account, err := s.linkAccountLocked(ctx, userID, instanceID, email)
+	if err != nil {
+		return nil, err
+	}
+	return &account, nil
+}
+
 // plexServersToLink lists the Plex instances where the user has no account and
-// nobody removed one by hand.
-func (s *Service) plexServersToLink(userID int64) (map[string]bool, error) {
-	rows, err := s.db.Query(`SELECT id FROM service_instances WHERE service_type='plex'
+// nobody removed one by hand, each with whether the user holds its grant. A
+// Plex account confirmed for someone else, or a user confirmed as another Plex
+// account, is a conflict.
+func (s *Service) plexServersToLink(userID, plexAccountID int64) (map[string]bool, error) {
+	var conflict bool
+	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM plex_identities WHERE (user_id=? AND plex_account_id!=?) OR (plex_account_id=? AND user_id!=?))", userID, plexAccountID, plexAccountID, userID).Scan(&conflict); err != nil {
+		return nil, err
+	}
+	if conflict {
+		return nil, auth.ErrPlexConflict
+	}
+	rows, err := s.db.Query(`SELECT id, EXISTS(SELECT 1 FROM user_instance_grants WHERE user_id=? AND instance_id=id)
+ FROM service_instances WHERE service_type='plex'
  AND id NOT IN (SELECT instance_id FROM user_media_server_accounts WHERE user_id=?)
- AND id NOT IN (SELECT instance_id FROM user_media_server_unlinks WHERE user_id=?)`, userID, userID)
+ AND id NOT IN (SELECT instance_id FROM user_media_server_unlinks WHERE user_id=?)`, userID, userID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -89,10 +120,11 @@ func (s *Service) plexServersToLink(userID int64) (map[string]bool, error) {
 	out := map[string]bool{}
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var granted bool
+		if err := rows.Scan(&id, &granted); err != nil {
 			return nil, err
 		}
-		out[id] = true
+		out[id] = granted
 	}
 	return out, rows.Err()
 }
@@ -101,13 +133,18 @@ func (s *Service) plexServersToLink(userID int64) (map[string]bool, error) {
 // owner's ID comes from user verification and ownership from resources; a
 // cached owner email, pending invitation, or friendship proves no access.
 func (s *Service) PlexAccounts(ctx context.Context) ([]auth.PlexServerAccounts, error) {
+	return s.plexAccounts(ctx, nil)
+}
+
+// plexAccounts reads the servers named in only, or every server when it is nil.
+func (s *Service) plexAccounts(ctx context.Context, only map[string]bool) ([]auth.PlexServerAccounts, error) {
 	instances, err := s.store.ListAll()
 	if err != nil {
 		return nil, auth.ErrPlexUnavailable
 	}
 	out := []auth.PlexServerAccounts{}
 	for _, listed := range instances {
-		if listed.ServiceType != "plex" {
+		if _, asked := only[listed.ID]; listed.ServiceType != "plex" || (only != nil && !asked) {
 			continue
 		}
 		server := auth.PlexServerAccounts{InstanceID: listed.ID, Name: listed.Name}

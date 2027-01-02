@@ -31,6 +31,7 @@ type fakePlexTV struct {
 	requests  []string
 	invited   []string
 	signedOut []string
+	onShares  func() // runs while the share list is being read
 }
 
 func newFakePlexTV(t *testing.T) (*fakePlexTV, *httptest.Server) {
@@ -131,8 +132,11 @@ func newFakePlexTV(t *testing.T) (*fakePlexTV, *httptest.Server) {
 		record(r)
 		w.Header().Set("Content-Type", "application/xml")
 		f.mu.Lock()
-		shares := f.shares
+		shares, onShares := f.shares, f.onShares
 		f.mu.Unlock()
+		if onShares != nil {
+			onShares()
+		}
 		w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><MediaContainer size="1">` + shares + `</MediaContainer>`))
 	})
 	mux.HandleFunc("/api/invites/requested", func(w http.ResponseWriter, r *http.Request) {

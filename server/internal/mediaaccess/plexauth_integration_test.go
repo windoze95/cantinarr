@@ -298,6 +298,115 @@ func TestPlexClaimLinksOnlyAcceptedShares(t *testing.T) {
 		}
 		unchanged(t, tv)
 	})
+	t.Run("access withdrawn later", func(t *testing.T) {
+		e, tv, h, instanceID, _ := setup(t, accepted)
+		friend := e.user("friend")
+		h.OnPlexClaim(friend, 2)
+		grants := func() (n int) {
+			e.db.QueryRow("SELECT COUNT(*) FROM user_instance_grants WHERE user_id=? AND instance_id=?", friend, instanceID).Scan(&n)
+			return n
+		}
+		if grants() != 1 {
+			t.Fatal("the claim gave no access")
+		}
+		if err := e.store.SetUserGrants(friend, map[string][]string{"plex": {}}); err != nil {
+			t.Fatal(err)
+		}
+		e.svc.OnGrantsChanged([]int64{friend})
+		h.OnPlexClaim(friend, 2)
+		if grants() != 0 {
+			t.Fatal("the next sign-in gave back access an administrator withdrew")
+		}
+		unchanged(t, tv)
+	})
+	// Plex can take a while to answer. What an administrator decides meanwhile
+	// wins, and Plex is not asked again for a link that may no longer be made.
+	for name, decide := range map[string]func(exec func(string, ...any), friend, other int64, instanceID string){
+		"link removed by hand": func(exec func(string, ...any), friend, _ int64, instanceID string) {
+			exec("INSERT INTO user_media_server_unlinks(user_id,instance_id) VALUES (?,?)", friend, instanceID)
+		},
+		"account confirmed for another user": func(exec func(string, ...any), _, other int64, _ string) {
+			exec("INSERT INTO plex_identities(plex_account_id,user_id,email,username) VALUES (2,?,'','')", other)
+		},
+		"friend confirmed as another account": func(exec func(string, ...any), friend, _ int64, _ string) {
+			exec("INSERT INTO plex_identities(plex_account_id,user_id,email,username) VALUES (9,?,'','')", friend)
+		},
+		"server access withdrawn": func(exec func(string, ...any), friend, _ int64, instanceID string) {
+			exec("DELETE FROM user_instance_grants WHERE user_id=? AND instance_id=?", friend, instanceID)
+		},
+		"server disconnected": func(exec func(string, ...any), _, _ int64, instanceID string) {
+			exec("DELETE FROM service_instances WHERE id=?", instanceID)
+		},
+		"friend removed": func(exec func(string, ...any), friend, _ int64, _ string) {
+			exec("DELETE FROM users WHERE id=?", friend)
+		},
+	} {
+		t.Run(name+" while Plex answers", func(t *testing.T) {
+			e, tv, h, instanceID, changes := setup(t, accepted)
+			friend, other := e.user("friend"), e.user("other")
+			if name == "server access withdrawn" {
+				if err := e.store.AddUserGrant(friend, instanceID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			asked := 0
+			tv.onShares = sync.OnceFunc(func() {
+				decide(func(query string, args ...any) {
+					if _, err := e.db.Exec(query, args...); err != nil {
+						t.Error(err)
+					}
+				}, friend, other, instanceID)
+				asked = tv.count("GET ")
+			})
+			h.OnPlexClaim(friend, 2)
+			var grants int
+			e.db.QueryRow("SELECT COUNT(*) FROM user_instance_grants WHERE user_id=?", friend).Scan(&grants)
+			if e.row(friend, instanceID) != nil || grants != 0 || *changes != 0 {
+				t.Errorf("the claim overruled the decision: link=%+v grants=%d changes=%d", e.row(friend, instanceID), grants, *changes)
+			}
+			if asked == 0 || tv.count("GET ") != asked {
+				t.Errorf("Plex was asked %d more times after the decision", tv.count("GET ")-asked)
+			}
+			unchanged(t, tv)
+		})
+	}
+	t.Run("signing in twice asks Plex once", func(t *testing.T) {
+		e, tv, h, _, _ := setup(t, pending)
+		var work sync.WaitGroup
+		e.svc.background = func(fn func()) { work.Add(1); go func() { defer work.Done(); fn() }() }
+		friend := e.user("friend")
+		reading, answer := make(chan struct{}, 9), make(chan struct{})
+		tv.onShares = func() { reading <- struct{}{}; <-answer }
+		h.OnPlexClaim(friend, 2)
+		<-reading
+		for range 8 {
+			h.OnPlexClaim(friend, 2)
+		}
+		time.Sleep(100 * time.Millisecond)
+		close(answer)
+		work.Wait()
+		if n := tv.count("GET /api/servers/m1/shared_servers"); n != 1 {
+			t.Fatalf("%d reads for sign-ins that overlapped, want 1", n)
+		}
+		// A later sign-in looks again, so a share accepted since is found.
+		h.OnPlexClaim(friend, 2)
+		work.Wait()
+		if n := tv.count("GET /api/servers/m1/shared_servers"); n != 2 {
+			t.Fatalf("%d reads after a later sign-in, want 2", n)
+		}
+	})
+	t.Run("a linked server is not read for another one", func(t *testing.T) {
+		e, tv, h, _, _ := setup(t, accepted)
+		friend := e.user("friend")
+		h.OnPlexClaim(friend, 2)
+		_, second := newFakePlexTV(t)
+		e.plexServer("Second Plex", second.URL)
+		before := tv.count("GET ")
+		h.OnPlexClaim(friend, 2)
+		if n := tv.count("GET ") - before; n != 0 {
+			t.Fatalf("%d calls for a server that is already linked", n)
+		}
+	})
 }
 
 // The whole path as production wires it: a browser sign-in at an OIDC provider

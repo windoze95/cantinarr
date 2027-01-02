@@ -129,6 +129,8 @@ type Service struct {
 	// PIN calls go (plex.tv, or a test server).
 	signIns     *plexSignIns
 	plexBaseURL string
+	// plexClaims holds the OIDC Plex claims being linked right now.
+	plexClaims sync.Map
 	// userCreator makes the Cantinarr users an import names; nil until main
 	// wires the auth service.
 	userCreator UserCreator
@@ -1020,6 +1022,11 @@ func (s *Service) RemoteUsers(ctx context.Context, instanceID string) ([]mediase
 func (s *Service) LinkAccount(ctx context.Context, userID int64, instanceID, remoteUserID string, manage ...bool) (Account, error) {
 	unlock := s.lock(userID, instanceID)
 	defer unlock()
+	return s.linkAccountLocked(ctx, userID, instanceID, remoteUserID, manage...)
+}
+
+// linkAccountLocked is LinkAccount for a caller that holds the pair's lock.
+func (s *Service) linkAccountLocked(ctx context.Context, userID int64, instanceID, remoteUserID string, manage ...bool) (Account, error) {
 	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 
