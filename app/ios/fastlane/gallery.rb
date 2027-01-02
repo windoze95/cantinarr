@@ -74,6 +74,7 @@ class StoreRelease
     current = rows.to_h { |set| [attrs(set).fetch("screenshotDisplayType"), id(set, "appScreenshotSets")] }
     check(rows.size == current.size && current == @gallery_sets)
     check(locales("appStoreVersions/#{@vid}", "appStoreVersionLocalizations").fetch("en-US") == @gallery_locale)
+    full_rollout!
   end
 
   def drift(sets)

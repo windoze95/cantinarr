@@ -2173,6 +2173,7 @@ func (s *Service) addChaptarrBookRecord(client *chaptarr.Client, match *chaptarr
 		Title:                      title,
 		TitleSlug:                  titleSlug,
 		Monitored:                  true,
+		AnyEditionOk:               true,
 		RootFolderPath:             rootFolderPath,
 		EbookQualityProfileID:      config.ebookQualityProfileID,
 		AudiobookQualityProfileID:  config.audiobookQualityProfileID,
@@ -2213,10 +2214,11 @@ func (s *Service) addChaptarrBookRecord(client *chaptarr.Client, match *chaptarr
 	addReq.Author.AddOptions.Monitor = "specificBook"
 	addReq.AddOptions.SearchForNewBook = true
 
-	// Round-trip the lookup's editions verbatim, marking them monitored so
-	// Chaptarr tracks the book (an add with no editions stays unmonitored).
-	// patchEditionForAdd also guards Chaptarr's NOT NULL links/images columns so
-	// the add can't fail a SQLite constraint.
+	// This is a request for a work and format, not for a specific edition.
+	// Let native quality/metadata profiles choose an edition. Setting all
+	// lookup editions manually monitored pins arbitrary editions and can
+	// violate Chaptarr's single manually selected narration contract.
+	// Keep lookup metadata/arrays intact for the native add.
 	if len(match.Editions) > 0 {
 		addReq.Editions = make([]json.RawMessage, 0, len(match.Editions))
 		for _, raw := range match.Editions {
@@ -3261,14 +3263,16 @@ func buildBookLiveProjection(client *chaptarr.Client) (*bookLiveProjection, erro
 		}
 		projection.Records[book.ID] = bookLiveRecord{Status: status, ForeignID: book.ForeignBookID, Format: recordFormat(book)}
 	}
-	foreignIDs := make(map[string]bool)
+	// Group native IDs before resolving their format records. Scanning the
+	// complete inventory for each work was quadratic in library size.
+	groups := make(map[string][]chaptarr.Book)
 	for _, book := range books {
 		if book.ForeignBookID != "" {
-			foreignIDs[book.ForeignBookID] = true
+			groups[book.ForeignBookID] = append(groups[book.ForeignBookID], book)
 		}
 	}
-	for id := range foreignIDs {
-		_, records, unresolved := recordsForForeignID(books, id)
+	for id, group := range groups {
+		_, records, unresolved := recordsForForeignID(group, id)
 		if unresolved {
 			projection.Unresolved[id] = true
 			continue
@@ -5545,10 +5549,10 @@ func setChaptarrMediaType(req *chaptarr.AddBookRequest, mediaType string) {
 	req.AudiobookMonitored = &audiobook
 }
 
-// patchEditionForAdd prepares one lookup edition for the add payload: it marks
-// the edition monitored/manualAdd and guarantees the NOT NULL links and images
-// arrays survive. The edition is otherwise passed through verbatim — Chaptarr's
-// Editions table rejects a null links or images, and the lookup result already
+// patchEditionForAdd prepares one lookup edition for a generic work add:
+// clear any inherited manual edition selection and guarantee the NOT NULL
+// links/images arrays survive. The edition is otherwise passed through
+// verbatim: Chaptarr's Editions table rejects a null links or images, and the lookup result already
 // carries both. ok is false when the element is a JSON null (which decodes to a
 // nil map) — Chaptarr never sends that, but guarding it avoids a nil-map-write
 // panic; the caller skips such elements.
@@ -5560,9 +5564,9 @@ func patchEditionForAdd(raw json.RawMessage) (out json.RawMessage, ok bool, err 
 	if obj == nil {
 		return nil, false, nil
 	}
-	t := json.RawMessage("true")
-	obj["monitored"] = t
-	obj["manualAdd"] = t
+	f := json.RawMessage("false")
+	obj["monitored"] = f
+	obj["manualAdd"] = f
 	if v, ok := obj["links"]; !ok || string(v) == "null" {
 		obj["links"] = json.RawMessage("[]")
 	}
