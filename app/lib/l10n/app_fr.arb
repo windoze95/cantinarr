@@ -190,6 +190,8 @@
   "shellSearchOrAsk": "Rechercher ou demander à l’IA...",
   "shellSearchTitlesPeople": "Rechercher un titre ou une personne...",
   "shellOpenNavigation": "Ouvrir la navigation",
+  "shellCollapseSidebar": "Réduire la barre latérale",
+  "shellExpandSidebar": "Développer la barre latérale",
   "shellPressSendAi": "Appuyez sur Envoyer pour interroger l’IA",
   "shellTypeSend": "Saisissez votre message, puis appuyez sur Envoyer",
   "shellBrowse": "Parcourir",
