@@ -1,4 +1,7 @@
 import 'book_description.dart';
+import '../../../core/network/book_artwork.dart';
+
+export '../../../core/network/book_artwork.dart';
 
 /// The medium a book file is stored in. Mirrors the Go `FormatOf` helper:
 /// ebook formats (EPUB/MOBI/…) vs audiobook formats (MP3/M4B/…).
@@ -167,24 +170,34 @@ class ChaptarrAuthor {
     this.genres = const [],
   });
 
-  factory ChaptarrAuthor.fromJson(Map<String, dynamic> json) => ChaptarrAuthor(
+  factory ChaptarrAuthor.fromJson(Map<String, dynamic> json,
+          {bool serverVerifiedArtwork = false}) =>
+      ChaptarrAuthor(
         id: json['id'] as int? ?? 0,
         sortName: json['sortName'] as String?,
         sortNameLastFirst: json['sortNameLastFirst'] as String?,
         authorNameLastFirst: json['authorNameLastFirst'] as String?,
         added: DateTime.tryParse(json['added'] as String? ?? ''),
-        nextBookRelease: DateTime.tryParse(
-            (json['nextBook'] as Map<String, dynamic>?)?['releaseDate'] as String? ?? ''),
-        lastBookRelease: DateTime.tryParse(
-            (json['lastBook'] as Map<String, dynamic>?)?['releaseDate'] as String? ?? ''),
-        audiobookQualityProfileId: (json.containsKey('audiobookQualityProfileId')
-            ? json['audiobookQualityProfileId'] : json['qualityProfileId']) as int?,
+        nextBookRelease: DateTime.tryParse((json['nextBook']
+                as Map<String, dynamic>?)?['releaseDate'] as String? ??
+            ''),
+        lastBookRelease: DateTime.tryParse((json['lastBook']
+                as Map<String, dynamic>?)?['releaseDate'] as String? ??
+            ''),
+        audiobookQualityProfileId:
+            (json.containsKey('audiobookQualityProfileId')
+                ? json['audiobookQualityProfileId']
+                : json['qualityProfileId']) as int?,
         ebookQualityProfileId: (json.containsKey('ebookQualityProfileId')
-            ? json['ebookQualityProfileId'] : json['qualityProfileId']) as int?,
-        audiobookMetadataProfileId: (json.containsKey('audiobookMetadataProfileId')
-            ? json['audiobookMetadataProfileId'] : json['metadataProfileId']) as int?,
+            ? json['ebookQualityProfileId']
+            : json['qualityProfileId']) as int?,
+        audiobookMetadataProfileId:
+            (json.containsKey('audiobookMetadataProfileId')
+                ? json['audiobookMetadataProfileId']
+                : json['metadataProfileId']) as int?,
         ebookMetadataProfileId: (json.containsKey('ebookMetadataProfileId')
-            ? json['ebookMetadataProfileId'] : json['metadataProfileId']) as int?,
+            ? json['ebookMetadataProfileId']
+            : json['metadataProfileId']) as int?,
         authorName: json['authorName'] as String? ?? 'Unknown Author',
         foreignAuthorId: json['foreignAuthorId'] as String?,
         titleSlug: json['titleSlug'] as String?,
@@ -198,7 +211,10 @@ class ChaptarrAuthor {
             ? ChaptarrAuthorStatistics.fromJson(
                 json['statistics'] as Map<String, dynamic>)
             : null,
-        images: _modelList(json['images'], ChaptarrImage.fromJson),
+        images: _modelList(
+            json['images'],
+            (image) => ChaptarrImage.fromJson(image,
+                serverVerifiedArtwork: serverVerifiedArtwork)),
         genres: _stringList(json['genres'], splitCommaString: true),
       );
 
@@ -232,10 +248,9 @@ class ChaptarrAuthor {
   String? get portraitUrl {
     final poster = images.where((i) => i.coverType == 'poster');
     for (final image in [...poster, ...images]) {
-      final remote = safeBookProviderCover(image.remoteUrl);
+      final remote = image.verifiedRemoteUrl;
       if (remote != null) return remote;
-      final local =
-          safeBookLocalCover(image.url) ?? safeBookProviderCover(image.url);
+      final local = image.verifiedUrl;
       if (local != null) return local;
     }
     return null;
@@ -278,13 +293,28 @@ class ChaptarrImage {
   final String coverType;
   final String? url;
   final String? remoteUrl;
+  final bool artworkVerified;
 
-  const ChaptarrImage({required this.coverType, this.url, this.remoteUrl});
+  const ChaptarrImage({
+    required this.coverType,
+    this.url,
+    this.remoteUrl,
+    this.artworkVerified = false,
+  });
 
-  factory ChaptarrImage.fromJson(Map<String, dynamic> json) => ChaptarrImage(
+  String? get verifiedUrl =>
+      verifiedBookArtwork(url, verified: artworkVerified);
+  String? get verifiedRemoteUrl =>
+      verifiedBookProviderCover(remoteUrl, verified: artworkVerified);
+
+  factory ChaptarrImage.fromJson(Map<String, dynamic> json,
+          {bool serverVerifiedArtwork = false}) =>
+      ChaptarrImage(
         coverType: json['coverType'] as String? ?? '',
         url: json['url'] as String?,
         remoteUrl: json['remoteUrl'] as String?,
+        artworkVerified:
+            serverVerifiedArtwork && json['artworkVerified'] == true,
       );
 
   Map<String, dynamic> toJson() => {
@@ -298,8 +328,7 @@ class ChaptarrImage {
 /// Relative MediaCover paths remain on the authenticated instance proxy;
 /// public provider artwork is resolved independently.
 String? _pickCoverUrl(List<ChaptarrImage> images) {
-  String? usable(ChaptarrImage image) =>
-      safeBookLocalCover(image.url) ?? safeBookProviderCover(image.url);
+  String? usable(ChaptarrImage image) => image.verifiedUrl;
   for (final type in ['cover', 'poster']) {
     for (final image in images.where((i) => i.coverType == type)) {
       final candidate = usable(image);
@@ -436,7 +465,8 @@ class ChaptarrEdition {
     this.images = const [],
   });
 
-  factory ChaptarrEdition.fromJson(Map<String, dynamic> json) =>
+  factory ChaptarrEdition.fromJson(Map<String, dynamic> json,
+          {bool serverVerifiedArtwork = false}) =>
       ChaptarrEdition(
         id: json['id'] as int? ?? 0,
         bookId: json['bookId'] as int? ?? 0,
@@ -456,7 +486,10 @@ class ChaptarrEdition {
         monitored: json['monitored'] as bool? ?? true,
         manualAdd: json['manualAdd'] as bool? ?? false,
         isEbook: json.containsKey('isEbook') ? json['isEbook'] as bool? : null,
-        images: _modelList(json['images'], ChaptarrImage.fromJson),
+        images: _modelList(
+            json['images'],
+            (image) => ChaptarrImage.fromJson(image,
+                serverVerifiedArtwork: serverVerifiedArtwork)),
       );
 
   Map<String, dynamic> toJson() => {
@@ -569,7 +602,9 @@ class ChaptarrBook {
     this.links = const [],
   });
 
-  factory ChaptarrBook.fromJson(Map<String, dynamic> json) => ChaptarrBook(
+  factory ChaptarrBook.fromJson(Map<String, dynamic> json,
+          {bool serverVerifiedArtwork = false}) =>
+      ChaptarrBook(
         id: json['id'] as int? ?? 0,
         title: json['title'] as String? ?? 'Untitled',
         authorId: json['authorId'] as int? ?? 0,
@@ -594,8 +629,14 @@ class ChaptarrBook {
             ? ChaptarrBookStatistics.fromJson(
                 json['statistics'] as Map<String, dynamic>)
             : null,
-        editions: _modelList(json['editions'], ChaptarrEdition.fromJson),
-        images: _modelList(json['images'], ChaptarrImage.fromJson),
+        editions: _modelList(
+            json['editions'],
+            (edition) => ChaptarrEdition.fromJson(edition,
+                serverVerifiedArtwork: serverVerifiedArtwork)),
+        images: _modelList(
+            json['images'],
+            (image) => ChaptarrImage.fromJson(image,
+                serverVerifiedArtwork: serverVerifiedArtwork)),
         genres: _stringList(json['genres'], splitCommaString: true),
         goodreadsBookId: _idString(json['goodreadsBookId']),
         goodreadsWorkId: _idString(json['goodreadsWorkId']),
@@ -635,12 +676,12 @@ class ChaptarrBook {
   String? get remoteCoverUrl {
     for (final type in ['cover', 'poster']) {
       for (final image in images.where((i) => i.coverType == type)) {
-        final candidate = safeBookProviderCover(image.remoteUrl);
+        final candidate = image.verifiedRemoteUrl;
         if (candidate != null) return candidate;
       }
     }
     for (final image in images) {
-      final candidate = safeBookProviderCover(image.remoteUrl);
+      final candidate = image.verifiedRemoteUrl;
       if (candidate != null) return candidate;
     }
     return null;
@@ -1269,77 +1310,4 @@ class ChaptarrManualImportCandidate {
         if (releaseGroup != null) 'releaseGroup': releaseGroup,
         if (downloadId != null) 'downloadId': downloadId,
       };
-}
-
-/// Parse a candidate without carrying credential-like query keys into
-/// client-facing artwork. Keep the same boundary as the backend selector.
-Uri? _bookArtworkUri(String value) {
-  final uri = Uri.tryParse(value);
-  if (value.isEmpty ||
-      uri == null ||
-      uri.authority.contains('@') ||
-      value.contains('#') ||
-      uri.pathSegments.any((segment) => segment.contains(r'\'))) {
-    return null;
-  }
-  if (uri.queryParameters.keys.any((key) => RegExp(
-          r'key|token|secret|password|auth|credential|signature',
-          caseSensitive: false)
-      .hasMatch(key))) {
-    return null;
-  }
-  return uri;
-}
-
-bool _hasUnsafeLocalPath(String value) {
-  try {
-    final decoded = Uri.decodeComponent(value.split('?').first);
-    return decoded.split('/').any((segment) => {'.', '..'}.contains(segment));
-  } on FormatException {
-    return true;
-  }
-}
-
-/// Only a relative MediaCover path may use the authenticated instance proxy.
-String? safeBookLocalCover(String? candidate) {
-  final value = candidate?.trim() ?? '';
-  final uri = _bookArtworkUri(value);
-  if (uri == null ||
-      uri.hasAuthority ||
-      uri.hasScheme ||
-      !value.startsWith('/MediaCover/') ||
-      // Uri normalizes dot segments; reject them before normalization too.
-      _hasUnsafeLocalPath(value)) {
-    return null;
-  }
-  return value;
-}
-
-/// Never forward a bearer or expose a private origin as public book artwork.
-String? safeBookProviderCover(String? candidate) {
-  final value = candidate?.trim() ?? '';
-  final uri = _bookArtworkUri(value);
-  if (uri == null ||
-      !{'http', 'https'}.contains(uri.scheme) ||
-      uri.port != (uri.scheme == 'https' ? 443 : 80)) {
-    return null;
-  }
-  // Reverse-proxied library origins can have a normal public hostname.
-  final pathSegments = uri.pathSegments.expand((segment) => segment.split('/'));
-  if (pathSegments.any((segment) =>
-      {'mediacover', 'mediacoverproxy'}.contains(segment.toLowerCase()))) {
-    return null;
-  }
-  final host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
-  if (!host.contains('.') ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      host.endsWith('.lan') ||
-      host.endsWith('.home') ||
-      host.endsWith('.localhost') ||
-      RegExp(r'^[0-9.]+$').hasMatch(host) ||
-      host.contains(':')) {
-    return null;
-  }
-  return value;
 }

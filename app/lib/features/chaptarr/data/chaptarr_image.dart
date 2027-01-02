@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../auth/logic/auth_provider.dart';
+import '../../../core/network/book_artwork.dart';
 
 /// A resolved image URL plus any headers needed to fetch it.
 typedef ChaptarrImageSource = ({String url, Map<String, String>? headers});
@@ -20,8 +21,10 @@ ChaptarrImageSource? chaptarrImageSource(
   String? rawUrl,
   String instanceId,
 ) {
-  if (rawUrl == null || rawUrl.isEmpty) return null;
-  if (rawUrl.startsWith('http')) return (url: rawUrl, headers: null);
+  final provider = safeBookProviderCover(rawUrl);
+  if (provider != null) return (url: provider, headers: null);
+  final path = safeBookLocalCover(rawUrl);
+  if (path == null) return null;
 
   final conn = ref.read(authProvider).valueOrNull?.connection;
   final serverUrl = conn?.serverUrl;
@@ -32,8 +35,8 @@ ChaptarrImageSource? chaptarrImageSource(
   final base = serverUrl.endsWith('/')
       ? serverUrl.substring(0, serverUrl.length - 1)
       : serverUrl;
-  final path = rawUrl.startsWith('/') ? rawUrl : '/$rawUrl';
-  final url = '$base/api/instances/$instanceId/api/v1$path';
+  final url =
+      '$base/api/instances/${Uri.encodeComponent(instanceId)}/api/v1$path';
 
   return (url: url, headers: {'Authorization': 'Bearer $token'});
 }

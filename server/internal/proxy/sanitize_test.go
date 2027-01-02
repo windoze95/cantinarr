@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/windoze95/cantinarr-server/internal/chaptarr"
 )
 
 func TestShouldSanitizeJSONContentTypeAndSniffing(t *testing.T) {
@@ -421,5 +423,53 @@ func TestSanitizeFailureReasonLogsOnlySentinels(t *testing.T) {
 	}
 	if got := sanitizeFailureReason(nil); got != "" {
 		t.Errorf("nil reason = %q; want empty", got)
+	}
+}
+
+func TestChaptarrArtworkIsValidatedBeforeCredentialRedaction(t *testing.T) {
+	raw := []byte(`{"images":[
+ {"coverType":"cover","remoteUrl":"https://library.example/art/42.jpg","artworkVerified":true},
+ {"coverType":"cover","remoteUrl":"https://images.example/signed.jpg?sig=fixture"},
+ {"coverType":"cover","remoteUrl":"https://user:secret@images.example/private.jpg"},
+ {"coverType":"cover","url":"/MediaCover/Books/42/cover.jpg?v=4","remoteUrl":"HTTPS://images.example/safe.jpg?size=large&v=4","ARTWORKVERIFIED":false},
+ "bad record"],"editions":[{"images":[{"url":"https://library.example/art/88.jpg","remoteUrl":"https://images.example/redacted.jpg?sig=%5BREDACTED%5D"}]}]}`)
+	policy := chaptarr.NewArtworkPolicy("https://library.example")
+	body, err := sanitizeJSONWith(raw, proxyJSONTransforms{protectBookArtwork: policy.SanitizeArtworkJSON})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"library.example", "fixture", "secret@", "signed.jpg", "redacted.jpg", "ARTWORKVERIFIED"} {
+		if strings.Contains(string(body), forbidden) {
+			t.Errorf("forbidden %q in %s", forbidden, body)
+		}
+	}
+	var result struct {
+		Images []struct {
+			URL, RemoteURL  string
+			ArtworkVerified bool
+		}
+		Editions []struct {
+			Images []struct {
+				URL, RemoteURL  string
+				ArtworkVerified bool
+			}
+		}
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Images) != 4 || len(result.Editions) != 1 || len(result.Editions[0].Images) != 1 {
+		t.Fatalf("wrong shape: %s", body)
+	}
+	for _, img := range result.Images[:3] {
+		if img.URL != "" || img.RemoteURL != "" || !img.ArtworkVerified {
+			t.Errorf("unsafe or unverified: %+v", img)
+		}
+	}
+	if img := result.Images[3]; img.URL != "/MediaCover/Books/42/cover.jpg?v=4" || img.RemoteURL != "https://images.example/safe.jpg?size=large&v=4" || !img.ArtworkVerified {
+		t.Errorf("safe alternative lost: %+v", img)
+	}
+	if img := result.Editions[0].Images[0]; img.URL != "" || img.RemoteURL != "" || !img.ArtworkVerified {
+		t.Errorf("nested unsafe artwork: %+v", img)
 	}
 }

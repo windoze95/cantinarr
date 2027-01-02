@@ -14,6 +14,8 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/chaptarr"
 )
 
+var fixtureBookArtworkPolicy = chaptarr.NewArtworkPolicy("https://library.example")
+
 func at(t time.Time) *time.Time { return &t }
 
 func recentBook(id int, foreignID, title, mediaType string, images ...chaptarr.Image) chaptarr.Book {
@@ -43,7 +45,7 @@ func TestBuildRecentBooksOrdersByFileImportNotRecordAge(t *testing.T) {
 		2: {{BookID: 2, DateAdded: at(now.AddDate(0, 0, -30))}},
 	}
 
-	items := buildRecentBooks(books, files, 10)
+	items := buildRecentBooks(books, files, 10, fixtureBookArtworkPolicy)
 	if len(items) != 2 || items[0].BookID != 1 {
 		t.Fatalf("order = %+v, want the newly imported record first", items)
 	}
@@ -65,7 +67,7 @@ func TestBuildRecentBooksMergesTheFormatsOfOneTitle(t *testing.T) {
 		2: {{BookID: 2, DateAdded: at(now)}},
 	}
 
-	items := buildRecentBooks(books, files, 10)
+	items := buildRecentBooks(books, files, 10, fixtureBookArtworkPolicy)
 
 	if len(items) != 1 {
 		t.Fatalf("items = %+v, want one card for the title", items)
@@ -100,7 +102,7 @@ func TestBuildRecentBooksMergesDuplicateRecordsOfOneFormat(t *testing.T) {
 		11179: {{BookID: 11179, DateAdded: at(now)}},
 	}
 
-	items := buildRecentBooks(books, files, 10)
+	items := buildRecentBooks(books, files, 10, fixtureBookArtworkPolicy)
 
 	if len(items) != 1 {
 		t.Fatalf("items = %+v, want one card", items)
@@ -124,7 +126,7 @@ func TestBuildRecentBooksNeverMergesRecordsWithoutAForeignBookID(t *testing.T) {
 		2: {{BookID: 2, DateAdded: at(now.AddDate(0, 0, -1))}},
 	}
 
-	if items := buildRecentBooks(books, files, 10); len(items) != 2 {
+	if items := buildRecentBooks(books, files, 10, fixtureBookArtworkPolicy); len(items) != 2 {
 		t.Fatalf("items = %+v, want both unkeyed records kept apart", items)
 	}
 }
@@ -143,7 +145,7 @@ func TestBuildRecentBooksUsesNewestFileForMultiPartRecord(t *testing.T) {
 		},
 	}
 
-	items := buildRecentBooks(books, files, 10)
+	items := buildRecentBooks(books, files, 10, fixtureBookArtworkPolicy)
 	if len(items) != 1 {
 		t.Fatalf("items = %+v, want one card per record", items)
 	}
@@ -163,7 +165,7 @@ func TestBuildRecentBooksSkipsRecordsWithoutFileTimestamp(t *testing.T) {
 		1: {{BookID: 1, DateAdded: nil}},
 	}
 
-	if items := buildRecentBooks(books, files, 10); len(items) != 0 {
+	if items := buildRecentBooks(books, files, 10, fixtureBookArtworkPolicy); len(items) != 0 {
 		t.Errorf("items = %+v, want none", items)
 	}
 }
@@ -254,6 +256,36 @@ func TestBuildRecentBooksCoverStaysClientReachable(t *testing.T) {
 			want: "/MediaCover/Books/7/cover.jpg?v=2",
 		},
 		{
+			name: "configured public library hostname rejected before provider",
+			images: []chaptarr.Image{
+				{CoverType: "cover", RemoteURL: "https://library.example/art/42.jpg"},
+				{CoverType: "cover", RemoteURL: "https://images.example/safe.jpg?size=large&v=4"},
+			},
+			want: "https://images.example/safe.jpg?size=large&v=4",
+		},
+		{
+			name: "configured public library hostname alone",
+			images: []chaptarr.Image{
+				{CoverType: "cover", RemoteURL: "https://library.example/art/42.jpg"},
+			},
+			want: "",
+		},
+		{
+			name: "short signed field before provider",
+			images: []chaptarr.Image{
+				{CoverType: "cover", RemoteURL: "https://images.example/unsafe.jpg?sig=fixture"},
+				{CoverType: "cover", RemoteURL: "https://images.example/safe.jpg?size=large&v=4"},
+			},
+			want: "https://images.example/safe.jpg?size=large&v=4",
+		},
+		{
+			name: "redacted short signed field alone",
+			images: []chaptarr.Image{
+				{CoverType: "cover", RemoteURL: "https://images.example/unsafe.jpg?sig=%5BREDACTED%5D"},
+			},
+			want: "",
+		},
+		{
 			name:   "no images at all",
 			images: nil,
 			want:   "",
@@ -264,7 +296,7 @@ func TestBuildRecentBooksCoverStaysClientReachable(t *testing.T) {
 			books := []chaptarr.Book{recentBook(7, "fb-7", "Cover Test", "ebook", c.images...)}
 			files := map[int][]chaptarr.BookFile{7: {{BookID: 7, DateAdded: at(now)}}}
 
-			items := buildRecentBooks(books, files, 10)
+			items := buildRecentBooks(books, files, 10, fixtureBookArtworkPolicy)
 			if len(items) != 1 {
 				t.Fatalf("items = %+v, want one", items)
 			}
@@ -290,12 +322,12 @@ func TestBuildRecentBooksTieBreakIsDeterministic(t *testing.T) {
 		3: {{BookID: 3, DateAdded: at(now)}},
 	}
 
-	first := buildRecentBooks(books, files, 10)
+	first := buildRecentBooks(books, files, 10, fixtureBookArtworkPolicy)
 	if len(first) != 3 || first[0].BookID != 3 || first[2].BookID != 1 {
 		t.Fatalf("order = %+v, want descending book id on a tie", first)
 	}
 	shuffled := []chaptarr.Book{books[2], books[0], books[1]}
-	second := buildRecentBooks(shuffled, files, 10)
+	second := buildRecentBooks(shuffled, files, 10, fixtureBookArtworkPolicy)
 	for i := range first {
 		if first[i].BookID != second[i].BookID {
 			t.Fatalf("order depends on input order: %+v vs %+v", first, second)
@@ -315,7 +347,7 @@ func TestBuildRecentBooksRespectsLimit(t *testing.T) {
 		files[i] = []chaptarr.BookFile{{BookID: i, DateAdded: at(now.Add(-time.Duration(i) * time.Hour))}}
 	}
 
-	if got := buildRecentBooks(books, files, 5); len(got) != 5 {
+	if got := buildRecentBooks(books, files, 5, fixtureBookArtworkPolicy); len(got) != 5 {
 		t.Errorf("len = %d, want 5", len(got))
 	}
 }
@@ -394,7 +426,7 @@ func TestBuildRecentBooksMergeTakesNewArtWhenEstablishedRecordHasNone(t *testing
 		11: {{BookID: 11, DateAdded: &older}},
 		12: {{BookID: 12, DateAdded: &now}},
 	}
-	items := buildRecentBooks(books, files, recentBooksMaxItems)
+	items := buildRecentBooks(books, files, recentBooksMaxItems, fixtureBookArtworkPolicy)
 	if len(items) != 1 {
 		t.Fatalf("expected one merged card, got %d", len(items))
 	}
@@ -472,7 +504,7 @@ func TestBuildRecentBooksMergeKeepsAUsableCover(t *testing.T) {
 				11: {{BookID: 11, DateAdded: &older}},
 				12: {{BookID: 12, DateAdded: &now}},
 			}
-			items := buildRecentBooks(c.books, files, recentBooksMaxItems)
+			items := buildRecentBooks(c.books, files, recentBooksMaxItems, fixtureBookArtworkPolicy)
 			if len(items) != 1 {
 				t.Fatalf("expected the two formats to merge into one card, got %d", len(items))
 			}
@@ -488,5 +520,26 @@ func TestBuildRecentBooksMergeKeepsAUsableCover(t *testing.T) {
 				t.Errorf("bookID = %d, want 12 (the newest arrival)", items[0].BookID)
 			}
 		})
+	}
+}
+
+func TestRecentArtworkCacheRevalidatesOriginAndProvenance(t *testing.T) {
+	safe := "https://images.example/safe.jpg"
+	policy := chaptarr.NewArtworkPolicy("https://library.example")
+	row := RecentBook{Cover: safe, ArtworkVerified: true}
+	if !recentArtworkValid([]RecentBook{row}, policy) {
+		t.Fatal("valid current cache rejected")
+	}
+	if recentArtworkValid([]RecentBook{row}, chaptarr.NewArtworkPolicy("https://images.example")) {
+		t.Fatal("cache retained artwork after origin changed")
+	}
+	row.ArtworkVerified = false
+	if recentArtworkValid([]RecentBook{row}, policy) {
+		t.Fatal("legacy cache certified")
+	}
+	row.ArtworkVerified = true
+	row.Cover = "https://images.example/safe.jpg?sig=fixture"
+	if recentArtworkValid([]RecentBook{row}, policy) {
+		t.Fatal("signed cache certified")
 	}
 }

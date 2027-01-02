@@ -136,8 +136,10 @@ void main() {
         expect(find.text('Available'), findsOneWidget);
         files.complete();
         await tester.pumpAndSettle();
-        expect(find.descendant(of: ebook,
-            matching: find.byTooltip('Download eBook')), findsOneWidget);
+        expect(
+            find.descendant(
+                of: ebook, matching: find.byTooltip('Download eBook')),
+            findsOneWidget);
         expect(find.text('Available'), findsOneWidget);
         expect(tester.state(panel), same(panelState));
         expect(adapter.statusForeignIds, hasLength(checks));
@@ -619,7 +621,8 @@ void main() {
     const providerCover = 'https://assets.hardcover.app/edition/1/cover.jpg';
     final (:router, container: _) = await _pumpRouter(
       tester,
-      ownedCover: providerCover,
+      adapter:
+          _BooksAdapter(ownedCover: providerCover, ownedCoverVerified: true),
     );
     router.go('/detail/book/29749107');
     await tester.pumpAndSettle();
@@ -655,6 +658,7 @@ void main() {
                       ? local
                       : '/MediaCover/Books/99/cover.jpg',
                   'remoteUrl': provider,
+                  'artworkVerified': true,
                 },
               ],
             },
@@ -711,6 +715,132 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+  }
+
+  for (final hasSafe in [true, false]) {
+    testWidgets('legacy absolute owned artwork is not trusted: safe=$hasSafe',
+        (tester) async {
+      const safe = 'https://images.example/safe.jpg?size=large&v=4';
+      final adapter = _BooksAdapter(
+        ownedCover: 'https://library.example/art/42.jpg',
+        lookupOverride: (_) async => [
+          {
+            'id': 0,
+            'title': 'Ahsoka',
+            'foreignBookId': '29749107',
+            'images': [
+              {
+                'coverType': 'cover',
+                'remoteUrl': 'https://library.example/art/42.jpg'
+              },
+              if (hasSafe)
+                {
+                  'coverType': 'cover',
+                  'remoteUrl': safe,
+                  'artworkVerified': true
+                },
+            ],
+          }
+        ],
+      );
+      final (:router, container: _) = await _pumpRouter(tester,
+          adapter: adapter, authState: _exactDownloadBooksState(false));
+      router.go('/detail/book/29749107?instance_id=books');
+      await tester.pumpAndSettle();
+      final cover = tester.widget<CachedImage>(find
+          .descendant(
+            of: find.byType(RequesterBookDetailScreen),
+            matching: find.byType(CachedImage),
+          )
+          .first);
+      expect(cover.url, hasSafe ? safe : null);
+      expect(cover.headers, isNull);
+      expect(adapter.bookListReads, 0);
+      expect(adapter.lookupTerms, ['29749107']);
+    });
+  }
+
+  testWidgets('older server cannot forge trusted external artwork metadata',
+      (tester) async {
+    final adapter = _BooksAdapter(
+      serverArtworkCapability: false,
+      lookupOverride: (_) async => [
+        {
+          'id': 0,
+          'title': 'Ahsoka',
+          'foreignBookId': '29749107',
+          'images': [
+            {
+              'coverType': 'cover',
+              'remoteUrl': 'https://library.example/art/42.jpg',
+              'artworkVerified': true,
+            },
+          ],
+        },
+      ],
+    );
+    final (:router, container: _) = await _pumpRouter(tester,
+        adapter: adapter, authState: _exactDownloadBooksState(false));
+    router.go('/detail/book/29749107?instance_id=books');
+    await tester.pumpAndSettle();
+    final cover = tester.widget<CachedImage>(find
+        .descendant(
+          of: find.byType(RequesterBookDetailScreen),
+          matching: find.byType(CachedImage),
+        )
+        .first);
+    expect(cover.url, isNull);
+    expect(cover.headers, isNull);
+    expect(adapter.bookListReads, 0);
+  });
+
+  for (final isFallback in [true, false]) {
+    testWidgets(
+        'uppercase HTTPS stays external without bearer: fallback=$isFallback',
+        (tester) async {
+      const local = '/MediaCover/Books/42/cover.jpg';
+      const remote = 'HTTPS://images.example/cover.jpg?size=large&v=4';
+      const normalized = 'https://images.example/cover.jpg?size=large&v=4';
+      final adapter = _BooksAdapter(
+        ownedCover: isFallback ? local : remote,
+        ownedCoverVerified: true,
+        lookupOverride: (_) async => [
+          {
+            'id': 0,
+            'title': 'Ahsoka',
+            'foreignBookId': '29749107',
+            'images': [
+              {
+                'coverType': 'cover',
+                'url': local,
+                'remoteUrl': remote,
+                'artworkVerified': true
+              },
+            ],
+          }
+        ],
+      );
+      final (:router, container: _) = await _pumpRouter(tester,
+          adapter: adapter, authState: _exactDownloadBooksState(false));
+      router.go('/detail/book/29749107?instance_id=books');
+      await tester.pumpAndSettle();
+      final cover = tester.widget<CachedImage>(find
+          .descendant(
+            of: find.byType(RequesterBookDetailScreen),
+            matching: find.byType(CachedImage),
+          )
+          .first);
+      if (isFallback) {
+        expect(cover.url, 'http://localhost/api/instances/books/api/v1$local');
+        expect(cover.headers, {'Authorization': 'Bearer access'});
+        expect(cover.fallbackSource?.url, normalized);
+        expect(cover.fallbackSource?.headers, isNull);
+      } else {
+        expect(cover.url, normalized);
+        expect(cover.headers, isNull);
+      }
+      expect(adapter.bookListReads, 0);
+    });
   }
 
   testWidgets('an admin link requires an exact live foreign id match',
@@ -1127,6 +1257,8 @@ class _BooksAdapter implements HttpClientAdapter {
   final Future<void>? filesReady;
   final bool verifiedIdentity;
   final String ownedCover;
+  final bool ownedCoverVerified;
+  final bool serverArtworkCapability;
   final bool divergentLibraries;
   final bool mismatchedLookupId;
   final bool mismatchedLookupAuthor;
@@ -1163,6 +1295,8 @@ class _BooksAdapter implements HttpClientAdapter {
     this.filesReady,
     this.verifiedIdentity = false,
     this.ownedCover = '',
+    this.ownedCoverVerified = false,
+    this.serverArtworkCapability = true,
     this.divergentLibraries = false,
     this.mismatchedLookupId = false,
     this.mismatchedLookupAuthor = false,
@@ -1211,6 +1345,7 @@ class _BooksAdapter implements HttpClientAdapter {
         'series_position': '13',
         // Empty by default so most tests never start a real image fetch.
         'cover': ownedCover,
+        'artwork_verified': ownedCoverVerified,
         'foreign_book_id': '29749107',
         'ebook': {
           'monitored': otherLibrary,
@@ -1362,6 +1497,11 @@ class _BooksAdapter implements HttpClientAdapter {
       200,
       headers: {
         'content-type': ['application/json'],
+        if (serverArtworkCapability &&
+            options.headers[bookArtworkProofHeader] is String)
+          bookArtworkProofHeader: [
+            options.headers[bookArtworkProofHeader] as String,
+          ],
       },
     );
   }

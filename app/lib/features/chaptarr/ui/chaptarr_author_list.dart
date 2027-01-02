@@ -45,7 +45,10 @@ class ChaptarrAuthorList extends StatelessWidget {
             onAction:
                 onAction == null ? null : (action) => onAction!(author, action),
             image: imageSourceFor == null
-                ? (url: author.coverUrl ?? '', headers: null)
+                ? (
+                    url: safeBookProviderCover(author.coverUrl) ?? '',
+                    headers: null
+                  )
                 : imageSourceFor!(author),
           );
         },

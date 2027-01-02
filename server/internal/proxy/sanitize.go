@@ -11,7 +11,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"unicode"
+
+	"github.com/windoze95/cantinarr-server/internal/urlguard"
 )
 
 const (
@@ -70,6 +71,7 @@ func sanitizeProxyResponse(resp *http.Response) error {
 
 type proxyJSONTransforms struct {
 	protectReleaseGUIDs func(any) error        // before scrubbing changes an upstream cache key
+	protectBookArtwork  func(any)              // validate original URLs before redaction
 	filterContent       func(any) (any, error) // only ever sees the scrubbed body
 }
 
@@ -427,6 +429,9 @@ func sanitizeJSONWith(body []byte, transforms proxyJSONTransforms) ([]byte, erro
 			return nil, err
 		}
 	}
+	if transforms.protectBookArtwork != nil {
+		transforms.protectBookArtwork(value)
+	}
 	value = sanitizeJSONValue(value)
 	if transforms.filterContent != nil {
 		var err error
@@ -483,55 +488,9 @@ func stringMapValue(value map[string]any, name string) (string, bool) {
 	return "", false
 }
 
-// isSensitiveObjectName deliberately normalizes common casing/separator variants.
-// Suffix matching covers provider-specific names such as prowlarrApiKey and
-// webhookToken without treating an ordinary field named "key" as a secret.
-func isSensitiveObjectName(name string) bool {
-	n := normalizeSensitiveName(name)
-	if n == "auth" || n == "cookie" || n == "setcookie" {
-		return true
-	}
-	for _, suffix := range []string{
-		"apikey", "password", "passwd", "passphrase", "privatekey",
-		"secretaccesskey", "secretkey", "secret", "token",
-		"authorization", "credential", "credentials",
-	} {
-		if strings.HasSuffix(n, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-// Query parameters are access-bearing more often than ordinary object fields,
-// so their rule is intentionally stricter: a bare key or signed-URL credential
-// is redacted without forcing every JSON property named "key" to disappear.
-func isSensitiveQueryName(name string) bool {
-	if isSensitiveObjectName(name) {
-		return true
-	}
-	n := normalizeSensitiveName(name)
-	switch n {
-	case "key", "sig", "signature", "authkey", "accesskey", "awsaccesskeyid":
-		return true
-	}
-	for _, suffix := range []string{"signature", "credential", "credentials", "authkey", "accesskey", "signingkey"} {
-		if strings.HasSuffix(n, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizeSensitiveName(name string) string {
-	var normalized strings.Builder
-	for _, r := range strings.ToLower(name) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			normalized.WriteRune(r)
-		}
-	}
-	return normalized.String()
-}
+// Keep the proxy and artwork selectors on the same credential-name rule.
+func isSensitiveObjectName(name string) bool { return urlguard.SensitiveObjectName(name) }
+func isSensitiveQueryName(name string) bool  { return urlguard.SensitiveQueryName(name) }
 
 // sanitizeURLCredentials strips URL userinfo and rewrites sensitive query
 // values. The targeted userinfo rewrite preserves the rest of the URL spelling;

@@ -543,7 +543,7 @@ class _RequesterBookDetailScreenState
           ])
             for (final image in record.images)
               if (safeBookLocalCover(image.url) == local)
-                safeBookProviderCover(image.remoteUrl),
+                image.verifiedRemoteUrl,
         ]);
         if (matchingRemote.isNotEmpty) {
           fallbackCover = chaptarrImageSource(ref, matchingRemote, instanceId);

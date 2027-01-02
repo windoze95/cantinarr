@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/windoze95/cantinarr-server/internal/chaptarr"
 	"github.com/windoze95/cantinarr-server/internal/contentpolicy"
 	"github.com/windoze95/cantinarr-server/internal/httpx"
 	"github.com/windoze95/cantinarr-server/internal/instance"
@@ -93,6 +94,23 @@ func isUnsafeProxyMethod(method string) bool {
 		strings.EqualFold(method, "TRACK")
 }
 
+// This deliberately ends in "Token": the credential-name classifier in older
+// supported proxies strips this header from BOTH upstream requests and
+// responses. An upstream cannot echo the challenge or supply its own proof.
+const bookArtworkProofHeader = "X-Cantinarr-Book-Artwork-Token"
+
+func validBookArtworkProof(values []string) string {
+	if len(values) != 1 || len(values[0]) != 32 {
+		return ""
+	}
+	for _, r := range values[0] {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return ""
+		}
+	}
+	return values[0]
+}
+
 func (h *Handler) proxyRequest(w http.ResponseWriter, r *http.Request, target *url.URL, inst *instance.Instance, gate *arrGate) {
 	stripPrefix := "/api/instances/" + inst.ID
 	var protectReleaseGUIDs func(any) error
@@ -153,10 +171,31 @@ func (h *Handler) proxyRequest(w http.ResponseWriter, r *http.Request, target *u
 		ModifyResponse: func(resp *http.Response) error {
 			remapUpstreamRedirect(resp, target, stripPrefix)
 			transforms := proxyJSONTransforms{filterContent: gate.transformFor(resp)}
+			proof := ""
+			artworkChecked := false
+			if inst.ServiceType == "chaptarr" {
+				proof = validBookArtworkProof(r.Header.Values(bookArtworkProofHeader))
+				// Verify against the configured instance host before the
+				// credential scrubber removes evidence of a signed URL.
+				policy := chaptarr.NewArtworkPolicy(target.String())
+				transforms.protectBookArtwork = func(value any) {
+					policy.SanitizeArtworkJSON(value)
+					artworkChecked = true
+				}
+			}
 			if resp.StatusCode == http.StatusOK {
 				transforms.protectReleaseGUIDs = protectReleaseGUIDs
 			}
-			return sanitizeProxyTransportResponseWith(resp, transforms)
+			if err := sanitizeProxyTransportResponseWith(resp, transforms); err != nil {
+				return err
+			}
+			// Sanitization strips any upstream proof. Add our own only if
+			// this particular successful JSON response actually passed the
+			// artwork transform (not redirects/non-JSON/blocked responses).
+			if artworkChecked && proof != "" && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated) {
+				resp.Header.Set(bookArtworkProofHeader, proof)
+			}
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			// ModifyResponse errors are intentionally opaque: an upstream parse

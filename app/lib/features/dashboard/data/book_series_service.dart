@@ -1,3 +1,4 @@
+import '../../../core/network/book_artwork.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -50,7 +51,9 @@ class LibrarySeries {
         name: json['name'] as String? ?? '',
         covers: (json['covers'] as List?)
                 ?.whereType<String>()
-                .where((url) => url.isNotEmpty)
+                .map((url) => verifiedBookArtwork(url,
+                    verified: json['artwork_verified'] == true))
+                .whereType<String>()
                 .toList() ??
             const [],
         titleCount: (json['title_count'] as num?)?.toInt() ?? 0,
@@ -63,7 +66,8 @@ class LibrarySeries {
     if (titleCount <= 0) return '';
     final books = titleCount == 1 ? 'book' : 'books';
     if (availableCount <= 0) return '$titleCount $books';
-    if (availableCount >= titleCount) return '$titleCount $books · all available';
+    if (availableCount >= titleCount)
+      return '$titleCount $books · all available';
     return '$availableCount of $titleCount $books available';
   }
 }

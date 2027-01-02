@@ -2,9 +2,7 @@ package request
 
 import (
 	"encoding/json"
-	"net/url"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -29,12 +27,13 @@ const recentBooksFanOut = 4
 
 // RecentBook is one library record that recently gained a file.
 type RecentBook struct {
-	BookID        int       `json:"book_id"`
-	ForeignBookID string    `json:"foreign_book_id"`
-	Title         string    `json:"title"`
-	Format        string    `json:"format"`
-	Cover         string    `json:"cover"`
-	ImportedAt    time.Time `json:"imported_at"`
+	BookID          int       `json:"book_id"`
+	ForeignBookID   string    `json:"foreign_book_id"`
+	Title           string    `json:"title"`
+	Format          string    `json:"format"`
+	Cover           string    `json:"cover"`
+	ArtworkVerified bool      `json:"artwork_verified"`
+	ImportedAt      time.Time `json:"imported_at"`
 }
 
 // BookRecentDigest is the newest-first list of book records that gained a file.
@@ -63,7 +62,7 @@ func (s *Service) GetRecentBooksForInstance(userID int64, requestedInstanceID st
 	if s.libraryCache != nil {
 		if data, ok := s.libraryCache.Get(cacheKey); ok {
 			var digest BookRecentDigest
-			if err := json.Unmarshal(data, &digest); err == nil {
+			if err := json.Unmarshal(data, &digest); err == nil && recentArtworkValid(digest.Items, client.ArtworkPolicy()) {
 				return &BookRecentDigest{Items: takeRecentBooks(digest.Items, limit)}, nil
 			}
 		}
@@ -80,7 +79,7 @@ func (s *Service) GetRecentBooksForInstance(userID int64, requestedInstanceID st
 		return nil, err
 	}
 
-	items := buildRecentBooks(books, filesByBook, recentBooksMaxItems)
+	items := buildRecentBooks(books, filesByBook, recentBooksMaxItems, client.ArtworkPolicy())
 	if s.libraryCache != nil {
 		if data, err := json.Marshal(BookRecentDigest{Items: items}); err == nil {
 			s.libraryCache.Set(cacheKey, data, bookRecentCacheTTL)
@@ -174,7 +173,7 @@ func recentBookFiles(client *chaptarr.Client, books []chaptarr.Book) (map[int][]
 // Grouping is the same groupKey the ownership digest uses, so a record with no
 // foreignBookId can never merge into another title — and two records that do
 // share one are, by the library's own identity rule, the same book.
-func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.BookFile, limit int) []RecentBook {
+func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.BookFile, limit int, policy chaptarr.ArtworkPolicy) []RecentBook {
 	type group struct {
 		item    RecentBook
 		formats map[string]struct{}
@@ -207,7 +206,7 @@ func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.Book
 		key := groupKey(book)
 		g, ok := groups[key]
 		if !ok {
-			g = &group{formats: make(map[string]struct{}, 2)}
+			g = &group{item: RecentBook{ArtworkVerified: true}, formats: make(map[string]struct{}, 2)}
 			groups[key] = g
 			order = append(order, key)
 		}
@@ -241,7 +240,7 @@ func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.Book
 		// arrival's own path never becomes correct on a later refresh, so this
 		// was permanent). Ties break on the lower record id to stay stable
 		// across fetches.
-		if cover := clientReachableCover(book); cover != "" {
+		if cover := clientReachableCover(book, policy); cover != "" {
 			better := g.item.Cover == "" ||
 				newest.Before(g.coverFrom) ||
 				(newest.Equal(g.coverFrom) && book.ID < g.coverID)
@@ -283,25 +282,18 @@ func buildRecentBooks(books []chaptarr.Book, filesByBook map[int][]chaptarr.Book
 }
 
 // clientReachableCover returns a cover the app can actually load.
-func clientReachableCover(book chaptarr.Book) string {
-	return clientReachableImage(book.Images, "cover")
+func clientReachableCover(book chaptarr.Book, policy chaptarr.ArtworkPolicy) string {
+	return clientReachableImage(book.Images, "cover", policy)
 }
 
-// clientReachableImage picks one image from an arr record that a client is
-// allowed to dereference.
-//
-// Clients must never dereference an arr-origin URL, so only the relative
-// /MediaCover path (which the app resolves through the authenticated instance
-// proxy) is passed through. An absolute arr-origin URL falls back to the
-// metadata provider's CDN copy, and anything else yields "" so the app draws
-// its placeholder instead of a broken image. The preferred cover type wins when
-// the record carries it; otherwise the first usable image does.
-func clientReachableImage(images []chaptarr.Image, preferred string) string {
+// Preserve local instance-proxy art, then use the independent provider copy.
+// A rejected preferred entry does not hide the next usable image.
+func clientReachableImage(images []chaptarr.Image, preferred string, policy chaptarr.ArtworkPolicy) string {
 	usable := func(img chaptarr.Image) string {
-		if local := clientSafeLocalBookCover(img.URL); local != "" {
+		if local := policy.Local(img.URL); local != "" {
 			return local
 		}
-		return clientSafeProviderBookCover(img.RemoteURL)
+		return policy.Provider(img.RemoteURL)
 	}
 	for _, img := range images {
 		if img.CoverType == preferred {
@@ -318,65 +310,25 @@ func clientReachableImage(images []chaptarr.Image, preferred string) string {
 	return ""
 }
 
-// bookArtworkURL parses a candidate without carrying credential-like query
-// keys (including attached library API keys) into client-facing artwork.
-func bookArtworkURL(raw string) (string, *url.URL) {
-	value := strings.TrimSpace(raw)
-	parsed, err := url.Parse(value)
-	if err != nil || value == "" || parsed.User != nil ||
-		strings.Contains(value, "#") || strings.Contains(parsed.Path, "\\") {
-		return "", nil
+// A cache generated under old code or before an instance's origin changed
+// must not certify an invalid URL. Rebuild it only if this check fails.
+func verifiedArtwork(policy chaptarr.ArtworkPolicy, verified bool, values ...string) bool {
+	if !verified {
+		return false
 	}
-	query, err := url.ParseQuery(parsed.RawQuery)
-	if err != nil {
-		return "", nil
-	}
-	for key := range query {
-		key = strings.ToLower(key)
-		for _, credential := range []string{"key", "token", "secret", "password", "auth", "credential", "signature"} {
-			if strings.Contains(key, credential) {
-				return "", nil
-			}
+	for _, value := range values {
+		if value != "" && policy.ClientURL(value) != value {
+			return false
 		}
 	}
-	return value, parsed
+	return true
 }
 
-func clientSafeLocalBookCover(raw string) string {
-	value, parsed := bookArtworkURL(raw)
-	if parsed == nil || parsed.Host != "" || parsed.Scheme != "" ||
-		!strings.HasPrefix(value, "/MediaCover/") {
-		return ""
-	}
-	for _, segment := range strings.Split(parsed.Path, "/") {
-		if segment == "." || segment == ".." {
-			return ""
+func recentArtworkValid(items []RecentBook, policy chaptarr.ArtworkPolicy) bool {
+	for _, item := range items {
+		if !verifiedArtwork(policy, item.ArtworkVerified, item.Cover) {
+			return false
 		}
 	}
-	return value
-}
-
-func clientSafeProviderBookCover(raw string) string {
-	value, parsed := bookArtworkURL(raw)
-	if parsed == nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Hostname() == "" {
-		return ""
-	}
-	if port := parsed.Port(); port != "" && (parsed.Scheme == "https" && port != "443" || parsed.Scheme == "http" && port != "80") {
-		return ""
-	}
-	// A publicly named reverse proxy can still be a library origin. A
-	// MediaCover or MediaCoverProxy URL is not public provider artwork.
-	for _, segment := range strings.Split(parsed.Path, "/") {
-		if strings.EqualFold(segment, "MediaCover") || strings.EqualFold(segment, "MediaCoverProxy") {
-			return ""
-		}
-	}
-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	if !strings.Contains(host, ".") || strings.Trim(host, "0123456789.") == "" ||
-		strings.Contains(host, ":") || strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") ||
-		strings.HasSuffix(host, ".lan") || strings.HasSuffix(host, ".home") {
-		return ""
-	}
-	return value
+	return true
 }

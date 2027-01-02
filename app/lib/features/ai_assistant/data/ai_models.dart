@@ -1,3 +1,4 @@
+import '../../../core/network/book_artwork.dart';
 import '../../config_changes/data/config_change_models.dart';
 
 /// A single message in the AI chat conversation.
@@ -143,7 +144,10 @@ class MediaResultItem {
         overview: json['overview'] as String?,
         mediaType: json['media_type'] as String?,
         foreignId: json['foreign_id'] as String?,
-        posterUrl: json['poster_url'] as String?,
+        posterUrl: json['media_type'] == 'book' && json['catalog_ref'] == null
+            ? verifiedBookProviderCover(json['poster_url'] as String?,
+                verified: json['poster_url_verified'] == true)
+            : json['poster_url'] as String?,
         catalogProvider: (json['catalog_ref'] as Map?)?['provider'] as String?,
         catalogId: (json['catalog_ref'] as Map?)?['id'] as String?,
         instanceId: json['instance_id'] as String?,

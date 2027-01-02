@@ -1,3 +1,4 @@
+import '../../../core/network/book_artwork.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -62,7 +63,9 @@ class LibraryAuthor {
   factory LibraryAuthor.fromJson(Map<String, dynamic> json) => LibraryAuthor(
         foreignAuthorId: json['foreign_author_id'] as String? ?? '',
         name: json['name'] as String? ?? '',
-        image: json['image'] as String? ?? '',
+        image: verifiedBookArtwork(json['image'] as String?,
+                verified: json['artwork_verified'] == true) ??
+            '',
         titleCount: (json['title_count'] as num?)?.toInt() ?? 0,
         availableCount: (json['available_count'] as num?)?.toInt() ?? 0,
         added: DateTime.tryParse(json['added'] as String? ?? ''),
@@ -75,7 +78,8 @@ class LibraryAuthor {
     if (titleCount <= 0) return '';
     final books = titleCount == 1 ? 'book' : 'books';
     if (availableCount <= 0) return '$titleCount $books';
-    if (availableCount >= titleCount) return '$titleCount $books · all available';
+    if (availableCount >= titleCount)
+      return '$titleCount $books · all available';
     return '$availableCount of $titleCount $books available';
   }
 }
