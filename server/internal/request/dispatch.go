@@ -32,6 +32,8 @@ type DeliveryState struct {
 
 const dispatchLease = 5 * time.Minute
 
+var errBookQuotaCostChanged = errors.New("request allowance cost changed; preview the selected formats again")
+
 func (s *Service) deliveryInstance(userID int64, mediaType, requested string) (string, error) {
 	if mediaType == "movie" {
 		client, id, err := s.resolveRadarr(userID, requested)
@@ -125,10 +127,17 @@ func (s *Service) createCatalogRequest(userID int64, req *CreateRequest, eff eff
 			req.quotaKey = "narration:" + foreignID + ":" + req.narration.ForeignEdition
 		}
 	}
-	if (req.previewOnly || req.BookFirstSearch || req.BookQuotaMax != nil) && req.narration == nil {
+	var priorClaims bool
+	if req.MediaType == "book" {
+		_ = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_dispatch d JOIN request_log r ON r.id=d.request_id WHERE r.instance_id=? AND r.media_type='book' AND d.book_search_phase!='')`, instanceID).Scan(&priorClaims)
+	}
+	if (req.previewOnly || req.BookFirstSearch || req.BookQuotaMax != nil || priorClaims) && req.narration == nil {
 		s.prepareCatalogQuota(userID, req, instanceID, foreignID, provider, sourceID)
 	}
 	lockKey := instanceID + "\x00" + provider + ":" + sourceID + ":" + foreignID
+	if req.MediaType == "book" {
+		lockKey = instanceID + "\x00book-intake"
+	}
 	if req.MediaType == "music" {
 		lockKey = instanceID + "\x00music-intake"
 	}
@@ -176,11 +185,11 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 	covered := map[string]int64{}
 	legacy := map[int64]struct{ format, park string }{}
 	query := `SELECT r.id,COALESCE(r.book_format,'both'),COALESCE(r.park_reason,''),EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id) FROM request_log r
- WHERE r.media_type=? AND COALESCE(r.instance_id,'')=? AND (?!='' OR COALESCE(r.foreign_id,'')=? OR EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id AND d.canonical_foreign_id=?))
+ WHERE r.media_type=? AND COALESCE(r.instance_id,'')=? AND (?!='' OR COALESCE(r.foreign_id,'')=? OR EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id AND d.canonical_foreign_id=?) OR EXISTS(SELECT 1 FROM json_each(?) WHERE value=r.foreign_id))
  AND COALESCE(r.catalog_provider,'')=? AND COALESCE(r.catalog_id,'')=? AND r.status='pending'
  AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)
  AND (r.media_type='book' OR r.user_id=?) ORDER BY r.id`
-	args := []any{req.MediaType, instanceID, provider, foreignID, foreignID, provider, sourceID, userID}
+	args := []any{req.MediaType, instanceID, provider, foreignID, foreignID, req.quotaAliases, provider, sourceID, userID}
 	if req.narration != nil {
 		var granted bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM user_instance_grants WHERE user_id=? AND instance_id=?)`, userID, instanceID).Scan(&granted); err != nil {
@@ -268,6 +277,21 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 		}
 		id := covered[f]
 		free := req.quotaFree[f] != ""
+		if req.MediaType == "book" {
+			var alreadyClaimed bool
+			if e := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_dispatch d JOIN request_log r ON r.id=d.request_id WHERE r.instance_id=? AND r.media_type='book' AND d.format=? AND d.book_search_phase!='' AND (r.foreign_id=? OR d.canonical_foreign_id=?))`, instanceID, f, foreignID, foreignID).Scan(&alreadyClaimed); e != nil {
+				return nil, false, e
+			}
+			if alreadyClaimed {
+				free = true
+				delete(req.quotaFirst, f)
+				// Preserve a saved interest without scheduling ambiguous work.
+				if req.quotaFree == nil {
+					req.quotaFree = map[string]string{}
+				}
+				req.quotaFree[f] = StatusRequested
+			}
+		}
 		if id != 0 {
 			// A known alias follows the accepted acquisition identity.
 			var priorKey string
@@ -296,7 +320,7 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 				// interest, not consent. Once a reader explicitly opts in,
 				// refund the former reservation without losing subscriptions.
 				if !reserved && !req.previewOnly {
-					if _, e := tx.Exec(`UPDATE request_quota_charges SET refunded_at=?,refund_reason='monitored_interest' WHERE id IN (SELECT charge_id FROM request_quota_items WHERE request_id=? AND book_format=? AND work!='book_first_search' AND delivery_started_at=0) AND refunded_at IS NULL AND NOT EXISTS(SELECT 1 FROM request_quota_items i WHERE i.charge_id=request_quota_charges.id AND i.delivery_started_at>0)`, s.Quotas.Now().UTC().UnixNano(), id, f); e != nil {
+					if _, e := tx.Exec(`UPDATE request_quota_charges SET refunded_at=?,refund_reason='monitored_interest' WHERE id IN (SELECT charge_id FROM request_quota_items WHERE request_id=? AND book_format=? AND work!='book_first_search' AND delivery_started_at=0 AND user_id!=?) AND refunded_at IS NULL AND NOT EXISTS(SELECT 1 FROM request_quota_items i WHERE i.charge_id=request_quota_charges.id AND i.delivery_started_at>0)`, s.Quotas.Now().UTC().UnixNano(), id, f, userID); e != nil {
 						return nil, false, e
 					}
 					if _, e := tx.Exec(`UPDATE request_quota_items SET charge_id=NULL WHERE request_id=? AND book_format=? AND work!='book_first_search' AND delivery_started_at=0 AND charge_id IN (SELECT id FROM request_quota_charges WHERE refunded_at IS NOT NULL)`, id, f); e != nil {
@@ -321,7 +345,7 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 	if req.MediaType == "book" && req.BookQuotaMax != nil {
 		for _, a := range preview.Allowances {
 			if a.MediaType == "book" && a.RequestedUnits > req.BookQuotaMax[a.BookFormat] {
-				return nil, false, fmt.Errorf("request allowance cost changed; preview the selected formats again")
+				return nil, false, errBookQuotaCostChanged
 			}
 		}
 	}

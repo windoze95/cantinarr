@@ -74,7 +74,7 @@ func (s *Service) reconcileBookApprovals(ctx context.Context) {
 				continue
 			}
 			var consent bool
-			if e := s.db.QueryRow(`SELECT book_first_search FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&consent); e != nil {
+			if e := s.db.QueryRow(`SELECT book_first_search OR code='book_search_resume' FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&consent); e != nil {
 				delete(live, format)
 				continue
 			}

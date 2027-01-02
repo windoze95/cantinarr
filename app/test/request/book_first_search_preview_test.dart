@@ -13,7 +13,10 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _Books implements HttpClientAdapter {
   final bool monitored;
-  final bool free;
+  bool free;
+  bool pendingOther = false;
+  bool priceBoth = false;
+  int ebookCost = 0;
   final bool refused;
   _Books({this.monitored = false, this.free = false, this.refused = false});
   final previews = <Map<String, dynamic>>[];
@@ -31,9 +34,16 @@ class _Books implements HttpClientAdapter {
           {
             'media_type': 'book',
             'book_format': 'ebook',
-            if (!free) 'requested_units': 1
+            if (priceBoth)
+              'requested_units': ebookCost
+            else if (!free)
+              'requested_units': 1
           },
-          {'media_type': 'book', 'book_format': 'audiobook'},
+          {
+            'media_type': 'book',
+            'book_format': 'audiobook',
+            if (priceBoth) 'requested_units': 1
+          },
         ],
       };
     } else if (options.path == '/api/requests' && options.method == 'POST') {
@@ -45,12 +55,21 @@ class _Books implements HttpClientAdapter {
       };
     } else {
       data = {
+        'success': true,
         'status': monitored ? 'requested' : 'unavailable',
         'book_formats': {
           'ebook': monitored ? 'requested' : 'unavailable',
           'audiobook': 'unavailable',
         },
-        'delivery': [],
+        'delivery': [
+          if (pendingOther && options.queryParameters['instance_id'] == 'other')
+            {
+              'request_id': 30,
+              'format': 'ebook',
+              'state': 'attention',
+              'code': 'book_search_uncertain'
+            }
+        ],
       };
     }
     return ResponseBody.fromString(jsonEncode(data), 200, headers: {
@@ -147,7 +166,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Request').last);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds:500));
+    await tester.pump(const Duration(milliseconds: 500));
     expect(adapter.previews.single['instance_id'], 'other');
     expect(adapter.submissions, isEmpty);
     await tester.tap(find.descendant(
@@ -169,11 +188,51 @@ void main() {
     await mount(tester, adapter);
     await tester.tap(find.byKey(const ValueKey('book-first-search:ebook')));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds:500));
+    await tester.pump(const Duration(milliseconds: 500));
     await tester.tap(find.descendant(
         of: find.byType(AlertDialog), matching: find.text('Request')));
     await tester.pumpAndSettle();
     expect(find.text('The library refused this request.'), findsOneWidget);
     expect(find.text('eBook requested.'), findsNothing);
+  });
+  testWidgets('legacy mixed quote must be refreshed and refuse higher cost',
+      (tester) async {
+    final adapter = _Books(monitored: true)..priceBoth = true;
+    await mount(tester, adapter, supported: false);
+    await tester.tap(find.byKey(const ValueKey('book-request-both')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(adapter.previews.single['book_format'], 'both');
+    expect(find.textContaining('eBook: 0'), findsOneWidget);
+    adapter.ebookCost = 1;
+    await tester.tap(find.descendant(
+        of: find.byType(AlertDialog), matching: find.text('Request')));
+    await tester.pumpAndSettle();
+    expect(adapter.previews, hasLength(2));
+    expect(adapter.submissions, isEmpty);
+  });
+  testWidgets('monitored format offers free Request independently of Search',
+      (tester) async {
+    final adapter = _Books(monitored: true, free: true);
+    await mount(tester, adapter);
+    expect(
+        find.byKey(const ValueKey('book-first-search:ebook')), findsOneWidget);
+    final row = find.byKey(const ValueKey('book-format-row:ebook'));
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(adapter.submissions.single['book_format'], 'ebook');
+    expect(
+        adapter.submissions.single.containsKey('book_first_search'), isFalse);
+  });
+  testWidgets('selected other library with uncertain format does not search',
+      (tester) async {
+    final adapter = _Books(monitored: true)..pendingOther = true;
+    await mount(tester, adapter, choose: true);
+    await tester.tap(find.byKey(const ValueKey('book-first-search:ebook')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Request').last);
+    await tester.pumpAndSettle();
+    expect(adapter.submissions, isEmpty);
+    expect(adapter.previews, isEmpty);
   });
 }

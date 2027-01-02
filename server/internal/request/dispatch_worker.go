@@ -204,7 +204,7 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 		r.beforeMutation = func() error {
 			return s.startDeliveryChecked(ctx, id, format, token, func(tx *sql.Tx) error { return s.checkBookDispatchPolicy(tx, id, format) })
 		}
-		if err := s.db.QueryRow(`SELECT book_first_search FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&r.bookFirstSearch); err != nil {
+		if err := s.db.QueryRow(`SELECT book_first_search OR code='book_search_resume' FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&r.bookFirstSearch); err != nil {
 			s.finishDelivery(id, format, token, "attention", "request_unavailable", err)
 			return
 		}

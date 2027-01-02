@@ -695,3 +695,244 @@ func TestSharedMonitoredSearchConsentWithdrawal(t *testing.T) {
 		})
 	}
 }
+
+func TestSameReaderLegacyReservationUpgradePreservesPreviewCost(t *testing.T) {
+	var commands atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/book":
+			fmt.Fprint(w, `[{"id":71,"title":"Fixture","foreignBookId":"fixture","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0},"lastSearchTime":null},{"id":72,"title":"Fixture","foreignBookId":"fixture","mediaType":"audiobook","monitored":false,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`)
+		case "/api/v1/queue":
+			fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+		case "/api/v1/book/monitor":
+			fmt.Fprint(w, `{}`)
+		case "/api/v1/command":
+			commands.Add(1)
+			var body struct{ BookIDs []int }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			fmt.Fprintf(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[%d]}}`, body.BookIDs[0])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	svc, uid := newChaptarrBookTestService(t, srv.URL)
+	out, err := svc.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", ForeignID: "fixture", Title: "Fixture", BookFormat: "both"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &CreateRequest{MediaType: "book", ForeignID: "fixture", Title: "Fixture", BookFormat: "ebook", BookFirstSearch: true}
+	preview, err := svc.PreviewRequest(uid, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range preview.Allowances {
+		if a.BookFormat == "ebook" && a.RequestedUnits != 0 {
+			t.Fatalf("preview=%+v", a)
+		}
+	}
+	req.BookQuotaMax = map[string]int{"ebook": 0}
+	again, err := svc.CreateMediaRequest(uid, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.RequestID != out.RequestID {
+		t.Fatalf("duplicate request %d != %d", again.RequestID, out.RequestID)
+	}
+	svc.SweepDispatch(context.Background())
+	if commands.Load() != 2 || quotaUsed(t, svc, uid, "book", "ebook") != 1 {
+		t.Fatalf("commands=%d ebook usage=%d", commands.Load(), quotaUsed(t, svc, uid, "book", "ebook"))
+	}
+}
+
+func TestSharedConsentApprovalAfterQueueReadRecovers(t *testing.T) {
+	var svc *Service
+	var b int64
+	var queues, commands atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/book":
+			fmt.Fprint(w, `[{"id":71,"title":"Fixture","foreignBookId":"fixture","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`)
+		case "/api/v1/queue":
+			if queues.Add(1) == 2 {
+				if _, e := svc.db.Exec(`INSERT INTO user_request_settings(user_id,require_approval) VALUES(?,1)`, b); e != nil {
+					t.Error(e)
+				}
+			}
+			fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+		case "/api/v1/command":
+			commands.Add(1)
+			fmt.Fprint(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	var a int64
+	svc, a = newChaptarrBookTestService(t, srv.URL)
+	out, err := svc.CreateMediaRequest(a, &CreateRequest{MediaType: "book", ForeignID: "fixture", Title: "Fixture", BookFormat: "ebook"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = addDeliverySubscriber(t, svc, out.InstanceID)
+	second, err := svc.CreateMediaRequest(b, &CreateRequest{MediaType: "book", ForeignID: "fixture", Title: "Fixture", BookFormat: "ebook", BookFirstSearch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepDispatch(context.Background())
+	if commands.Load() != 0 {
+		t.Fatal("search before approval")
+	}
+	admin := createTestAdmin(t, svc)
+	if _, err = svc.DeliveryAction(context.Background(), admin, second.RequestID, "retry", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.ApproveRequest(admin, second.RequestID, nil); err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepDispatch(context.Background())
+	if commands.Load() != 1 {
+		t.Fatalf("expected one search after approval, got %d", commands.Load())
+	}
+}
+
+func TestLostSearchClaimDoesNotReserveLegacyBothAfterCancelRestart(t *testing.T) {
+	var commands []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/book":
+			fmt.Fprint(w, `[{"id":71,"title":"Fixture","foreignBookId":"hc:100","goodreadsWorkId":"200","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0},"lastSearchTime":null},{"id":72,"title":"Fixture","foreignBookId":"hc:100","goodreadsWorkId":"200","mediaType":"audiobook","monitored":false,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`)
+		case "/api/v1/book/lookup":
+			fmt.Fprint(w, `[{"title":"Fixture","foreignBookId":"gr:200","hardcoverBookId":"100","goodreadsWorkId":"200","author":{"authorName":"A","foreignAuthorId":"a"},"editions":[]}]`)
+		case "/api/v1/queue":
+			fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+		case "/api/v1/book/monitor":
+			fmt.Fprint(w, `{}`)
+		case "/api/v1/command":
+			var body struct{ BookIDs []int }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			commands = append(commands, body.BookIDs...)
+			if body.BookIDs[0] == 71 {
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			fmt.Fprintf(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[%d]}}`, body.BookIDs[0])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	svc, a := newChaptarrBookTestService(t, srv.URL)
+	out, err := svc.createAndDispatchForTest(a, &CreateRequest{MediaType: "book", ForeignID: "hc:100", Title: "Fixture", BookFormat: "ebook", BookFirstSearch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.DeliveryAction(context.Background(), a, out.RequestID, "cancel", ""); err != nil {
+		t.Fatal(err)
+	}
+	svc = NewService(svc.db, svc.registry, nil, nil)
+	b := addDeliverySubscriber(t, svc, out.InstanceID)
+	_, err = svc.CreateMediaRequest(b, &CreateRequest{MediaType: "book", ForeignID: "gr:200", Title: "Fixture", BookFormat: "both"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepDispatch(context.Background())
+	if len(commands) != 2 || commands[0] != 71 || commands[1] != 72 || quotaUsed(t, svc, b, "book", "ebook") != 0 || quotaUsed(t, svc, b, "book", "audiobook") != 1 {
+		t.Fatalf("commands=%v usage ebook=%d audio=%d", commands, quotaUsed(t, svc, b, "book", "ebook"), quotaUsed(t, svc, b, "book", "audiobook"))
+	}
+}
+
+func TestApprovalRequiredDuringMonitorRetainsUnstartedSearch(t *testing.T) {
+	var svc *Service
+	var uid int64
+	var monitored bool
+	var commands atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/book":
+			fmt.Fprintf(w, `[{"id":71,"title":"Fixture","foreignBookId":"fixture","mediaType":"ebook","monitored":%t,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`, monitored)
+		case "/api/v1/book/monitor":
+			monitored = true
+			if _, e := svc.db.Exec(`INSERT INTO user_request_settings(user_id,require_approval) VALUES(?,1)`, uid); e != nil {
+				t.Error(e)
+			}
+			fmt.Fprint(w, `{}`)
+		case "/api/v1/queue":
+			fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+		case "/api/v1/command":
+			commands.Add(1)
+			fmt.Fprint(w, `{"id":42,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	svc, uid = newChaptarrBookTestService(t, srv.URL)
+	out, err := svc.createAndDispatchForTest(uid, &CreateRequest{MediaType: "book", ForeignID: "fixture", Title: "Fixture", BookFormat: "ebook"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !monitored || commands.Load() != 0 {
+		t.Fatalf("monitored=%v commands=%d", monitored, commands.Load())
+	}
+	admin := createTestAdmin(t, svc)
+	if _, err = svc.DeliveryAction(context.Background(), admin, out.RequestID, "retry", ""); err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepDispatch(context.Background())
+	if _, err = svc.ApproveRequest(admin, out.RequestID, nil); err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepDispatch(context.Background())
+	if commands.Load() != 1 {
+		t.Fatalf("expected exact resume, count=%d", commands.Load())
+	}
+}
+
+func TestLinkedExplicitSearchSharesReservationBeforeLostCommand(t *testing.T) {
+	var commands atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/book":
+			fmt.Fprint(w, `[{"id":71,"title":"Fixture","foreignBookId":"hc:100","goodreadsWorkId":"200","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`)
+		case "/api/v1/book/lookup":
+			fmt.Fprint(w, `[{"title":"Fixture","foreignBookId":"gr:200","hardcoverBookId":"100","goodreadsWorkId":"200","editions":[]}]`)
+		case "/api/v1/queue":
+			fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+		case "/api/v1/command":
+			commands.Add(1)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	for _, order := range [][]string{{"hc:100", "gr:200"}, {"gr:200", "hc:100"}} {
+		commands.Store(0)
+		svc, a := newChaptarrBookTestService(t, srv.URL)
+		req := func(id string) *CreateRequest {
+			return &CreateRequest{MediaType: "book", ForeignID: id, Title: "Fixture", BookFormat: "ebook", BookFirstSearch: true}
+		}
+		first, err := svc.CreateMediaRequest(a, req(order[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := addDeliverySubscriber(t, svc, first.InstanceID)
+		second, err := svc.CreateMediaRequest(b, req(order[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first.RequestID != second.RequestID {
+			t.Fatalf("duplicate pending acquisition %s:first=%d second=%d", order[0], first.RequestID, second.RequestID)
+		}
+		svc.SweepDispatch(context.Background())
+		if commands.Load() != 1 || quotaUsed(t, svc, a, "book", "ebook") != 1 || quotaUsed(t, svc, b, "book", "ebook") != 0 {
+			t.Fatalf("order=%v commands=%d first=%d second=%d", order, commands.Load(), quotaUsed(t, svc, a, "book", "ebook"), quotaUsed(t, svc, b, "book", "ebook"))
+		}
+	}
+}

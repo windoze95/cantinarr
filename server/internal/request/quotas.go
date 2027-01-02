@@ -179,6 +179,7 @@ func (s *Service) prepareCatalogQuota(userID int64, req *CreateRequest, instance
 	req.quotaKey = catalogQuotaKey(req.MediaType, foreignID, provider, sourceID)
 	req.quotaFree = map[string]string{}
 	req.quotaFirst = map[string]bool{}
+	req.quotaAliases = "[]"
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	if req.MediaType == "book" {
@@ -221,6 +222,27 @@ func (s *Service) prepareCatalogQuota(userID int64, req *CreateRequest, instance
 			}
 		}
 		req.quotaKey = canonical
+		// Resolve pending native IDs against this same fresh identity map.
+		// A persisted quota key is not alias proof after library re-keying.
+		aliasIDs := []string{canonical}
+		idx := chaptarr.IndexBookIdentities(books)
+		rows, queryErr := s.db.Query(`SELECT DISTINCT foreign_id FROM request_log WHERE instance_id=? AND media_type='book' AND status='pending' AND foreign_id IS NOT NULL`, instanceID)
+		if queryErr == nil {
+			for rows.Next() {
+				var candidate string
+				if rows.Scan(&candidate) != nil || candidate == canonical {
+					continue
+				}
+				resolved, resolveErr := idx.Resolve(candidate, nil)
+				if resolveErr == nil && resolved == canonical {
+					aliasIDs = append(aliasIDs, candidate)
+				}
+			}
+			rows.Close()
+		}
+		if body, e := json.Marshal(aliasIDs); e == nil {
+			req.quotaAliases = string(body)
+		}
 		for _, f := range expandBookFormat(normalizeBookFormat(req.BookFormat)) {
 			for _, book := range records[f] {
 				phase, err := s.priorBookSearch(0, instanceID, canonical, f, book.ID)
@@ -232,7 +254,7 @@ func (s *Service) prepareCatalogQuota(userID int64, req *CreateRequest, instance
 					req.quotaFree[f] = StatusAvailable
 					break
 				}
-				if book.Monitored && phase == "claimed" {
+				if phase == "claimed" || phase == "accepted" {
 					req.quotaFree[f] = StatusRequested
 					break
 				}

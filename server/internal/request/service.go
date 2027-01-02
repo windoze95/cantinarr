@@ -582,6 +582,7 @@ type CreateRequest struct {
 	quotaFree      map[string]string
 	quotaFirst     map[string]bool
 	quotaKey       string
+	quotaAliases   string // server-verified current aliases for pending intake
 	previewOnly    bool
 	quotaPreview   *requestquota.Preview
 	authority      string
@@ -1205,7 +1206,7 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 	if req.RequestMode != "" && req.MediaType != "movie" && req.MediaType != "tv" {
 		return nil, errors.New("request_mode applies only to movies and TV")
 	}
-	req.quotaFree, req.quotaKey, req.quotaPreview = nil, "", nil
+	req.quotaFree, req.quotaKey, req.quotaPreview, req.quotaAliases = nil, "", nil, "[]"
 	var authErr error
 	req.authority, authErr = requestAuthority(s.db, userID)
 	if authErr != nil {

@@ -348,6 +348,7 @@ class _CatalogRequestPanelState extends ConsumerState<CatalogRequestPanel> {
                 d['request_id'] == id &&
                 d['can_manage'] != false &&
                 d['code'] != 'catalog_retired' &&
+                d['code'] != 'book_search_uncertain' &&
                 {'attention', 'retry'}.contains(d['state'])))
               TextButton(
                   onPressed: _busy

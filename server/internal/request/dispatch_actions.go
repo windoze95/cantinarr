@@ -418,7 +418,7 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 	}
 
 	if r.mediaType == "book" {
-		if _, err = tx.Exec(`UPDATE request_dispatch SET state='approval',code='',message='',next_attempt_at=0 WHERE request_id=? AND (?='' OR format=?) AND state='attention' AND code='book_search_policy' AND book_search_phase='' AND EXISTS(SELECT 1 FROM request_log r JOIN users u ON u.id=r.user_id WHERE r.id=request_dispatch.request_id AND r.approved_by IS NULL AND u.role!='admin' AND COALESCE((SELECT require_approval FROM user_request_settings WHERE user_id=u.id),(SELECT json_extract(value,'$.require_approval') FROM settings WHERE key='request_settings'),0))`, id, format, format); err != nil {
+		if _, err = tx.Exec(`UPDATE request_dispatch SET state='approval',code=CASE WHEN delivery_started_at>0 THEN 'book_search_resume' ELSE '' END,message='',next_attempt_at=0 WHERE request_id=? AND (?='' OR format=?) AND state='attention' AND code='book_search_policy' AND book_search_phase='' AND EXISTS(SELECT 1 FROM request_log r JOIN users u ON u.id=r.user_id WHERE r.id=request_dispatch.request_id AND r.approved_by IS NULL AND (u.role!='admin' AND COALESCE((SELECT require_approval FROM user_request_settings WHERE user_id=u.id),(SELECT json_extract(value,'$.require_approval') FROM settings WHERE key='request_settings'),0) OR EXISTS(SELECT 1 FROM request_quota_items i JOIN users cu ON cu.id=i.user_id WHERE i.request_id=r.id AND i.book_format=request_dispatch.format AND i.work='book_first_search' AND i.released_at IS NULL AND cu.role!='admin' AND COALESCE((SELECT require_approval FROM user_request_settings WHERE user_id=cu.id),(SELECT json_extract(value,'$.require_approval') FROM settings WHERE key='request_settings'),0))))`, id, format, format); err != nil {
 			return nil, err
 		}
 		for _, f := range []string{BookFormatEbook, BookFormatAudiobook} {
@@ -430,7 +430,7 @@ func (s *Service) DeliveryAction(ctx context.Context, userID, id int64, action, 
 				continue
 			}
 			if s.checkBookDispatchPolicy(tx, id, f) == nil {
-				if _, err = tx.Exec(`UPDATE request_dispatch SET state='queued',code='',message='',next_attempt_at=0,attempts=0 WHERE request_id=? AND format=? AND state='attention' AND code='book_search_policy'`, id, f); err != nil {
+				if _, err = tx.Exec(`UPDATE request_dispatch SET state='queued',code=CASE WHEN delivery_started_at>0 THEN 'book_search_resume' ELSE '' END,message='',next_attempt_at=0,attempts=0 WHERE request_id=? AND format=? AND state='attention' AND code='book_search_policy'`, id, f); err != nil {
 					return nil, err
 				}
 			}
