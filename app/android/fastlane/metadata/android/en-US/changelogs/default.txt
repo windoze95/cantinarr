@@ -1,1 +1,1 @@
-With Cantinarr server 1.4.2, admins can remove users whose requests are settled. If unfinished work blocks removal, the app explains what to review before trying again. Request and issue history keep the user's name and mark it as deleted.
+On larger tablets, tap the Cantinarr logo to collapse the sidebar to icons and make more room for browsing. Tap it again to bring back the labels. The app remembers your choice.
