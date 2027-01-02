@@ -371,7 +371,120 @@ Future<void> _waitForRequest(
   expect(adapter.responses, contains(foreignId));
 }
 
+class _SameScreenAdapter implements HttpClientAdapter {
+  ResponseBody _jsonResponse(Map<String, dynamic> body) =>
+      ResponseBody.fromString(jsonEncode(body), 200, headers: {
+        'content-type': ['application/json']
+      });
+  _SameScreenAdapter(this.first);
+  final String first;
+  String get other => first == 'ebook' ? 'audiobook' : 'ebook';
+  int posts = 0;
+  bool denied = false;
+  bool failed = false;
+  List<Map<String, dynamic>> get delivery => [
+        if (posts > 0)
+          {
+            'request_id': 1,
+            'format': first,
+            'state': denied ? 'cancelled' : 'approval'
+          },
+        if (posts > 1) {'request_id': 2, 'format': other, 'state': 'approval'},
+      ];
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    if (options.method == 'POST') {
+      posts++;
+      return _jsonResponse({
+        'success': true,
+        'request_id': posts,
+        'status': 'pending',
+        'book_formats': {
+          for (final d in delivery) d['format'] as String: 'pending'
+        },
+        'delivery': delivery
+      });
+    }
+    if (options.path == '/api/requests/delivery-status') {
+      return _jsonResponse({'success': true, 'delivery': delivery});
+    }
+    if (failed) return ResponseBody.fromString('{}', 403);
+    return _jsonResponse({
+      'status': 'requested',
+      'book_formats': {'ebook': 'requested', 'audiobook': 'requested'},
+      'book_monitored_only': {
+        if (posts == 0 || denied) first: true,
+        if (posts < 2) other: true
+      }
+    });
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
 void main() {
+  for (final first in ['ebook', 'audiobook']) {
+    testWidgets(
+        'same-screen request both preserves original per-format ID: $first',
+        (tester) async {
+      final adapter = _SameScreenAdapter(first);
+      final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+        ..httpClientAdapter = adapter;
+      final service = RequestService(backendDio: dio);
+      var tick = 0;
+      Widget panel() => ProviderScope(
+          overrides: [requestQuotasSupportedProvider.overrideWithValue(false)],
+          child: MaterialApp(
+              home: Scaffold(
+                  body: BookFormatPanel(
+            foreignId: 'fb',
+            title: 'Fixture',
+            service: service,
+            refreshTick: tick,
+            ownership: const BookOwnership(
+                ebook: FormatOwnership(monitored: true),
+                audiobook: FormatOwnership(monitored: true)),
+          ))));
+      await tester.pumpWidget(panel());
+      await tester.pumpAndSettle();
+      await tester.tap(_row(first));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('book-request-both')));
+      await tester.pumpAndSettle();
+      expect(adapter.posts, 2);
+      expect(find.descendant(of: _row(first), matching: find.text('Pending Approval')), findsOneWidget);
+      expect(find.descendant(of: _row(adapter.other), matching: find.text('Pending Approval')), findsOneWidget);
+      expect(find.text('Cancel request (eBook)'), findsOneWidget);
+      expect(find.text('Cancel request (Audiobook)'), findsOneWidget);
+      adapter.denied = true;
+      tick++;
+      await tester.pumpWidget(panel());
+      await tester.pumpAndSettle();
+      expect(tester.widget<InkWell>(_row(first)).onTap, isNotNull);
+      expect(tester.widget<InkWell>(_row(adapter.other)).onTap, isNull);
+      adapter.failed = true;
+      tick++;
+      await tester.pumpWidget(panel());
+      await tester.pumpAndSettle();
+      expect(tester.widget<InkWell>(_row(first)).onTap, isNull);
+      expect(
+          tester
+              .widget<TextButton>(
+                  find.byKey(const ValueKey('book-request-both')))
+              .onPressed,
+          isNull);
+      adapter.failed = false;
+      tick++;
+      await tester.pumpWidget(panel());
+      await tester.pumpAndSettle();
+      expect(tester.widget<InkWell>(_row(first)).onTap, isNotNull);
+      expect(tester.widget<InkWell>(_row(adapter.other)).onTap, isNull);
+    });
+  }
+
+
   for (final first in ['ebook', 'audiobook']) {
     final other = first == 'ebook' ? 'audiobook' : 'ebook';
     for (final state in ['approval', 'cancelled']) {
@@ -411,7 +524,8 @@ void main() {
       });
     }
   }
-  testWidgets('rejoining an older shared request supersedes withdrawal history', (tester) async {
+  for (final denialId in [1, 3]) {
+  testWidgets('rejoining an older shared request supersedes withdrawal history, then denial $denialId', (tester) async {
     const monitored = {
       'status': 'requested',
       'book_formats': {'ebook': 'requested'},
@@ -447,13 +561,15 @@ void main() {
     expect(adapter.posts, 1);
     expect(tester.widget<InkWell>(_row('ebook')).onTap, isNull);
     adapter.delivery = [
-      {'request_id': 3, 'format': 'ebook', 'state': 'cancelled'}
+      {'request_id': denialId, 'format': 'ebook', 'state': 'cancelled'}
     ];
     tick++;
     await tester.pumpWidget(panel());
     await tester.pumpAndSettle();
     expect(tester.widget<InkWell>(_row('ebook')).onTap, isNotNull);
   });
+
+  }
 
   testWidgets('monitored-only ebook can register reader interest exactly once',
       (tester) async {
@@ -475,7 +591,7 @@ void main() {
     await tester.pumpWidget(_panel(RequestService(backendDio: dio),
       ownership: const BookOwnership(ebook: FormatOwnership(monitored: true))));
     await tester.pumpAndSettle();
-    expect(find.descendant(of: _row('ebook'), matching: find.text('Monitored')), findsOneWidget);
+    expect(find.descendant(of: _row('ebook'), matching: find.text('Monitored')), findsNothing);
     expect(find.descendant(of: _row('ebook'), matching: find.text('Request')), findsOneWidget);
     expect(tester.widget<InkWell>(_row('ebook')).onTap, isNotNull);
     await tester.tap(_row('ebook'));

@@ -131,6 +131,9 @@ func (s *Service) createCatalogRequest(userID int64, req *CreateRequest, eff eff
 	lockKey := instanceID + "\x00" + provider + ":" + sourceID + ":" + foreignID
 	if req.MediaType == "music" {
 		lockKey = instanceID + "\x00music-intake"
+	} else if req.MediaType == "book" {
+		// Verified aliases can share one pending unit, so serialize per library.
+		lockKey = instanceID + "\x00book-intake"
 	}
 	lock := s.bookLock(lockKey)
 	lock.Lock()
@@ -192,6 +195,14 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 		query = `SELECT r.id,r.book_format,COALESCE(r.park_reason,''),1 FROM request_log r JOIN request_narrations n ON n.request_id=r.id
  WHERE r.user_id=? AND r.instance_id=? AND r.foreign_id=? AND n.choice_key=? AND r.status='pending' ORDER BY r.id`
 		args = []any{userID, instanceID, foreignID, req.narration.Key}
+	}
+	if req.MediaType == "book" && req.narration == nil && provider == "" {
+		where, identityArgs, e := s.bookIdentityWhere(tx, instanceID, foreignID)
+		if e != nil {
+			return nil, false, e
+		}
+		query = `SELECT r.id,COALESCE(r.book_format,'both'),COALESCE(r.park_reason,''),EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id) FROM request_log r WHERE r.media_type='book' AND r.instance_id=? AND r.status='pending' AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id) AND ` + where + ` ORDER BY r.id`
+		args = append([]any{instanceID}, identityArgs...)
 	}
 	if req.MediaType == "music" {
 		where, identityArgs, e := musicIdentityWhere(tx, instanceID, foreignID, provider, sourceID)

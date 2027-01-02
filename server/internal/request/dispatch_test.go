@@ -418,3 +418,140 @@ func TestAdminCanInspectAndCancelDeliveryAfterInstanceRemoval(t *testing.T) {
 		t.Fatalf("admin could not cancel saved intent: %+v %v", cancelled, err)
 	}
 }
+
+func TestFollowupLinkedBookIDsSharePendingIntent(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
+			s, uid := newChaptarrBookTestService(t, "http://unused")
+			requireApproval(t, s)
+			quotaLimit(t, s, createTestAdmin(t, s), uid, "book", BookFormatEbook, 5)
+			var instanceID string
+			if err := s.db.QueryRow("SELECT id FROM service_instances").Scan(&instanceID); err != nil {
+				t.Fatal(err)
+			}
+			// Explicit durable link from an earlier verified delivery, not title matching.
+			old, err := s.insertRequest(&resolvedRequest{userID: uid, mediaType: "book", foreignID: "alias", instanceID: instanceID, bookFormat: BookFormatEbook}, "Fixture", StatusRequested)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = s.db.Exec("INSERT INTO request_dispatch(request_id,format,state,canonical_foreign_id) VALUES(?,'ebook','complete','canonical')", old); err != nil {
+				t.Fatal(err)
+			}
+			a, b := "alias", "canonical"
+			if reverse {
+				a, b = b, a
+			}
+			create := func(key string) *CreateResponse {
+				r, e := s.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", ForeignID: key, Title: "Fixture", BookFormat: BookFormatEbook, InstanceID: instanceID})
+				if e != nil {
+					t.Fatal(e)
+				}
+				return r
+			}
+			first, second := create(a), create(b)
+			if first.RequestID != second.RequestID || first.Status != StatusPending || second.Status != StatusPending {
+				t.Fatalf("duplicate pending linked IDs: %d %d", first.RequestID, second.RequestID)
+			}
+			if used := quotaUsed(t, s, uid, "book", BookFormatEbook); used != 1 {
+				t.Fatalf("linked requests reserved %d quota units", used)
+			}
+			var count int
+			if err = s.db.QueryRow("SELECT COUNT(*) FROM request_log WHERE instance_id=? AND status='pending'", instanceID).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("pending rows %d: %v", count, err)
+			}
+			if err = s.db.QueryRow("SELECT COUNT(*) FROM request_quota_items WHERE request_id=?", first.RequestID).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("quota items %d: %v", count, err)
+			}
+			response, err := s.DeliveryStatus(uid, "book", b, instanceID, nil, false)
+			if err != nil || len(response.Delivery) != 1 || response.Delivery[0].RequestID != first.RequestID {
+				t.Fatalf("alias status: %+v %v", response, err)
+			}
+			if _, err = s.db.Exec(`INSERT INTO service_instances(id,service_type,name,url,api_key) SELECT 'other-books',service_type,'Other library','http://unused-other',api_key FROM service_instances WHERE id=?`, instanceID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = s.db.Exec(`INSERT INTO user_instance_grants(user_id,instance_id) VALUES(?,'other-books')`, uid); err != nil {
+				t.Fatal(err)
+			}
+			otherA, err := s.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", ForeignID: a, Title: "Fixture", BookFormat: BookFormatEbook, InstanceID: "other-books"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherB, err := s.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", ForeignID: b, Title: "Fixture", BookFormat: BookFormatEbook, InstanceID: "other-books"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if otherA.RequestID == otherB.RequestID || otherA.RequestID == first.RequestID || otherB.RequestID == first.RequestID {
+				t.Fatal("another library borrowed alias link")
+			}
+
+		})
+	}
+}
+
+func TestFollowupOlderCompleteDoesNotHideNewCancellation(t *testing.T) {
+	srv := jsonServer(t, map[string]string{
+		"/api/v1/book":  `[{"id":2,"foreignBookId":"fixture","title":"Fixture","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0}}]`,
+		"/api/v1/queue": `{"records":[],"totalRecords":0}`,
+	})
+	s, uid := newChaptarrBookTestService(t, srv.URL)
+	var instanceID string
+	if err := s.db.QueryRow("SELECT id FROM service_instances").Scan(&instanceID); err != nil {
+		t.Fatal(err)
+	}
+	old, err := s.insertRequest(&resolvedRequest{userID: uid, mediaType: "book", foreignID: "fixture", instanceID: instanceID, bookFormat: BookFormatEbook}, "Fixture", StatusRequested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec("INSERT INTO request_dispatch(request_id,format,state,book_record_id) VALUES(?,'ebook','complete',1)", old); err != nil {
+		t.Fatal(err)
+	}
+	newID, err := s.insertRequest(&resolvedRequest{userID: uid, mediaType: "book", foreignID: "fixture", instanceID: instanceID, bookFormat: BookFormatEbook}, "Fixture", StatusDenied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec("INSERT INTO request_dispatch(request_id,format,state) VALUES(?,'ebook','cancelled')", newID); err != nil {
+		t.Fatal(err)
+	}
+	response, err := s.DeliveryStatus(uid, "book", "fixture", instanceID, nil, false)
+	if err != nil || len(response.Delivery) != 1 || response.Delivery[0].RequestID != newID || response.Delivery[0].State != "cancelled" {
+		t.Fatalf("old completion masks cancellation: %+v %v", response, err)
+	}
+	status, err := s.GetUserBookStatusForInstance(uid, "fixture", instanceID)
+	if err != nil || !status.BookMonitoredOnly["ebook"] {
+		t.Fatalf("old completion prevents another request: %+v %v", status, err)
+	}
+}
+
+func TestFollowupAmbiguousBookBindingsNotMerged(t *testing.T) {
+	s, uid := newChaptarrBookTestService(t, "http://unused")
+	var instanceID string
+	if err := s.db.QueryRow("SELECT id FROM service_instances").Scan(&instanceID); err != nil {
+		t.Fatal(err)
+	}
+	for _, canon := range []string{"canonical-a", "canonical-b"} {
+		old, err := s.insertRequest(&resolvedRequest{userID: uid, mediaType: "book", foreignID: "ambiguous", instanceID: instanceID, bookFormat: BookFormatEbook}, "Fixture", StatusRequested)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.db.Exec("INSERT INTO request_dispatch(request_id,format,state,canonical_foreign_id) VALUES(?,'ebook','complete',?)", old, canon); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", ForeignID: "ambiguous", Title: "Fixture", BookFormat: BookFormatEbook, InstanceID: instanceID}); err == nil {
+		t.Fatal("ambiguous alias accepted")
+	}
+	var first, second *CreateResponse
+	for _, pair := range []struct {
+		key  string
+		dest **CreateResponse
+	}{{"canonical-a", &first}, {"canonical-b", &second}} {
+		r, err := s.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", ForeignID: pair.key, Title: "Fixture", BookFormat: BookFormatEbook, InstanceID: instanceID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		*pair.dest = r
+	}
+	if first.RequestID == second.RequestID {
+		t.Fatal("independent canonical groups merged")
+	}
+}

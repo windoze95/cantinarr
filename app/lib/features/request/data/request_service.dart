@@ -300,10 +300,9 @@ class BookRequestStatusDetail {
         server == RequestStatus.partial) {
       return server == RequestStatus.partial ? RequestStatus.requested : server;
     }
+    if (server == RequestStatus.pending) return server;
     if (owned?.monitored ?? false) return RequestStatus.requested;
-    if (server == RequestStatus.pending || server == RequestStatus.denied) {
-      return server;
-    }
+    if (server == RequestStatus.denied) return server;
     if (!isKnown) return null;
     return RequestStatus.unavailable;
   }

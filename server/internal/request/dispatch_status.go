@@ -86,6 +86,10 @@ func (s *Service) overlayDeliveryTruth(userID int64, mediaType, foreignID string
 				}
 			}
 			if exists && status != StatusUnavailable {
+				// A monitored library record is not approval of this reader.
+				if status == StatusRequested && out.BookFormats[format] == StatusPending {
+					continue
+				}
 				out.BookFormats[format] = status
 				if status == StatusRequested {
 					explicit := out.InstanceID

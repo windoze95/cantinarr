@@ -447,7 +447,7 @@ func TestMonitoredFormatInterestTransitions(t *testing.T) {
 				t.Fatal(err)
 			}
 			st, err := s.GetUserBookStatusForInstance(uid, "fixture-book", instanceID)
-			if err != nil || st.BookMonitoredOnly[first] || !st.BookMonitoredOnly[other] {
+			if err != nil || st.BookMonitoredOnly[first] || !st.BookMonitoredOnly[other] || st.BookFormats[first] != StatusPending {
 				t.Errorf("pending: %+v err=%v", st, err)
 			}
 			if first == BookFormatEbook {
@@ -537,6 +537,14 @@ func TestMonitoredFormatWithdrawalAndRejoin(t *testing.T) {
 					t.Fatalf("rejoin still shows ended interest: %+v", delivery)
 				}
 			}
+			if err = s.DenyRequest(createTestAdmin(t, s), rejoined.RequestID, "Fixture denial after rejoin"); err != nil {
+				t.Fatal(err)
+			}
+			afterDenial, err := s.GetUserBookStatusForInstance(departing, "fixture-book", instanceID)
+			if err != nil || !afterDenial.BookMonitoredOnly[BookFormatAudiobook] {
+				t.Fatalf("rejoined then denied: %+v %v", afterDenial, err)
+			}
+
 		})
 	}
 }

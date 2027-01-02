@@ -2862,9 +2862,26 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT COALESCE(d.format,r.book_format, 'both'), r.status, COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0), COALESCE(r.park_reason,''), r.requested_at FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE (r.user_id = ? OR r.status = 'pending') AND r.foreign_id = ? AND r.media_type = 'book'"
+	query := "SELECT COALESCE(d.format,r.book_format, 'both'), r.status, COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0), COALESCE(r.park_reason,''), r.requested_at FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE (r.user_id = ? OR r.status = 'pending') AND r.media_type = 'book'"
 	query += " AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)"
-	args := []interface{}{userID, foreignID}
+	args := []any{userID}
+	if instanceID != "" {
+		where, identityArgs, e := s.bookIdentityWhere(s.db, instanceID, foreignID)
+		if e != nil {
+			if errors.Is(e, chaptarr.ErrBookIdentityAmbiguous) {
+				known := false
+				return &StatusResponse{Status: StatusUnavailable, StatusKnown: &known, StatusUnknownReason: "identity_ambiguous"}, nil
+			}
+			return nil, e
+		}
+		query += " AND ((r.instance_id=? AND " + where + ") OR r.foreign_id=?)"
+		args = append(args, instanceID)
+		args = append(args, identityArgs...)
+		args = append(args, foreignID)
+	} else {
+		query += " AND r.foreign_id=?"
+		args = append(args, foreignID)
+	}
 	if instanceID != "" {
 		if requestedInstanceID != "" {
 			// An explicit selection must never absorb unscoped legacy history from
@@ -3031,14 +3048,14 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 // the shared monitor or queue flags. The selected instance and concrete
 // format remain scoped; a persisted record ID can survive a provider re-key.
 func (s *Service) bookFormatHasReaderRequest(userID int64, instanceID, requestedInstanceID, foreignID, canonicalID, format string, projection *bookLiveProjection) (bool, error) {
-	query := `SELECT COALESCE(r.foreign_id,''), COALESCE(d.canonical_foreign_id,''), COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0)
+	query := `SELECT COALESCE(r.foreign_id,''), COALESCE(d.canonical_foreign_id,''), COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0),
+        r.status, COALESCE(d.state,''), COALESCE(r.instance_id,''), EXISTS(SELECT 1 FROM book_request_waiters current WHERE current.request_id=r.id AND current.user_id=? AND current.book_format IN (?, 'both'))
         FROM request_log r LEFT JOIN request_dispatch d ON d.request_id = r.id
         WHERE r.media_type='book' AND COALESCE(d.format,r.book_format,'both') IN (?, 'both')
-          AND r.status IN ('pending','requested') AND COALESCE(d.state,'') <> 'cancelled'
           AND ((r.user_id=? AND NOT EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=r.user_id))
                OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=? AND bw.book_format IN (?, 'both')))
           AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)`
-	args := []any{format, userID, userID, format}
+	args := []any{userID, format, format, userID, userID, format}
 	if instanceID != "" {
 		if requestedInstanceID != "" {
 			query += " AND r.instance_id=?"
@@ -3050,22 +3067,62 @@ func (s *Service) bookFormatHasReaderRequest(userID int64, instanceID, requested
 		query += " AND r.instance_id=?"
 		args = append(args, requestedInstanceID)
 	}
+	aliases := map[string]bool{}
+	if instanceID != "" {
+		_, identityArgs, e := s.bookIdentityWhere(s.db, instanceID, foreignID)
+		if e != nil {
+			return false, e
+		}
+		for _, v := range identityArgs {
+			if id, ok := v.(string); ok {
+				aliases[id] = true
+			}
+		}
+	}
+	query += " ORDER BY r.id DESC"
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return false, fmt.Errorf("query reader book interest: %w", err)
 	}
 	defer rows.Close()
-	matches := func(id string) bool { return id != "" && (id == foreignID || id == canonicalID) }
+	matches := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		if id == foreignID || id == canonicalID {
+			return true
+		}
+		if projection != nil {
+			bound, e := projection.Identities.Resolve(id, nil)
+			return e == nil && bound != "" && (bound == foreignID || bound == canonicalID)
+		}
+		return false
+	}
+	ended := false
 	for rows.Next() {
-		var selected, canonical string
+		var selected, canonical, status, state, rowInstance string
 		var recordID int
-		if err := rows.Scan(&selected, &canonical, &recordID); err != nil {
+		var subscribed bool
+		if err := rows.Scan(&selected, &canonical, &recordID, &status, &state, &rowInstance, &subscribed); err != nil {
 			return false, err
 		}
-		if matches(selected) || matches(canonical) {
-			return true, nil
-		}
+		matched := matches(selected) || matches(canonical) ||
+			(rowInstance == instanceID && (aliases[selected] || aliases[canonical]))
 		if rec, ok := projection.recordByID(recordID); ok && rec.Format == format && matches(rec.ForeignID) {
+			matched = true
+		}
+		if !matched {
+			continue
+		}
+		if status == StatusDenied || state == "cancelled" {
+			ended = true
+			continue
+		}
+		if status != StatusPending && status != StatusRequested {
+			continue
+		}
+		// Only a real pending subscription may supersede newer ended history.
+		if !ended || (status == StatusPending && state != "complete" && subscribed) {
 			return true, nil
 		}
 	}

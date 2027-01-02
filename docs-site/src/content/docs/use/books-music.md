@@ -9,7 +9,7 @@ Books and Music are enabled for each person through access to a Chaptarr or Lida
 
 ## Ebooks and audiobooks
 
-Search from the Books tab and open the exact result you want. Choose the ebook, audiobook, or **Request both**, when available. Each format has its own live availability and delivery progress. If a format is **Monitored** but you have not requested it, select **Request** to register your request. A monitored book is not yet available to read or listen to.
+Search from the Books tab and open the exact result you want. Choose the ebook, audiobook, or **Request both**, when available. Each format has its own live availability and delivery progress. If a format is monitored but you have not requested it, select **Request** to register your interest. Approval and cancellation are independent for each request; after denial or withdrawal, a verified still-open format can be requested again. Failed status checks disable stale request actions. A monitored book is not yet available to read or listen to.
 
 The book's native catalog identity and chosen library remain attached to the request. A provider outage does not require you to find and submit the title again. The saved request can continue retrying after the server restarts.
 

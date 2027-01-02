@@ -90,6 +90,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
   bool _loading = true;
   bool _hasLiveDetail = false;
   bool _refreshFailed = false;
+  bool _savedRefreshFailed = false;
   List<Map<String, dynamic>> _delivery = const [];
   bool _hasNarrationRequests = false;
   int _savedGeneration = 0;
@@ -206,7 +207,9 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       BookRequestFormat format, Map<String, dynamic> delivery) {
     final submission = _submitted[format];
     final cancelledId = (delivery['request_id'] as num?)?.toInt();
-    if (submission == null || cancelledId == null) return false;
+    if (submission == null ||
+        cancelledId == null ||
+        submission.requestId == cancelledId) return false;
     // A rejoin can return the older shared request ID, so the known ended
     // rows at the time of acceptance are obsolete even when their ID is
     // greater. A subsequent cancellation is not obsolete.
@@ -305,8 +308,13 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     final generation = ++_savedGeneration;
     final data = await widget.service
         .bookDeliveryStatus(widget.foreignId, instanceId: _instanceId);
-    if (!mounted || generation != _savedGeneration || data == null) return;
+    if (!mounted || generation != _savedGeneration) return;
+    if (data == null) {
+      setState(() => _savedRefreshFailed = true);
+      return;
+    }
     setState(() {
+      _savedRefreshFailed = false;
       _hasNarrationRequests = data['has_narration_requests'] == true;
       _delivery = ((data['delivery'] as List?) ?? [])
           .map((d) => Map<String, dynamic>.from(d as Map))
@@ -499,11 +507,25 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
           ? submission.message
           : _formatOutcome(format, resolved);
       for (final selectedFormat in selected) {
+        // Request both can join one existing request and create another.
+        // The aggregate ID is only the newest request, not both formats' ID.
+        final formatIds = {
+          for (final d in submission.delivery)
+            if (d['format'] == selectedFormat.value &&
+                d['state'] != 'cancelled' &&
+                d['request_id'] is num)
+              (d['request_id'] as num).toInt(),
+        };
+        final requestId = formatIds.length == 1
+            ? formatIds.single
+            : _submitted[selectedFormat]?.requestId ??
+                (selected.length == 1 ? submission.requestId : null);
         _rememberSubmission(
             selectedFormat,
-            submission.formats[selectedFormat] ?? resolved,
+            submission.formats[selectedFormat] ??
+                (selected.length == 1 ? resolved : null),
             submission.formatWaits[selectedFormat],
-            submission.requestId);
+            requestId);
       }
       setState(() {
         final ids = submission!.delivery.map((d) => d['request_id']).toSet();
@@ -597,6 +619,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       };
 
   bool _canRequest(BookRequestStatusDetail detail, BookRequestFormat format) {
+    if (_refreshFailed || !detail.isKnown) return false;
     if (format != BookRequestFormat.both) return detail.isRequestable(format);
     // One owned or already requested format does not block requesting the pair.
     // The worker leaves that format alone and delivers the missing one.
@@ -716,7 +739,10 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
                             d['can_manage'] != false &&
                             d['code'] != 'catalog_retired')
                           TextButton(
-                              onPressed: _actions.contains(d['request_id'])
+                              onPressed: _actions.contains(d['request_id']) ||
+                                      _refreshFailed ||
+                                      _savedRefreshFailed ||
+                                      !detail.isKnown
                                   ? null
                                   : () => _deliveryAction(
                                       d['request_id'] as int, 'retry',
@@ -735,7 +761,9 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
                             onPressed: _actions.contains(id)
                                 ? null
                                 : () => _deliveryAction(id, 'cancel'),
-                            child: Text(context.l10n.browseCancelRequest)))),
+                            child: Text(cancellable.length > 1
+                                ? '${context.l10n.browseCancelRequest} (${_cancelFormats(context, id)})'
+                                : context.l10n.browseCancelRequest)))),
             ],
           ),
         ),
@@ -809,6 +837,16 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     );
   }
 
+  String _cancelFormats(BuildContext context, int id) => _delivery
+      .where((d) =>
+          d['request_id'] == id &&
+          !{'complete', 'cancelled'}.contains(d['state']))
+      .map((d) => d['format'] == 'ebook'
+          ? context.l10n.browseEBook
+          : context.l10n.browseAudiobook)
+      .toSet()
+      .join(' / ');
+
   /// One explanation for the panel, not one per row: both formats of a book
   /// wait on the same author import, and saying it twice reads as two problems.
   /// Two genuinely different reasons are named separately.
@@ -835,7 +873,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     // A waiting format is covered, so isRequestable already refuses it: the
     // request is saved and re-requesting would only make a second row for the
     // same wait.
-    final requestable = !_loading && detail.isRequestable(format);
+    final requestable = !_loading && _canRequest(detail, format);
     // A denied format keeps its verdict visible; any other requestable row is
     // fully described by its action, so it carries no status pill as well.
     final denied = detail.statusFor(format) == RequestStatus.denied;
@@ -843,7 +881,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
       rowKey: ValueKey('book-format-row:${format.value}'),
       icon: icon,
       label: browseLabel(context, format.label),
-      state: requestable && !denied && !detail.monitoredOnly.contains(format)
+      state: requestable && !denied
           ? null
           : _formatState(context, detail, format, !_loading),
       action: _inFlight.contains(format)
@@ -1045,10 +1083,6 @@ class _SubmittingIndicator extends StatelessWidget {
 
   if (detail.monitoredOnly.contains(format) && detail.isRequestable(format)) {
     return (label: context.l10n.adminMonitored, color: AppTheme.textSecondary);
-  }
-
-  if ((owned?.monitored ?? false) && !detail.monitoredOnly.contains(format)) {
-    return (label: context.l10n.browseRequested, color: AppTheme.requested);
   }
 
   // Checked before the plain status words below, because the server hands this
