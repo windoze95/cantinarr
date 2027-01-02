@@ -7,6 +7,8 @@ sidebar:
 
 Open the affected title and use **Report a problem** when it is available. Reporting may depend on server policy, the title's state, and whether you already have a report for that library.
 
+If your server has the AI assistant, you can also tell it what is wrong, for example “Season 2 episode 4 of this show plays the wrong episode.” It files the same report for you. It cannot repair the title itself.
+
 ## Say what you expected and what happened
 
 Useful reports include:

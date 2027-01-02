@@ -201,6 +201,7 @@ Tools may be hidden or disabled by RBAC and administrator settings. If a tool re
 - Call check_request_status before request_media.
 - If the item is already available, requested, or downloading, report that instead of duplicating the request.
 - If the item needs to be requested, call request_media and then confirm what happened.
+- When the user says something is wrong with a title they have or requested, search for the exact title and call report_problem with what they said. It files a report for the administrator and fixes nothing by itself.
 
 ## Admin And Download Workflows
 

@@ -79,8 +79,9 @@ func (s *responsesService) SendMessage(ctx context.Context, history transcript, 
 	finalHistory := cloneTranscript(history)
 	items := s.inputItems(history)
 	tools := s.responseTools(s.toolServer.GetToolsForRole(chatCtx.Role))
-	watch := &carouselWatch{}
-	instructions := systemPrompt + "\n\n" + dynamicContext(chatCtx)
+	canReport := s.toolServer.CanReportProblems(chatCtx.Role)
+	watch := newCarouselWatch(chatCtx.Role, canReport)
+	instructions := systemPrompt(chatCtx.Role, canReport) + "\n\n" + dynamicContext(chatCtx)
 
 	for iteration := 0; iteration < maxToolIterations; iteration++ {
 		message, _, stop, err := s.responseTurn(ctx, instructions, items, tools, iteration == maxToolIterations-1, httpProviderMaxOutputTokens, cb)
@@ -99,10 +100,9 @@ func (s *responsesService) SendMessage(ctx context.Context, history transcript, 
 			}
 			if iteration < maxToolIterations-2 && watch.shouldNudge(message.Content) {
 				items = append(items, s.inputItems(transcript{openAIMessageToTranscript(message)})...)
-				nudge := watch.markNudged()
+				nudge := watch.markNudged(message.Content, &cb)
 				items = append(items, responses.ResponseInputItemParamOfMessage(nudge, responses.EasyInputMessageRoleUser))
 				finalHistory = append(finalHistory, textTranscriptMessage(agentRoleUser, nudge))
-				cb.OnText = nil
 				continue
 			}
 			return finalHistory, nil

@@ -14,6 +14,7 @@ type ChatCapabilities struct {
 	DiscoverMediaTypes []string `json:"discover_media_types"`
 	RequestMediaTypes  []string `json:"request_media_types"`
 	CheckAvailability  bool     `json:"check_availability"`
+	ReportProblems     bool     `json:"report_problems"`
 	BrowseLibraries    bool     `json:"browse_libraries"`
 	CheckDownloads     bool     `json:"check_downloads"`
 	ManageDownloads    bool     `json:"manage_downloads"`
@@ -83,6 +84,7 @@ func (s *ToolServer) ChatCapabilities(ctx context.Context, callCtx CallContext) 
 	}
 	hasLibrary := len(services) > 0
 	caps.CheckAvailability = hasLibrary && s.request != nil && tools["check_request_status"]
+	caps.ReportProblems = hasLibrary && s.request != nil && s.CanReportProblems(callCtx.Role)
 	caps.BrowseLibraries = hasLibrary && tools["get_library"]
 	caps.CheckDownloads = hasLibrary && tools["get_queue"]
 	caps.ManageDownloads = caps.CheckDownloads && (tools["remove_queue_item"] || tools["remediate_queue_item"])

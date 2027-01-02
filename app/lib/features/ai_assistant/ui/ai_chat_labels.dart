@@ -33,6 +33,7 @@ extension LocalizedAiChatCapabilities on AiChatCapabilities {
             l10n.settingsMessageRequestValue12(mediaNames(requestMediaTypes)));
     }
     if (checkAvailability) actions.add(l10n.settingsCheckWhatSAvailable);
+    if (reportProblems) actions.add(l10n.aiChatReportAProblem);
     if (browseLibraries) actions.add(l10n.settingsBrowseYourLibraries);
     if (manageDownloads) {
       actions.add(l10n.settingsManageDownloads);
@@ -53,6 +54,7 @@ extension LocalizedAiChatCapabilities on AiChatCapabilities {
         if (discoverMediaTypes.contains('book')) l10n.settingsFindABook,
         if (discoverMediaTypes.contains('music')) l10n.settingsFindAnAlbum,
         if (checkAvailability) l10n.settingsWhatSAvailableInMyLibrary,
+        if (reportProblems) l10n.aiChatReportAProblemSuggestion,
         if (troubleshoot) l10n.settingsCheckForDownloadProblems,
         if (configureServices) l10n.settingsHelpConfigureMyServices,
       ].take(4).toList();

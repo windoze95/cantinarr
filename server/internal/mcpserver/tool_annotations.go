@@ -29,6 +29,7 @@ var mcpToolBehaviors = map[string]mcpToolBehavior{
 	"get_request_options":          {readOnly: true, idempotent: true, openWorld: true},
 	"request_media":                {openWorld: true},
 	"list_my_requests":             {readOnly: true, idempotent: true},
+	"report_problem":               {openWorld: true},
 	"display_media":                {readOnly: true, idempotent: true, openWorld: true},
 	"get_queue":                    {readOnly: true, idempotent: true, openWorld: true},
 	"get_calendar":                 {readOnly: true, idempotent: true, openWorld: true},

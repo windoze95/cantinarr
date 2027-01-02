@@ -5,7 +5,7 @@ sidebar:
   order: 8
 ---
 
-The assistant can discover and request movies, TV shows, books, and music, and check availability under your normal permissions and allowances. Administrators can also manage libraries and downloads, troubleshoot issues, and update supported settings in connected services. Available actions depend on your account's access and the tools enabled by your administrator.
+The assistant can discover and request movies, TV shows, books, and music, check availability, and [report a problem with a title](/use/report-problem/) under your normal permissions and allowances. Administrators can also manage libraries and downloads, troubleshoot issues, and update supported settings in connected services. Available actions depend on your account's access and the tools enabled by your administrator.
 
 The welcome message and suggested prompts reflect those capabilities when you open the assistant or start a **New chat**. They omit books and music without an accessible Chaptarr or Lidarr instance, and omit actions whose tools are disabled. Movie and TV discovery can still be available through TMDB without a connected library; requesting those titles requires a library. Older servers, or a failed capability read, show a neutral greeting.
 
@@ -23,6 +23,7 @@ Examples:
 - “Is this series available in our TV library?”
 - “Request the audiobook for this book.”
 - “What happened to my last movie request?”
+- “Season 2 episode 4 of this show plays the wrong episode. Can you report it?”
 
 Check the returned title, year, format, and library before relying on it. Tool activity shows when the assistant reads or changes something. A normal text response is not itself proof that a request was saved.
 

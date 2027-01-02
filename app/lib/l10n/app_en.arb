@@ -8111,6 +8111,8 @@
   "settingsNothingLeftToSetUp": "Nothing left to set up",
   "settingsHeyIMYourCantinarrAssistantWhatWould": "Hey! I'm your Cantinarr assistant. What would you like to do?",
   "settingsCheckWhatSAvailable": "check what's available",
+  "aiChatReportAProblem": "report a problem with a title",
+  "aiChatReportAProblemSuggestion": "Report a problem with a title",
   "settingsBrowseYourLibraries": "browse your libraries",
   "settingsManageDownloads": "manage downloads",
   "settingsCheckDownloads": "check downloads",
