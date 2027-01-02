@@ -1,7 +1,7 @@
-Use a disposable Cantinarr server running 1.4.2 and a disposable non-admin account whose movie requests need approval. As that user, submit a movie request and leave it pending. On a separate test title where Report a problem is available, file a test issue.
+On an iPad with the sidebar visible, open TV Shows and scroll down. Tap the Cantinarr header to collapse the sidebar, then tap the logo to expand it. Check that the same page and scroll position stay in place.
 
-Switch to an admin account. In Issues, use Close without fix on the test issue. Then go to Settings > Users, choose Remove for the disposable user, and confirm. Check that the message identifies the pending request and points to Approvals, and that the user stays listed.
+Collapse it again and reopen the app. Check that the sidebar stays compact. If you have multiple libraries or pending approvals, check that you can switch instances and open the relevant queues without expanding the sidebar.
 
-In Approvals, choose Deny for the test request. Retry Remove in Settings > Users and verify that the user disappears. In Approvals > History and Issues > Closed, verify that the saved request and issue show the user's name followed by "(deleted)".
+Narrow the window or switch to an iPhone. Check that the drawer and bottom navigation work as before.
 
 On a disposable Chaptarr library, open a book whose cover has only a provider URL, then a book whose local cover is missing and whose same image entry supplies a public provider URL. Check that book details show provider art, with no additional account or instance credentials in the requests to the provider.

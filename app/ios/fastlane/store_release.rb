@@ -227,9 +227,16 @@ class StoreRelease
     @production = production
     content
     rows = versions
-    live = only(rows.select { |v| attrs(v)["appVersionState"] == "READY_FOR_DISTRIBUTION" })
-    check(Gem::Version.new(attrs(live).fetch("versionString")) < Gem::Version.new(@version))
-    lid = id(live, "appStoreVersions")
+    live_versions = rows.filter_map do |row|
+      next unless attrs(row)["appVersionState"] == "READY_FOR_DISTRIBUTION"
+
+      number = attrs(row)["versionString"]
+      check(number.is_a?(String) && number.match?(/\A[0-9]+(?:\.[0-9]+){0,2}\z/))
+      [Gem::Version.new(number), id(row, "appStoreVersions")]
+    end
+    highest = live_versions.map(&:first).max
+    predecessor, lid = only(live_versions.select { |number, _| number == highest })
+    check(predecessor < Gem::Version.new(@version))
     previous = locales("appStoreVersions/#{lid}", "appStoreVersionLocalizations").fetch("en-US")
     old = attrs(get("appStoreVersionLocalizations/#{previous}")).fetch("whatsNew")
     check(old.sub(/\ACantinarr [\d.]+\s*/, "").split != content[1]["whatsNew"].split("\n", 2).last.split)

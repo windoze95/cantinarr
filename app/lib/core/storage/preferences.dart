@@ -6,6 +6,38 @@ final sharedPreferencesProvider = FutureProvider<SharedPreferences>(
   (_) => SharedPreferences.getInstance(),
 );
 
+const _desktopSidebarCompactKey = 'desktop_sidebar_compact';
+
+final desktopSidebarCompactProvider =
+    StateNotifierProvider<DesktopSidebarPreference, bool>(
+  (ref) =>
+      DesktopSidebarPreference(ref.watch(sharedPreferencesProvider.future)),
+);
+
+/// Device-local layout choice. A click during startup wins over the saved value.
+class DesktopSidebarPreference extends StateNotifier<bool> {
+  DesktopSidebarPreference(this._preferences) : super(false) {
+    _load();
+  }
+
+  final Future<SharedPreferences> _preferences;
+  bool _changed = false;
+
+  Future<void> _load() async {
+    final prefs = await _preferences;
+    if (mounted && !_changed) {
+      state = prefs.getBool(_desktopSidebarCompactKey) ?? false;
+    }
+  }
+
+  Future<void> setCompact(bool compact) async {
+    _changed = true;
+    state = compact;
+    final prefs = await _preferences;
+    await prefs.setBool(_desktopSidebarCompactKey, compact);
+  }
+}
+
 const _setupReminderKey = 'setup_reminder_enabled';
 
 /// Whether the drawer shows a "Setup checklist" reminder while features

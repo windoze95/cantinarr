@@ -174,6 +174,43 @@ class IOSStoreTest < Minitest::Test
     FileUtils.remove_entry(@root)
   end
 
+  def live_history_row(version)
+    row("appStoreVersions", "live-#{version}", "platform" => "IOS", "versionString" => version,
+        "appVersionState" => "READY_FOR_DISTRIBUTION")
+  end
+
+  def test_listing_uses_newest_numeric_predecessor_from_out_of_order_history
+    @versions.delete(@version)
+    @versions.first["attributes"]["versionString"] = "1.10.0"
+    @versions.concat(%w[1.4.2 1.9.0 1.0.0 1.8.0 1.2.0].map { |version| live_history_row(version) })
+    @versions.rotate!
+    previous = @db["appStoreVersionLocalizations/old"]["attributes"]
+    previous["whatsNew"] = "Cantinarr 1.10.0\n\nNew copy"
+    assert_stopped_without_writes { store(@source.except("apple_build")).listing }
+
+    previous["whatsNew"] = "Cantinarr 1.10.0\n\nOld copy"
+    store(@source.except("apple_build")).listing
+    assert_equal [[:post, "appStoreVersions"]], @writes.map { |method, path,| [method, path] }
+  end
+
+  def test_listing_rejects_malformed_history_without_writes
+    @versions.delete(@version)
+    @versions.first["attributes"]["versionString"] = "1.9.0.rc1"
+    assert_stopped_without_writes { store(@source.except("apple_build")).listing }
+  end
+
+  def test_listing_rejects_ambiguous_newest_numeric_version_without_writes
+    @versions.delete(@version)
+    @versions << live_history_row("1.9")
+    assert_stopped_without_writes { store(@source.except("apple_build")).listing }
+  end
+
+  def test_listing_target_must_be_strictly_newer_than_predecessor
+    @versions.delete(@version)
+    @versions.first["attributes"]["versionString"] = "2.0"
+    assert_stopped_without_writes { store(@source.except("apple_build")).listing }
+  end
+
   def test_expiration_during_inherited_gallery_blocks_version_creation
     @versions.shift
     @on_read = lambda do |path|

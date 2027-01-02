@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 import ios_evidence as ev
@@ -40,7 +41,36 @@ def verify(client, record, bid):
         require(tf.resolve_group(client, GROUP, "Public Beta") == ("Public Beta", APP, BUNDLE))
 
 
-def finish(client, record, notes, deadline, guard):
+def check_upload_history(record):
+    # The shared lock excludes workflow uploads while completion runs. Treat any
+    # overlapping run as possible acceptance, even if Apple has not indexed it.
+    start = date(record["upload_start"])
+    for workflow in ("testflight", "mobile-preview"):
+        runs = ev.complete_rows(f"actions/workflows/{workflow}.yml/runs?per_page=100", "workflow_runs")
+        if workflow == "testflight":
+            require(any(run["id"] == record["run_id"] for run in runs), "Producer missing from upload history")
+        for run in runs:
+            if run["id"] != record["run_id"]:
+                require(run["status"] == "completed" and date(run["updated_at"]) < start,
+                        "Cannot rule out a newer or overlapping TestFlight upload")
+
+
+def check_apple_upload_history(client, record, bid):
+    builds = client.get_all(f"/v1/builds?filter[app]={APP}&filter[preReleaseVersion.platform]=IOS&limit=200")
+    selected = one(row for row in builds if row["id"] == bid)["attributes"]
+    uploaded = date(selected["uploadedDate"])
+    require(selected["version"] == record["build_number"]
+            and date(record["upload_start"]) <= uploaded.replace(microsecond=0) <= date(record["upload_end"]))
+    for row in builds:
+        if row["id"] == bid:
+            continue
+        attrs = row["attributes"]
+        number = re.fullmatch(r"([0-9]+)(?:\.[0-9]+){0,2}", attrs["version"])
+        require(number and int(number[1]) < int(record["build_number"]) and date(attrs["uploadedDate"]) < uploaded,
+                "A newer or ambiguous iOS build prevents completion recovery")
+
+
+def finish(client, record, notes, deadline, guard, *, recover_main=False):
     bid = tf.wait_for_build(client, APP, record["version"], record["build_number"], deadline)
     preview = record["channel"] == "preview"
     if preview:
@@ -55,8 +85,13 @@ def finish(client, record, notes, deadline, guard):
         tf.wait_for_processing(client, bid, deadline)
 
     def check():
-        guard()
-        verify(client, record, bid)
+        if recover_main:
+            verify(client, record, bid)
+            check_apple_upload_history(client, record, bid)
+            guard()
+        else:
+            guard()
+            verify(client, record, bid)
 
     def copy():
         rows = client.get_all(f"/v1/builds/{bid}/betaBuildLocalizations")
@@ -105,20 +140,29 @@ def triggered_upload(trigger, run):
     return any(a["name"].startswith("ios-release-record-") for page in pages for a in page["artifacts"])
 
 
+def completion_readiness(preview):
+    return os.environ["IOS_PREVIEW_READY"] if preview else os.environ["IOS_READY"]
+
+
 def main():
     env = os.environ
-    ev.trusted()
     rid, attempt = int(env["PRODUCER"]), int(env["ATTEMPT"])
     run = ev.rc.api(ev.rc.repo_path(f"actions/runs/{rid}"))
     preview = run["path"] == ".github/workflows/mobile-preview.yml"
+    env["IOS_READY"] = completion_readiness(preview)
+    ev.trusted()
     if env["GITHUB_EVENT_NAME"] == "workflow_run":
         trigger = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
         if not triggered_upload(trigger, run):
             print("No iOS upload recorded. No beta completion issued.")
             return
-    record = ev.upload(rid, attempt, preview)
+    manual = env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and not preview
+    record = ev.upload(rid, attempt, preview, recover_main=manual)
+    recover_main = manual and record["channel"] == "beta"
     require(not ev.named(f"ios-beta-{rid}-{attempt}"), "Completion already recorded; do not repeat it")
-    require(all(record[k] == v for k, v in ev.materialize(record).items()))
+    if recover_main:
+        check_upload_history(record)
+    require(all(record[k] == v for k, v in ev.materialize(record, retained_main=recover_main).items()))
     notes = mobile_release_notes.render("ios", "frozen", record["version"], record["build_number"],
                                         record["channel"], str(record.get("pr", "")), record["sha"]).strip()
     require(all(env[k] for k in ("ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_B64")))
@@ -126,9 +170,13 @@ def main():
 
     def guard():
         ev.trusted()
-        require(ev.upload(rid, attempt, preview) == record)
+        if recover_main:
+            check_upload_history(record)
+        require(ev.upload(rid, attempt, preview, recover_main=recover_main) == record)
+        if recover_main:
+            ev.trusted()
 
-    bid = finish(client, record, notes, time.time() + 2700, guard)
+    bid = finish(client, record, notes, time.time() + 2700, guard, recover_main=recover_main)
     ev.save(dict(record, apple_build=bid, beta_run=int(env["GITHUB_RUN_ID"]),
                  beta_attempt=int(env["GITHUB_RUN_ATTEMPT"])))
     ev.rc.emit({"completed": "true"})
