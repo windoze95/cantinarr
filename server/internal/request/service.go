@@ -573,6 +573,8 @@ type CreateRequest struct {
 	DestinationKey        string           `json:"destination_key,omitempty"`
 	DestinationRevision   string           `json:"destination_revision,omitempty"`
 	narration             *narrationChoice // populated only by the native narration endpoint
+	BookFirstSearch       bool             `json:"book_first_search,omitempty"` // explicit consent to search a monitored, unsearched format
+	BookQuotaMax          map[string]int   `json:"book_quota_max,omitempty"`    // maximum new units shown to requester for this selection
 	RequestMode           string           `json:"request_mode,omitempty"`
 	// Only the library-series intake can set this proof. Public catalog
 	// requests cannot bypass season-choice policy or supply native IDs.
@@ -986,6 +988,7 @@ type resolvedRequest struct {
 	seasonNumbers []int
 
 	// Only a durable, authorized dispatch may start a missing monitored book.
+	bookFirstSearch           bool
 	priorMonitoredBookSearch  func(foreignID string, bookID int) (string, error)
 	beforeMonitoredBookSearch func(bookID int) (bool, error)
 	afterMonitoredBookSearch  func(bookID int) error
@@ -1189,6 +1192,14 @@ func (s *Service) CreateMediaRequest(userID int64, req *CreateRequest) (*CreateR
 	}
 	if req.RequestMode != "" && req.RequestMode != RequestModeMissing && req.RequestMode != RequestModeLibraryCopy {
 		return nil, errors.New("request_mode must be missing or library_copy")
+	}
+	if (req.BookFirstSearch || req.BookQuotaMax != nil) && req.MediaType != "book" {
+		return nil, errors.New("book search and allowance settings apply only to books")
+	}
+	for format, limit := range req.BookQuotaMax {
+		if (format != BookFormatEbook && format != BookFormatAudiobook) || limit < 0 || limit > 1 {
+			return nil, errors.New("invalid book allowance cost")
+		}
 	}
 	if req.RequestMode != "" && req.MediaType != "movie" && req.MediaType != "tv" {
 		return nil, errors.New("request_mode applies only to movies and TV")
@@ -1672,11 +1683,15 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 				best = rec
 			}
 		}
+		acceptedSearch := false
 		if r.priorMonitoredBookSearch != nil {
 			for _, rec := range records {
 				phase, err := r.priorMonitoredBookSearch(attachID, rec.ID)
 				if err != nil {
 					return "", "", err
+				}
+				if phase == "accepted" {
+					acceptedSearch = true
 				}
 				if phase == "claimed" || (phase == "accepted" && !available && !monitored) {
 					return "", "", errBookFirstSearchUncertain
@@ -1690,52 +1705,38 @@ func (s *Service) addToChaptarr(r *resolvedRequest) (string, string, error) {
 			// The global monitor flag alone is not evidence a file has ever
 			// been requested for acquisition. Only the ordinary durable
 			// request worker can provide an exact, at-most-once claim.
-			if len(records) == 1 && best.Monitored && r.beforeMonitoredBookSearch != nil &&
+			if r.bookFirstSearch && !acceptedSearch && len(records) == 1 && best.Monitored && r.beforeMonitoredBookSearch != nil &&
 				r.afterMonitoredBookSearch != nil && bookFirstSearchEligible(books, best) {
 				queued, err := client.HasBookQueueEntry(best.ID)
 				if err != nil {
 					return "", "", err
 				}
 				if !queued {
-					claimed := false
-					guarded := searchClient.WithMutationGuard(func() error {
-						if _, _, err := s.resolveChaptarr(actorID, instanceID); err != nil {
-							return err
-						}
-						var err error
-						claimed, err = r.beforeMonitoredBookSearch(best.ID)
-						if err != nil {
-							return err
-						}
-						if !claimed {
-							return errBookFirstSearchAccepted
-						}
-						return nil
-					})
-					if err := guarded.TriggerBookSearch([]int{best.ID}); err != nil && !errors.Is(err, errBookFirstSearchAccepted) {
-						if claimed {
-							return "", "", errBookFirstSearchUncertain
-						}
+					if err := s.dispatchExactBookSearch(searchClient, r, actorID, instanceID, best.ID); err != nil {
 						return "", "", err
-					}
-					if claimed {
-						if err := r.afterMonitoredBookSearch(best.ID); err != nil {
-							return "", "", errBookFirstSearchUncertain
-						}
 					}
 				}
 			}
 			r.bookFormats[mediaType] = StatusRequested
 		default:
+			if r.beforeMonitoredBookSearch != nil && len(records) != 1 {
+				return "", "", ErrBookFormatUnresolved
+			}
 			if err := client.SetBookMonitored(ids, true); err != nil {
 				lastErr = fmt.Errorf("monitor %s: %w", mediaType, err)
 				r.bookFormats[mediaType] = StatusUnavailable
 				continue
 			}
-			// Monitoring is the durable request contract; the immediate search is a
-			// best-effort accelerator. A failed command must not make the now-
-			// monitored record requestable again.
-			_ = client.TriggerBookSearch(ids)
+			if r.beforeMonitoredBookSearch != nil {
+				if len(records) != 1 {
+					return "", "", ErrBookFormatUnresolved
+				}
+				if err := s.dispatchExactBookSearch(searchClient, r, actorID, instanceID, best.ID); err != nil {
+					return "", "", err
+				}
+			} else {
+				_ = client.TriggerBookSearch(ids)
+			}
 			r.bookFormats[mediaType] = StatusRequested
 		}
 		r.noteBookRecord(mediaType, best.ID, best.ForeignBookID)

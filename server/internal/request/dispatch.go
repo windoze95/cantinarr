@@ -125,7 +125,7 @@ func (s *Service) createCatalogRequest(userID int64, req *CreateRequest, eff eff
 			req.quotaKey = "narration:" + foreignID + ":" + req.narration.ForeignEdition
 		}
 	}
-	if req.previewOnly && req.narration == nil {
+	if (req.previewOnly || req.BookFirstSearch || req.BookQuotaMax != nil) && req.narration == nil {
 		s.prepareCatalogQuota(userID, req, instanceID, foreignID, provider, sourceID)
 	}
 	lockKey := instanceID + "\x00" + provider + ":" + sourceID + ":" + foreignID
@@ -296,6 +296,13 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 	if e := preview.Failure(); e != nil {
 		return nil, false, e
 	}
+	if req.MediaType == "book" && req.BookQuotaMax != nil {
+		for _, a := range preview.Allowances {
+			if a.MediaType == "book" && a.RequestedUnits > req.BookQuotaMax[a.BookFormat] {
+				return nil, false, fmt.Errorf("request allowance cost changed; preview the selected formats again")
+			}
+		}
+	}
 	for id, row := range legacy {
 		// Revisited pre-upgrade requests retain their approval/import gate.
 		state := "approval"
@@ -349,7 +356,7 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 			if req.quotaFree[f] != "" {
 				jobState = "complete"
 			}
-			if _, e = tx.Exec(`INSERT INTO request_dispatch(request_id,format,state,code) VALUES (?,?,?,?)`, id, f, jobState, req.quotaFree[f]); e != nil {
+			if _, e = tx.Exec(`INSERT INTO request_dispatch(request_id,format,state,code,book_first_search) VALUES (?,?,?,?,?)`, id, f, jobState, req.quotaFree[f], req.MediaType == "book" && req.BookFirstSearch); e != nil {
 				return nil, false, e
 			}
 			covered[f] = id

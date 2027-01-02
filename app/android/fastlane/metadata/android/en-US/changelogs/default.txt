@@ -1,1 +1,3 @@
 With Cantinarr server 1.4.2, admins can remove users whose requests are settled. If unfinished work blocks removal, the app explains what to review before trying again. Request and issue history keep the user's name and mark it as deleted.
+
+Book requests show any new allowance cost before submission. Saving interest in monitored formats remains free; a first search is a separate action.

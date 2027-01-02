@@ -34,7 +34,7 @@ func TestMonitoredUnsearchedBookRequestStartsOneSearch(t *testing.T) {
 				return
 			}
 			searches.Add(1)
-			_, _ = w.Write([]byte(`{"id":45}`))
+			_, _ = w.Write([]byte(`{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`))
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -43,7 +43,7 @@ func TestMonitoredUnsearchedBookRequestStartsOneSearch(t *testing.T) {
 	defer upstream.Close()
 	svc, uid := newChaptarrBookTestService(t, upstream.URL)
 	for n := 0; n < 2; n++ {
-		out, err := svc.createAndDispatchForTest(uid, &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook})
+		out, err := svc.createAndDispatchForTest(uid, &CreateRequest{MediaType: "book", BookFirstSearch: true, ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook})
 		if err != nil || out.Status != StatusRequested {
 			t.Fatalf("request %d: %+v %v", n, out, err)
 		}
@@ -118,7 +118,7 @@ func TestMonitoredBookFirstSearchGuards(t *testing.T) {
 						http.Error(w, "fictional unconfirmed response", 500)
 						return
 					}
-					_, _ = w.Write([]byte(`{"id":45}`))
+					_, _ = w.Write([]byte(`{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`))
 				default:
 					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 					http.NotFound(w, r)
@@ -127,7 +127,7 @@ func TestMonitoredBookFirstSearchGuards(t *testing.T) {
 			defer srv.Close()
 			svc, uid := newChaptarrBookTestService(t, srv.URL)
 			req := func() *CreateRequest {
-				return &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook}
+				return &CreateRequest{MediaType: "book", BookFirstSearch: true, ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook}
 			}
 			if tc.name == "ambiguous queue target first" || tc.name == "ambiguous queue target last" {
 				admin := createTestAdmin(t, svc)
@@ -186,7 +186,7 @@ func TestMonitoredBookFirstSearchQuotaApprovalOrder(t *testing.T) {
 					fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
 				case "/api/v1/command":
 					commands.Add(1)
-					fmt.Fprint(w, `{"id":45}`)
+					fmt.Fprint(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`)
 				default:
 					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 					http.NotFound(w, r)
@@ -199,7 +199,7 @@ func TestMonitoredBookFirstSearchQuotaApprovalOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			req := func() *CreateRequest {
-				return &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook}
+				return &CreateRequest{MediaType: "book", BookFirstSearch: true, ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook}
 			}
 			quotaLimit(t, svc, admin, uid, "book", "ebook", 0)
 			preview, err := svc.PreviewRequest(uid, req())
@@ -272,7 +272,7 @@ func TestMonitoredBookSearchRevokedGrantDoesNotClaim(t *testing.T) {
 		case "/api/v1/book":
 			fmt.Fprint(w, `[{"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`)
 		case "/api/v1/queue":
-			if queues.Add(1) == 1 {
+			if queues.Add(1) == 2 {
 				if _, e := svc.db.Exec(`DELETE FROM user_instance_grants WHERE user_id=?`, uid); e != nil {
 					t.Error(e)
 				}
@@ -280,7 +280,7 @@ func TestMonitoredBookSearchRevokedGrantDoesNotClaim(t *testing.T) {
 			fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
 		case "/api/v1/command":
 			commands.Add(1)
-			fmt.Fprint(w, `{"id":45}`)
+			fmt.Fprint(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -288,7 +288,7 @@ func TestMonitoredBookSearchRevokedGrantDoesNotClaim(t *testing.T) {
 	}))
 	defer srv.Close()
 	svc, uid = newChaptarrBookTestService(t, srv.URL)
-	out, err := svc.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook})
+	out, err := svc.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", BookFirstSearch: true, ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,5 +320,247 @@ func TestMonitoredBookFirstSearchOmittedHistoryNeedsPositiveCapability(t *testin
 	}
 	if bookFirstSearchEligible(books, books[0]) {
 		t.Fatal("missing history plus null is not capability proof")
+	}
+}
+
+func TestLegacyMonitoredInterestWithZeroAllowance(t *testing.T) {
+	var commands atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/book":
+			fmt.Fprint(w, `[{"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`)
+		case "/api/v1/queue":
+			fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+		case "/api/v1/command":
+			commands.Add(1)
+			fmt.Fprint(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	svc, uid := newChaptarrBookTestService(t, srv.URL)
+	admin := createTestAdmin(t, svc)
+	quotaLimit(t, svc, admin, uid, "book", "ebook", 0)
+	req := func() *CreateRequest {
+		return &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook}
+	}
+	preview, err := svc.PreviewRequest(uid, req())
+	if err != nil || !preview.Fits {
+		t.Fatalf("legacy free preview: %+v %v", preview, err)
+	}
+	out, err := svc.createAndDispatchForTest(uid, req())
+	if err != nil || out.Status != StatusRequested || commands.Load() != 0 || quotaUsed(t, svc, uid, "book", "ebook") != 0 {
+		t.Fatalf("legacy interest: %+v err=%v commands=%d", out, err, commands.Load())
+	}
+}
+
+// A legacy mixed request has no consent to search the already monitored
+// sibling. A later reader cannot replay the command on the revived format.
+func TestLegacyMixedBookInterestAndRevivalReceipts(t *testing.T) {
+	for _, receipt := range []string{
+		`{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[72]}}`,
+		`{}`,
+		`{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`,
+		`{"id":45,"name":"BookSearch","status":"failed","body":{"bookIds":[72]}}`,
+	} {
+		t.Run(receipt, func(t *testing.T) {
+			var commands, monitors atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/book":
+					fmt.Fprintf(w, `[{"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0},"lastSearchTime":null},{"id":72,"title":"Fixture Book","foreignBookId":"fixture-book","mediaType":"audiobook","monitored":%t,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`, monitors.Load() > 0)
+				case "/api/v1/book/monitor":
+					monitors.Add(1)
+					fmt.Fprint(w, `{}`)
+				case "/api/v1/queue":
+					fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+				case "/api/v1/command":
+					var body struct {
+						Name    string
+						BookIDs []int
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name != "BookSearch" || len(body.BookIDs) != 1 || body.BookIDs[0] != 72 {
+						t.Errorf("wrong command: %+v", body)
+					}
+					commands.Add(1)
+					fmt.Fprint(w, receipt)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			svc, uid := newChaptarrBookTestService(t, srv.URL)
+			admin := createTestAdmin(t, svc)
+			quotaLimit(t, svc, admin, uid, "book", "ebook", 0)
+			quotaLimit(t, svc, admin, uid, "book", "audiobook", 1)
+			req := &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatBoth}
+			preview, err := svc.PreviewRequest(uid, req)
+			if err != nil || !preview.Fits {
+				t.Fatalf("legacy mixed preview %+v %v", preview, err)
+			}
+			out, err := svc.createAndDispatchForTest(uid, req)
+			if err != nil || commands.Load() != 1 || monitors.Load() != 1 || quotaUsed(t, svc, uid, "book", "ebook") != 0 || quotaUsed(t, svc, uid, "book", "audiobook") != 1 {
+				t.Fatalf("legacy mixed %+v err=%v commands=%d monitors=%d", out, err, commands.Load(), monitors.Load())
+			}
+			var state, code, phase string
+			if err := svc.db.QueryRow(`SELECT state,code,book_search_phase FROM request_dispatch WHERE request_id=? AND format='audiobook'`, out.RequestID).Scan(&state, &code, &phase); err != nil {
+				t.Fatal(err)
+			}
+			valid := receipt == `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[72]}}`
+			if valid && (state != "complete" || phase != "accepted") {
+				t.Fatalf("valid receipt: %s %s %s", state, code, phase)
+			}
+			if !valid && (state != "attention" || code != "book_search_uncertain" || phase != "claimed") {
+				t.Fatalf("invalid receipt: %s %s %s", state, code, phase)
+			}
+			svc = NewService(svc.db, svc.registry, nil, nil)
+			second := addDeliverySubscriber(t, svc, out.InstanceID)
+			quotaLimit(t, svc, admin, second, "book", "audiobook", 0)
+			secondReq := &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatAudiobook, BookFirstSearch: true}
+			preview, err = svc.PreviewRequest(second, secondReq)
+			if err != nil || !preview.Fits {
+				t.Fatalf("second reader preview %+v %v", preview, err)
+			}
+			if _, err := svc.createAndDispatchForTest(second, secondReq); err != nil {
+				t.Fatal(err)
+			}
+			if commands.Load() != 1 || quotaUsed(t, svc, second, "book", "audiobook") != 0 {
+				t.Fatal("replayed or charged shared search")
+			}
+		})
+	}
+}
+
+// A zero-cost preview cannot silently become a charged acquisition.
+func TestBookPreviewCostChangeRequiresReconfirmation(t *testing.T) {
+	var monitored atomic.Bool
+	monitored.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != "GET" {
+			t.Errorf("unexpected write %s", r.URL.Path)
+			http.Error(w, "unexpected", 500)
+			return
+		}
+		fmt.Fprintf(w, `[{"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","mediaType":"ebook","monitored":%t,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`, monitored.Load())
+	}))
+	defer srv.Close()
+	svc, uid := newChaptarrBookTestService(t, srv.URL)
+	req := &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook}
+	preview, err := svc.PreviewRequest(uid, req)
+	if err != nil || !preview.Fits {
+		t.Fatalf("preview %+v %v", preview, err)
+	}
+	monitored.Store(false)
+	req.BookQuotaMax = map[string]int{"ebook": 0}
+	if _, err = svc.CreateMediaRequest(uid, req); err == nil {
+		t.Fatal("stale zero cost accepted")
+	}
+	if quotaUsed(t, svc, uid, "book", "ebook") != 0 || quotaRows(t, svc, "request_dispatch") != 0 {
+		t.Fatal("stale quote charged or saved")
+	}
+}
+
+func TestBookSearchChecksPolicyAfterQueueRead(t *testing.T) {
+	var svc *Service
+	var uid, admin int64
+	var queues, commands atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/book":
+			fmt.Fprint(w, `[{"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`)
+		case "/api/v1/queue":
+			if queues.Add(1) == 2 {
+				quotaLimit(t, svc, admin, uid, "book", "ebook", 0)
+			}
+			fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+		case "/api/v1/command":
+			commands.Add(1)
+			fmt.Fprint(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	svc, uid = newChaptarrBookTestService(t, srv.URL)
+	admin = createTestAdmin(t, svc)
+	quotaLimit(t, svc, admin, uid, "book", "ebook", 1)
+	out, err := svc.createAndDispatchForTest(uid, &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook, BookFirstSearch: true})
+	if err != nil || commands.Load() != 0 {
+		t.Fatalf("policy bypass %+v %v commands=%d", out, err, commands.Load())
+	}
+	if len(out.Delivery) != 1 || out.Delivery[0].Code != "book_search_policy" {
+		t.Fatalf("policy outcome %+v", out.Delivery)
+	}
+	var phase string
+	svc.db.QueryRow(`SELECT book_search_phase FROM request_dispatch WHERE request_id=?`, out.RequestID).Scan(&phase)
+	if phase != "" {
+		t.Fatal("claim left behind without command")
+	}
+}
+
+func TestBookSearchOwnerTransferChecksNewPolicy(t *testing.T) {
+	var commands atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/book":
+			fmt.Fprint(w, `[{"id":71,"title":"Fixture Book","foreignBookId":"fixture-book","mediaType":"ebook","monitored":true,"statistics":{"bookFileCount":0},"lastSearchTime":null}]`)
+		case "/api/v1/queue":
+			fmt.Fprint(w, `{"totalRecords":0,"records":[]}`)
+		case "/api/v1/command":
+			commands.Add(1)
+			fmt.Fprint(w, `{"id":45,"name":"BookSearch","status":"queued","body":{"bookIds":[71]}}`)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	svc, owner := newChaptarrBookTestService(t, srv.URL)
+	admin := createTestAdmin(t, svc)
+	quotaLimit(t, svc, admin, owner, "book", "ebook", 1)
+	req := func() *CreateRequest {
+		return &CreateRequest{MediaType: "book", ForeignID: "fixture-book", Title: "Fixture Book", BookFormat: BookFormatEbook, BookFirstSearch: true}
+	}
+	out, err := svc.CreateMediaRequest(owner, req())
+	if err != nil {
+		t.Fatal(err)
+	}
+	successor := addDeliverySubscriber(t, svc, out.InstanceID)
+	quotaLimit(t, svc, admin, successor, "book", "ebook", 0)
+	if _, err = svc.db.Exec(`INSERT INTO user_request_settings(user_id,require_approval) VALUES(?,1)`, successor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.CreateMediaRequest(successor, req()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.DeliveryAction(context.Background(), owner, out.RequestID, "cancel", ""); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	svc.db.QueryRow(`SELECT state FROM request_dispatch WHERE request_id=?`, out.RequestID).Scan(&state)
+	if state != "approval" {
+		t.Fatalf("transfer bypassed approval: %s", state)
+	}
+	svc.SweepDispatch(context.Background())
+	if commands.Load() != 0 {
+		t.Fatal("search before new approval")
+	}
+	if _, err = svc.ApproveRequest(admin, out.RequestID, nil); err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepDispatch(context.Background())
+	var code, phase string
+	svc.db.QueryRow(`SELECT code,book_search_phase FROM request_dispatch WHERE request_id=?`, out.RequestID).Scan(&code, &phase)
+	if commands.Load() != 0 || quotaUsed(t, svc, successor, "book", "ebook") != 0 || code != "book_search_policy" || phase != "" {
+		t.Fatalf("new owner quota bypass commands=%d code=%s phase=%s", commands.Load(), code, phase)
 	}
 }

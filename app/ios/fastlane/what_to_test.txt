@@ -3,3 +3,5 @@ Use a disposable Cantinarr server running 1.4.2 and a disposable non-admin accou
 Switch to an admin account. In Issues, use Close without fix on the test issue. Then go to Settings > Users, choose Remove for the disposable user, and confirm. Check that the message identifies the pending request and points to Approvals, and that the user stays listed.
 
 In Approvals, choose Deny for the test request. Retry Remove in Settings > Users and verify that the user disappears. In Approvals > History and Issues > Closed, verify that the saved request and issue show the user's name followed by "(deleted)".
+
+On a disposable mock library, request both formats when only the eBook is monitored; verify the cost only includes the missing audiobook. Request monitored interest without a prompt, and choose the separate first-search action to inspect the selected format’s cost. Check that an unconfirmed command names the affected format and does not offer another search.

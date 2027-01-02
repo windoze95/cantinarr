@@ -232,7 +232,7 @@ func (s *Service) prepareCatalogQuota(userID int64, req *CreateRequest, instance
 					break
 				}
 				if book.Monitored {
-					if len(records[f]) == 1 && phase == "" && bookFirstSearchEligible(books, book) {
+					if req.BookFirstSearch && len(records[f]) == 1 && phase == "" && bookFirstSearchEligible(books, book) {
 						queued, e := client.HasBookQueueEntry(book.ID)
 						if e != nil || !queued {
 							delete(req.quotaFree, f)

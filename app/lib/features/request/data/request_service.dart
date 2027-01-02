@@ -1168,6 +1168,31 @@ class RequestService {
     }
   }
 
+  /// Preview the exact chosen library and formats before accepting a request.
+  Future<Map<String, dynamic>> previewBookRequest({
+    required String foreignId,
+    required String title,
+    required BookRequestFormat format,
+    String? instanceId,
+    String? searchTerm,
+    bool firstSearch = false,
+  }) async {
+    final response = await _backendDio.post(
+      '/api/requests/preview',
+      data: {
+        'media_type': 'book',
+        'foreign_id': foreignId,
+        'title': title,
+        'book_format': format.value,
+        if (instanceId != null) 'instance_id': instanceId,
+        if (searchTerm != null && searchTerm.trim().isNotEmpty)
+          'search_term': searchTerm.trim(),
+        if (firstSearch) 'book_first_search': true,
+      },
+    );
+    return Map<String, dynamic>.from(response.data as Map);
+  }
+
   /// Submit a book request. Books are keyed by the foreignBookId, not a tmdb_id;
   /// the backend adds the book to the user's granted Chaptarr instance (after
   /// approval when the user's policy requires it). Returns the resulting status
@@ -1178,6 +1203,8 @@ class RequestService {
     BookRequestFormat format = BookRequestFormat.both,
     String? instanceId,
     String? searchTerm,
+    bool firstSearch = false,
+    Map<String, int>? quotaMax,
   }) async {
     try {
       final term = searchTerm?.trim() ?? '';
@@ -1186,6 +1213,8 @@ class RequestService {
         'foreign_id': foreignId,
         'title': title,
         'book_format': format.value,
+        if (firstSearch) 'book_first_search': true,
+        if (quotaMax != null) 'book_quota_max': quotaMax,
         // The server has to find this book's metadata record again to add it,
         // and Chaptarr's lookup is a fuzzy text search — so hand it the term
         // that already produced this row instead of making it guess from the

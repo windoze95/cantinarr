@@ -3,6 +3,7 @@ package request
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"github.com/windoze95/cantinarr-server/internal/chaptarr"
@@ -200,6 +201,13 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 	r.beforeMutation = func() error { return s.startDelivery(ctx, id, format, token) }
 	priorFirstSearchPhase := ""
 	if r.mediaType == "book" {
+		r.beforeMutation = func() error {
+			return s.startDeliveryChecked(ctx, id, format, token, func(tx *sql.Tx) error { return s.checkBookDispatchPolicy(tx, id, format) })
+		}
+		if err := s.db.QueryRow(`SELECT book_first_search FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&r.bookFirstSearch); err != nil {
+			s.finishDelivery(id, format, token, "attention", "request_unavailable", err)
+			return
+		}
 		r.priorMonitoredBookSearch = func(foreignID string, bookID int) (string, error) {
 			return s.priorBookSearch(id, instanceID, foreignID, format, bookID)
 		}
@@ -341,6 +349,8 @@ func (s *Service) dispatchFormat(ctx context.Context, id int64, format string) {
 			s.finishDelivery(id, format, token, "retry", "music_metadata_refresh", err)
 		case errors.Is(err, errMusicTargetChanged):
 			s.finishDelivery(id, format, token, "attention", "music_target_changed", err)
+		case errors.Is(err, errBookSearchPolicy):
+			s.finishDelivery(id, format, token, "attention", "book_search_policy", err)
 		case errors.Is(err, errBookFirstSearchUncertain):
 			s.finishDelivery(id, format, token, "attention", "book_search_uncertain", err)
 		case errors.Is(err, errMusicSearchUncertain):

@@ -652,6 +652,7 @@ class _RequesterBookDetailScreenState
               chooseRequestLibrary: true,
               searchTerm: widget.searchTerm,
               service: _requestService,
+              previewAllowance: auth?.connection?.requestQuotas ?? false,
               ownership: ownership,
               ownershipStatusKnown: owned?.statusKnown ?? true,
               identityAmbiguous: libraryMatch.ambiguous,

@@ -73,7 +73,12 @@ func (s *Service) reconcileBookApprovals(ctx context.Context) {
 				delete(live, format)
 				continue
 			}
-			if phase == "" && bookFirstSearchEligible(books, rec) {
+			var consent bool
+			if e := s.db.QueryRow(`SELECT book_first_search FROM request_dispatch WHERE request_id=? AND format=?`, id, format).Scan(&consent); e != nil {
+				delete(live, format)
+				continue
+			}
+			if consent && phase == "" && bookFirstSearchEligible(books, rec) {
 				queued, e := client.HasBookQueueEntry(rec.ID)
 				if e != nil || !queued {
 					delete(live, format)
