@@ -593,70 +593,77 @@ func TestThirdReviewProjectionAliasesSurviveEviction(t *testing.T) {
 }
 
 func TestThirdReviewRejoinTerminalOutcome(t *testing.T) {
-	for _, format := range []string{BookFormatEbook, BookFormatAudiobook} {
-		for _, denied := range []bool{false, true} {
-			t.Run(fmt.Sprint(format, denied), func(t *testing.T) {
-				srv := jsonServer(t, map[string]string{"/api/v1/book": fmt.Sprintf(`[{"id":1,"foreignBookId":"fixture","mediaType":"%s","monitored":true,"statistics":{"bookFileCount":0}}]`, format), "/api/v1/queue": `{"records":[],"totalRecords":0}`})
-				s, owner := newChaptarrBookTestService(t, srv.URL)
-				requireApproval(t, s)
-				admin := createTestAdmin(t, s)
-				var instanceID string
-				if e := s.db.QueryRow("SELECT id FROM service_instances").Scan(&instanceID); e != nil {
-					t.Fatal(e)
-				}
-				reader := addDeliverySubscriber(t, s, instanceID)
-				create := func(uid int64) *CreateResponse {
-					r, e := s.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", ForeignID: "fixture", Title: "Fixture", BookFormat: format, InstanceID: instanceID})
+	for _, legacy := range []bool{false, true} {
+		for _, format := range []string{BookFormatEbook, BookFormatAudiobook} {
+			for _, denied := range []bool{false, true} {
+				t.Run(fmt.Sprint(format, denied, legacy), func(t *testing.T) {
+					srv := jsonServer(t, map[string]string{"/api/v1/book": fmt.Sprintf(`[{"id":1,"foreignBookId":"fixture","mediaType":"%s","monitored":true,"statistics":{"bookFileCount":0}}]`, format), "/api/v1/queue": `{"records":[],"totalRecords":0}`})
+					s, owner := newChaptarrBookTestService(t, srv.URL)
+					requireApproval(t, s)
+					admin := createTestAdmin(t, s)
+					var instanceID string
+					if e := s.db.QueryRow("SELECT id FROM service_instances").Scan(&instanceID); e != nil {
+						t.Fatal(e)
+					}
+					reader := addDeliverySubscriber(t, s, instanceID)
+					create := func(uid int64) *CreateResponse {
+						r, e := s.CreateMediaRequest(uid, &CreateRequest{MediaType: "book", ForeignID: "fixture", Title: "Fixture", BookFormat: format, InstanceID: instanceID})
+						if e != nil {
+							t.Fatal(e)
+						}
+						return r
+					}
+					one := create(owner)
+					if got := create(reader); got.RequestID != one.RequestID {
+						t.Fatalf("not shared: %+v", got)
+					}
+					withdrawal, e := s.DeliveryAction(context.Background(), reader, one.RequestID, "cancel", "")
 					if e != nil {
 						t.Fatal(e)
 					}
-					return r
-				}
-				one := create(owner)
-				if got := create(reader); got.RequestID != one.RequestID {
-					t.Fatalf("not shared: %+v", got)
-				}
-				withdrawal, e := s.DeliveryAction(context.Background(), reader, one.RequestID, "cancel", "")
-				if e != nil {
-					t.Fatal(e)
-				}
-				if withdrawal.RequestID == one.RequestID {
-					t.Fatal("no withdrawal history")
-				}
-				if got := create(reader); got.RequestID != one.RequestID {
-					t.Fatalf("not rejoined: %+v", got)
-				}
-				if denied {
-					if e = s.DenyRequest(admin, one.RequestID, "Fixture denial"); e != nil {
+					if withdrawal.RequestID == one.RequestID {
+						t.Fatal("no withdrawal history")
+					}
+					if legacy {
+						if _, e = s.db.Exec("DELETE FROM book_request_withdrawals"); e != nil {
+							t.Fatal(e)
+						}
+					}
+					if got := create(reader); got.RequestID != one.RequestID {
+						t.Fatalf("not rejoined: %+v", got)
+					}
+					if denied {
+						if e = s.DenyRequest(admin, one.RequestID, "Fixture denial"); e != nil {
+							t.Fatal(e)
+						}
+					} else {
+						if _, e = s.db.Exec("UPDATE request_dispatch SET state='complete',code='requested',book_record_id=1 WHERE request_id=?", one.RequestID); e != nil {
+							t.Fatal(e)
+						}
+						if _, e = s.db.Exec("UPDATE request_log SET status='requested',park_reason=NULL WHERE id=?", one.RequestID); e != nil {
+							t.Fatal(e)
+						}
+					}
+					got, e := s.DeliveryStatus(reader, "book", "fixture", instanceID, nil, false)
+					if e != nil {
 						t.Fatal(e)
 					}
-				} else {
-					if _, e = s.db.Exec("UPDATE request_dispatch SET state='complete',code='requested',book_record_id=1 WHERE request_id=?", one.RequestID); e != nil {
+					want := "complete"
+					if denied {
+						want = "cancelled"
+					}
+					if len(got.Delivery) != 1 || got.Delivery[0].RequestID != one.RequestID || got.Delivery[0].State != want {
+						t.Fatalf("wrong terminal delivery: %+v", got)
+					}
+					status, e := s.GetUserBookStatusForInstance(reader, "fixture", instanceID)
+					if e != nil {
 						t.Fatal(e)
 					}
-					if _, e = s.db.Exec("UPDATE request_log SET status='requested',park_reason=NULL WHERE id=?", one.RequestID); e != nil {
-						t.Fatal(e)
+					if status.BookMonitoredOnly[format] != denied {
+						t.Fatalf("wrong terminal interest: %+v", status)
 					}
-				}
-				got, e := s.DeliveryStatus(reader, "book", "fixture", instanceID, nil, false)
-				if e != nil {
-					t.Fatal(e)
-				}
-				want := "complete"
-				if denied {
-					want = "cancelled"
-				}
-				if len(got.Delivery) != 1 || got.Delivery[0].RequestID != one.RequestID || got.Delivery[0].State != want {
-					t.Fatalf("wrong terminal delivery: %+v", got)
-				}
-				status, e := s.GetUserBookStatusForInstance(reader, "fixture", instanceID)
-				if e != nil {
-					t.Fatal(e)
-				}
-				if status.BookMonitoredOnly[format] != denied {
-					t.Fatalf("wrong terminal interest: %+v", status)
-				}
-			})
+				})
+			}
 		}
 	}
 }
@@ -708,5 +715,37 @@ func TestThirdReviewDenyDoesNotResetCompletedSibling(t *testing.T) {
 				t.Fatalf("sibling overwritten: %+v", status)
 			}
 		})
+	}
+}
+func TestFourthReviewStaleReverseAlias(t *testing.T) {
+	s, uid := newChaptarrBookTestService(t, "http://unused")
+	requireApproval(t, s)
+	var id string
+	if e := s.db.QueryRow("SELECT id FROM service_instances").Scan(&id); e != nil {
+		t.Fatal(e)
+	}
+	reader := addDeliverySubscriber(t, s, id)
+	key := "book-live:" + id
+	cache := func(c string) {
+		s.cacheBookProjection(key, &bookLiveProjection{Formats: map[string]map[string]string{"hc:100": {BookFormatEbook: StatusUnavailable}, "hc:101": {BookFormatEbook: StatusUnavailable}}, Identities: chaptarr.BookIdentityIndex{"native-book:hc:100": {"hc:100"}, "native-book:hc:101": {"hc:101"}, "hc-book:100": {"hc:100"}, "hc-book:101": {"hc:101"}, "gr-work:200": {c}}})
+	}
+	create := func(u int64, f string) *CreateResponse {
+		r, e := s.CreateMediaRequest(u, &CreateRequest{MediaType: "book", ForeignID: f, Title: "Fixture", BookFormat: BookFormatEbook, InstanceID: id})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return r
+	}
+	cache("hc:100")
+	first := create(uid, "gr:200")
+	s.libraryCache.Delete(key)
+	cache("hc:101")
+	second := create(reader, "hc:100")
+	if first.RequestID == second.RequestID {
+		t.Fatal("stale reverse alias merged distinct works")
+	}
+	s.libraryCache.Delete(key)
+	if got := create(reader, "hc:101"); got.RequestID != first.RequestID {
+		t.Fatalf("valid remapped alias lost on eviction: %v", got)
 	}
 }

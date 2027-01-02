@@ -1017,12 +1017,14 @@ class RequestService {
     String? instanceId,
     String? title,
     String? searchTerm,
+    bool fresh = false,
   }) async {
     try {
       final resp = await _backendDio.get(
         '/api/requests/book-status',
         queryParameters: {
           'foreign_id': foreignId,
+          if (fresh) 'fresh': true,
           if (title?.isNotEmpty == true) 'title': title,
           if (searchTerm?.isNotEmpty == true) 'q': searchTerm,
           if (instanceId != null && instanceId.isNotEmpty)

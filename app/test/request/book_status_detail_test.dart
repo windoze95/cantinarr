@@ -1754,6 +1754,8 @@ class _WaitingSubmitAdapter implements HttpClientAdapter {
 /// in-flight submissions; GETs (status checks) answer immediately.
 class _HeldSubmitAdapter implements HttpClientAdapter {
   final submissionOrder = <String>[];
+  bool holdSaved = false;
+  final saved = Completer<void>();
   final _held = <String, Completer<void>>{};
 
   @override
@@ -1763,6 +1765,7 @@ class _HeldSubmitAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     if (options.path == '/api/requests/delivery-status') {
+      if (holdSaved) await saved.future;
       return ResponseBody.fromString('{}', 404);
     }
     if (options.method != 'POST') {
@@ -1804,6 +1807,43 @@ class _HeldSubmitAdapter implements HttpClientAdapter {
 }
 
 void _concurrencyTests() {
+  for (final first in ['ebook', 'audiobook']) {
+    testWidgets('single checked library allows independent taps $first',
+        (tester) async {
+      final adapter = _HeldSubmitAdapter();
+      final second = first == 'ebook' ? 'audiobook' : 'ebook';
+      final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+        ..httpClientAdapter = adapter;
+      await tester.pumpWidget(ProviderScope(
+        overrides: [requestQuotasSupportedProvider.overrideWithValue(false)],
+        child: MaterialApp(home: Scaffold(body: BookFormatPanel(
+          foreignId: 'fb', title: 'Fixture', instanceId: 'one',
+          chooseRequestLibrary: true,
+          requestLibraries: const [LibraryChoice(id: 'one', name: 'One')],
+          service: RequestService(backendDio: dio),
+        ))),
+      ));
+      await tester.pumpAndSettle();
+      adapter.holdSaved = true;
+      await tester.tap(_row(first));
+      for (var n = 0; n < 50 && adapter.submissionOrder.isEmpty; n++) {
+        await tester.pump(const Duration(milliseconds: 1));
+      }
+      expect(adapter.submissionOrder, [first]);
+      await tester.tap(_row(first), warnIfMissed: false);
+      await tester.tap(_row(second));
+      for (var n = 0; n < 50 && adapter.submissionOrder.length < 2; n++) {
+        await tester.pump(const Duration(milliseconds: 1));
+      }
+      expect(adapter.submissionOrder, [first, second]);
+      adapter.release(first);
+      adapter.release(second);
+      adapter.saved.complete();
+      await tester.pumpAndSettle();
+    });
+  }
+
+
   testWidgets(
       'submitting one format leaves the other row tappable and both requests fly',
       (tester) async {

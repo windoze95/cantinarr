@@ -312,7 +312,7 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 		return nil, false, e
 	}
 	if req.MediaType == "book" && req.narration == nil && provider == "" {
-		if err = persistBookBindings(tx, instanceID, bookBindings); err != nil {
+		if err = persistBookBindings(tx, instanceID, foreignID, bookBindings); err != nil {
 			return nil, false, err
 		}
 	}
@@ -405,6 +405,18 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
  lease_token='',lease_until=0,message='',tag_label='',applied_at=NULL,updated_at=CURRENT_TIMESTAMP
  WHERE request_tag_jobs.state='cancelled'`, userID, f, id, id == createdID, userID, f, userID, f)
 			if err != nil {
+				return nil, false, err
+			}
+			// Legacy shared withdrawals had no provenance row. On explicit
+			// re-admission infer only matching cancelled history newer than
+			// the shared request, in the same library and exact stored work.
+			if _, err = tx.Exec(`INSERT INTO book_request_withdrawals(history_id,shared_id,format,superseded)
+ SELECT old.id,shared.id,?,1 FROM request_log old JOIN request_log shared ON shared.id=?
+ JOIN request_dispatch d ON d.request_id=old.id AND d.format=? AND d.state='cancelled'
+ WHERE old.id>shared.id AND old.user_id=? AND old.media_type='book' AND old.status='denied'
+ AND old.deny_reason='Cancelled' AND old.instance_id=shared.instance_id AND old.foreign_id=shared.foreign_id
+ AND NOT EXISTS(SELECT 1 FROM book_request_withdrawals w WHERE w.history_id=old.id AND w.format=d.format)
+ AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=old.id)`, f, id, f, userID); err != nil {
 				return nil, false, err
 			}
 			// A rejoin supersedes the withdrawal of this exact shared format.

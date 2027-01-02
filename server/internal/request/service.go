@@ -2850,6 +2850,27 @@ func (s *Service) GetUserBookStatus(userID int64, foreignID string) (*StatusResp
 // per-format Chaptarr truth for the selected authorized instance. Live file,
 // queue, and monitored state outrank pending/denied/history labels.
 func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requestedInstanceID string, lookupContext ...string) (*StatusResponse, error) {
+	if len(lookupContext) > 2 {
+		fresh := lookupContext[2] == "true"
+		lookupContext = lookupContext[:2]
+		if fresh {
+			client, id, err := s.resolveChaptarr(userID, requestedInstanceID)
+			if err != nil {
+				return nil, err
+			}
+			if client != nil {
+				projection, err := s.freshLiveBookProjection(client, id)
+				if err != nil {
+					return nil, err
+				}
+				if _, e := projection.Identities.Resolve(foreignID, nil); e == chaptarr.ErrBookIdentityAmbiguous {
+					known := false
+					return &StatusResponse{Status: StatusUnavailable, StatusKnown: &known, StatusUnknownReason: "identity_ambiguous"}, nil
+				}
+			}
+		}
+	}
+
 	if delivery, err := s.activeDeliveryStatus(userID, "book", foreignID, requestedInstanceID); err != nil || delivery != nil {
 		return delivery, err
 	}

@@ -19,13 +19,19 @@ func bookIdentityWhereWithBindings(db identityReader, instanceID, foreignID stri
 	rows, err := db.Query(`SELECT DISTINCT r.foreign_id,d.canonical_foreign_id
  FROM request_log r JOIN request_dispatch d ON d.request_id=r.id
  WHERE r.media_type='book' AND r.instance_id=? AND COALESCE(r.foreign_id,'')!=''
- AND d.canonical_foreign_id!='' AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)
+ AND d.canonical_foreign_id!='' AND NOT EXISTS(SELECT 1 FROM book_request_identity_bindings b WHERE b.instance_id=r.instance_id AND b.foreign_id=r.foreign_id) AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)
  UNION SELECT foreign_id,canonical_foreign_id FROM book_request_identity_bindings WHERE instance_id=?`, instanceID, instanceID)
 	if err != nil {
 		return "", nil, err
 	}
 	links := map[string]map[string]bool{}
 	add := func(a, b string) {
+		if b == "" {
+			return
+		}
+		if current, ok := group[a]; ok && current != b {
+			return
+		}
 		if links[a] == nil {
 			links[a] = map[string]bool{}
 		}
@@ -50,7 +56,9 @@ func bookIdentityWhereWithBindings(db identityReader, instanceID, foreignID stri
 		return "r.foreign_id=?", []any{foreignID}, nil
 	} else {
 		for alias, canonical := range group {
-			add(alias, canonical)
+			if canonical != "" {
+				add(alias, canonical)
+			}
 		}
 	}
 	canonical := foreignID
@@ -96,10 +104,9 @@ func (s *Service) projectedBookBindings(instanceID, foreignID string) (map[strin
 	if err != nil {
 		return group, err == chaptarr.ErrBookIdentityAmbiguous
 	}
-	if canonical == "" || projection.Unresolved[canonical] {
-		return group, false
+	if canonical != "" && !projection.Unresolved[canonical] {
+		group[foreignID] = canonical
 	}
-	group[foreignID] = canonical
 	for key := range projection.Identities {
 		var candidate string
 		switch {
@@ -112,14 +119,42 @@ func (s *Service) projectedBookBindings(instanceID, foreignID string) (map[strin
 		default:
 			continue
 		}
-		if bound, e := projection.Identities.Resolve(candidate, nil); e == nil && bound == canonical {
+		if bound, e := projection.Identities.Resolve(candidate, nil); e == nil && bound != "" && !projection.Unresolved[bound] {
 			group[candidate] = bound
+		} else if e == chaptarr.ErrBookIdentityAmbiguous || (bound != "" && projection.Unresolved[bound]) {
+			group[candidate] = ""
 		}
 	}
 	return group, false
 }
-func persistBookBindings(tx *sql.Tx, instanceID string, group map[string]string) error {
+func persistBookBindings(tx *sql.Tx, instanceID, foreignID string, group map[string]string) error {
+	rows, err := tx.Query(`SELECT DISTINCT foreign_id FROM book_request_identity_bindings WHERE instance_id=?`, instanceID)
+	if err != nil {
+		return err
+	}
+	prior := map[string]bool{}
+	for rows.Next() {
+		var alias string
+		if err = rows.Scan(&alias); err != nil {
+			rows.Close()
+			return err
+		}
+		prior[alias] = true
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
 	for alias, canonical := range group {
+		if !prior[alias] && (canonical == "" || canonical != group[foreignID]) {
+			continue
+		}
+		if _, err := tx.Exec(`DELETE FROM book_request_identity_bindings WHERE instance_id=? AND foreign_id=? AND canonical_foreign_id!=?`, instanceID, alias, canonical); err != nil {
+			return err
+		}
+		// An empty binding is a durable cut for an ambiguous alias. It must
+		// not resurrect a stale dispatch link after the projection expires.
 		if _, err := tx.Exec(`INSERT INTO book_request_identity_bindings(instance_id,foreign_id,canonical_foreign_id) VALUES(?,?,?) ON CONFLICT DO NOTHING`, instanceID, alias, canonical); err != nil {
 			return err
 		}

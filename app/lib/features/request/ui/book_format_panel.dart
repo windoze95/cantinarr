@@ -255,7 +255,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     super.dispose();
   }
 
-  Future<void> _check() async {
+  Future<void> _check({bool fresh = false}) async {
     _activeChecks++;
     final foreignId = widget.foreignId;
     final generation = ++_checkGeneration;
@@ -265,6 +265,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
         instanceId: _instanceId,
         title: widget.title,
         searchTerm: widget.searchTerm,
+        fresh: fresh,
       );
       if (!mounted ||
           generation != _checkGeneration ||
@@ -444,6 +445,8 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
     setState(() => _inFlight.addAll(selected));
     try {
       if (target != null) {
+        final needsRevalidation =
+            target != _instanceId || widget.requestLibraries.length > 1;
         if (target != _instanceId) {
           _checkGeneration++;
           _savedGeneration++;
@@ -459,8 +462,8 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
         }
         // The chooser was opened against an earlier status/grant snapshot.
         // Revalidate even when the selected library did not change.
-        await _check();
-        final permissionCurrent =
+        if (needsRevalidation) await _check(fresh: true);
+        final permissionCurrent = !needsRevalidation ||
             await _checkSaved(requireCurrentPermission: true);
         if (!mounted || requestKey != (widget.foreignId, widget.instanceId)) {
           return;
@@ -468,7 +471,7 @@ class _BookFormatPanelState extends State<BookFormatPanel> {
         if (!permissionCurrent ||
             !widget.requestLibraries.any((library) => library.id == target) ||
             !_canRequest(_detail, format)) {
-          _announce(_formatOutcome(format, _detail.statusFor(format)));
+          _announce(_formatOutcome(format, RequestStatus.unavailable));
           return;
         }
       }

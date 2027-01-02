@@ -225,3 +225,36 @@ func TestBibliographyKeepsDistinctRecordsAndSortsUnconfirmedDatesLast(t *testing
 		t.Fatalf("wrong order or metadata lost: %+v", titles)
 	}
 }
+
+func TestFourthReviewFreshConfirmationIgnoresStaleProjection(t *testing.T) {
+	var ambiguous atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/book":
+			if ambiguous.Load() {
+				fmt.Fprint(w, `[{"id":71,"foreignBookId":"hc:100","goodreadsWorkId":"gr:200","mediaType":"ebook"},{"id":74,"foreignBookId":"hc:101","goodreadsWorkId":"gr:200","mediaType":"ebook"}]`)
+			} else {
+				fmt.Fprint(w, `[{"id":71,"foreignBookId":"hc:100","goodreadsWorkId":"gr:200","mediaType":"ebook"}]`)
+			}
+		case "/api/v1/queue":
+			fmt.Fprint(w, `{"records":[]}`)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer srv.Close()
+	s, uid := newChaptarrBookTestService(t, srv.URL)
+	initial, e := s.GetUserBookStatusForInstance(uid, "gr:200", "", "Fixture", "")
+	if e != nil || initial.StatusKnown != nil && !*initial.StatusKnown {
+		t.Fatalf("initial status: %+v %v", initial, e)
+	}
+	ambiguous.Store(true)
+	fresh, e := s.GetUserBookStatusForInstance(uid, "gr:200", "", "Fixture", "", "true")
+	if e != nil || fresh.StatusKnown == nil || *fresh.StatusKnown || fresh.StatusUnknownReason != "identity_ambiguous" {
+		t.Fatalf("stale confirmation: %+v %v", fresh, e)
+	}
+	var count int
+	if e = s.db.QueryRow("SELECT count(*) FROM request_log").Scan(&count); e != nil || count != 0 {
+		t.Fatalf("unexpected saved request: %d %v", count, e)
+	}
+}
