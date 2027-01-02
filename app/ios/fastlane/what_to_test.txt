@@ -3,3 +3,5 @@ On an iPad with the sidebar visible, open TV Shows and scroll down. Tap the Cant
 Collapse it again and reopen the app. Check that the sidebar stays compact. If you have multiple libraries or pending approvals, check that you can switch instances and open the relevant queues without expanding the sidebar.
 
 Narrow the window or switch to an iPhone. Check that the drawer and bottom navigation work as before.
+
+On a disposable server, open an unrequested book and tap eBook and Audiobook separately while the first delivery refresh is delayed. Verify both acknowledgements, one saved request per format, and that no duplicate request is offered. With two assigned libraries, open the picker and revoke access or introduce an ambiguous match before confirmation; verify no request is submitted.

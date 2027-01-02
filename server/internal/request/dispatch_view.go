@@ -171,10 +171,38 @@ func (s *Service) deliveryResponse(userID int64, ids []int64, title, instanceID 
 			out.Title = strings.TrimSpace(savedTitle)
 		}
 		for _, d := range states {
+			if mediaType == "book" && d.State == "cancelled" && len(ids) > 1 {
+				var superseded bool
+				if err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM book_request_withdrawals WHERE history_id=? AND format=? AND superseded=1)`, id, d.Format).Scan(&superseded); err != nil {
+					return nil, err
+				}
+				if superseded {
+					continue
+				}
+			}
 			// Callers pass newest requests first. An old cancellation must never
 			// replace a later request, and a subscriber only owns their formats.
-			if seen[d.Format] || (subscribedFormat != "" && !bookFormatIncludes(subscribedFormat, d.Format)) {
+			if subscribedFormat != "" && !bookFormatIncludes(subscribedFormat, d.Format) {
 				continue
+			}
+			if seen[d.Format] {
+				// A reader may rejoin a still-active shared request whose ID
+				// predates their withdrawal history. Prefer current interest
+				// over that history, but only within the subscribed format.
+				if mediaType != "book" || stored != StatusPending || d.State == "cancelled" || d.State == "complete" || subscribedFormat == "" {
+					continue
+				}
+				replaced := false
+				for i, previous := range out.Delivery {
+					if previous.Format == d.Format && previous.State == "cancelled" {
+						out.Delivery = append(out.Delivery[:i], out.Delivery[i+1:]...)
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					continue
+				}
 			}
 			seen[d.Format] = true
 			d.CanManage = admin || ownerID == userID
@@ -235,6 +263,17 @@ func (s *Service) deliveryResponse(userID int64, ids []int64, title, instanceID 
 				out.BookFormatWaits[d.Format] = BookFormatWait{Reason: reason, WaitingSince: requestedAt, LastAttemptAt: d.LastAttemptAt}
 			}
 		}
+	}
+	if len(out.Delivery) > 0 && out.Delivery[0].Format != "" {
+		// Superseded withdrawal rows are still history, but may not be
+		// the ID an aggregate response presents for the visible delivery.
+		var latest int64
+		for _, d := range out.Delivery {
+			if d.RequestID > latest {
+				latest = d.RequestID
+			}
+		}
+		out.RequestID = latest
 	}
 	return out, nil
 }
@@ -401,6 +440,14 @@ func (s *Service) DeliveryStatus(userID int64, mediaType, foreignID, instanceID 
 		where = `r.catalog_provider=? AND r.catalog_id=?`
 		args = []any{mediaType, id, provider, sourceID}
 	}
+	if mediaType == "book" && ref == nil {
+		where, args, err = s.bookIdentityWhere(s.db, id, foreignID)
+		if err != nil {
+			return nil, err
+		}
+		where += " AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)"
+		args = append([]any{mediaType, id}, args...)
+	}
 	if mediaType == "music" {
 		where, args, err = musicIdentityWhere(s.db, id, foreignID, provider, sourceID)
 		if err != nil {
@@ -448,7 +495,7 @@ func (s *Service) DeliveryStatus(userID int64, mediaType, foreignID, instanceID 
 		}
 	}
 	if len(includeLive) == 0 || includeLive[0] {
-		s.overlayDeliveryTruth(userID, mediaType, foreignID, out)
+		s.overlayDeliveryTruth(userID, mediaType, foreignID, out, instanceID)
 	} else {
 		savedDeliveryState(out)
 	}
@@ -461,9 +508,19 @@ func (s *Service) DeliveryStatus(userID int64, mediaType, foreignID, instanceID 
 // activeDeliveryStatus overlays durable intent only while delivery is pending.
 // Once delivery completes, the existing status path recomputes live truth.
 func (s *Service) activeDeliveryStatus(userID int64, mediaType, foreignID, instanceID string) (*StatusResponse, error) {
-	if mediaType != "music" {
+	if mediaType == "book" {
+		id, err := s.deliveryInstance(userID, mediaType, instanceID)
+		if err != nil {
+			return nil, nil
+		} // normal status path handles missing provider and legacy records
+		where, args, err := s.bookIdentityWhere(s.db, id, foreignID)
+		if err != nil {
+			return nil, nil
+		} // normal status path reports ambiguous identity
+		args = append([]any{id}, args...)
+		args = append(args, userID, userID)
 		var count int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM request_dispatch d JOIN request_log r ON r.id=d.request_id WHERE r.media_type=? AND r.foreign_id=? AND r.status='pending' AND d.state NOT IN ('complete','cancelled') AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id) AND (r.user_id=? OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=?))`, mediaType, foreignID, userID, userID).Scan(&count); err != nil {
+		if err = s.db.QueryRow(`SELECT COUNT(*) FROM request_dispatch d JOIN request_log r ON r.id=d.request_id WHERE r.media_type='book' AND r.instance_id=? AND `+where+` AND r.status='pending' AND d.state NOT IN ('complete','cancelled') AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id) AND (r.user_id=? OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=?))`, args...).Scan(&count); err != nil {
 			return nil, err
 		}
 		if count == 0 {
@@ -482,5 +539,5 @@ func (s *Service) activeDeliveryStatus(userID int64, mediaType, foreignID, insta
 	if !active {
 		return nil, nil
 	}
-	return &StatusResponse{NarrationBookID: saved.NarrationBookID, RequestID: saved.RequestID, CatalogRef: saved.CatalogRef, Delivery: saved.Delivery, Status: saved.Status, StatusKnown: saved.StatusKnown, StatusUnknownReason: saved.StatusUnknownReason, BookFormats: saved.BookFormats, BookFormatWaits: saved.BookFormatWaits, CanonicalForeignID: saved.CanonicalForeignID}, nil
+	return &StatusResponse{NarrationBookID: saved.NarrationBookID, RequestID: saved.RequestID, CatalogRef: saved.CatalogRef, Delivery: saved.Delivery, Status: saved.Status, StatusKnown: saved.StatusKnown, StatusUnknownReason: saved.StatusUnknownReason, BookFormats: saved.BookFormats, BookMonitoredOnly: saved.BookMonitoredOnly, BookFormatWaits: saved.BookFormatWaits, CanonicalForeignID: saved.CanonicalForeignID}, nil
 }

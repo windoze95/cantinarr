@@ -1,3 +1,5 @@
 Cantinarr 1.4.2
 
 With Cantinarr server 1.4.2, admins can remove users whose requests are settled. If unfinished work blocks removal, the app explains what to review before trying again. Request and issue history keep the user's name and mark it as deleted.
+
+Book requests track eBook and audiobook independently, including pending approval, cancellation, and requesting again without leaving the page. Unverified availability or permission no longer leaves stale request controls enabled.

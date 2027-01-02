@@ -131,6 +131,9 @@ func (s *Service) createCatalogRequest(userID int64, req *CreateRequest, eff eff
 	lockKey := instanceID + "\x00" + provider + ":" + sourceID + ":" + foreignID
 	if req.MediaType == "music" {
 		lockKey = instanceID + "\x00music-intake"
+	} else if req.MediaType == "book" {
+		// Verified aliases can share one pending unit, so serialize per library.
+		lockKey = instanceID + "\x00book-intake"
 	}
 	lock := s.bookLock(lockKey)
 	lock.Lock()
@@ -174,6 +177,7 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 	}
 	defer tx.Rollback()
 	covered := map[string]int64{}
+	var bookBindings map[string]string
 	legacy := map[int64]struct{ format, park string }{}
 	query := `SELECT r.id,COALESCE(r.book_format,'both'),COALESCE(r.park_reason,''),EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id) FROM request_log r
  WHERE r.media_type=? AND COALESCE(r.instance_id,'')=? AND (?!='' OR COALESCE(r.foreign_id,'')=? OR EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id AND d.canonical_foreign_id=?))
@@ -192,6 +196,16 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 		query = `SELECT r.id,r.book_format,COALESCE(r.park_reason,''),1 FROM request_log r JOIN request_narrations n ON n.request_id=r.id
  WHERE r.user_id=? AND r.instance_id=? AND r.foreign_id=? AND n.choice_key=? AND r.status='pending' ORDER BY r.id`
 		args = []any{userID, instanceID, foreignID, req.narration.Key}
+	}
+	if req.MediaType == "book" && req.narration == nil && provider == "" {
+		var ambiguous bool
+		bookBindings, ambiguous = s.projectedBookBindings(instanceID, foreignID)
+		where, identityArgs, e := bookIdentityWhereWithBindings(tx, instanceID, foreignID, bookBindings, ambiguous)
+		if e != nil {
+			return nil, false, e
+		}
+		query = `SELECT r.id,COALESCE(r.book_format,'both'),COALESCE(r.park_reason,''),EXISTS(SELECT 1 FROM request_dispatch d WHERE d.request_id=r.id) FROM request_log r WHERE r.media_type='book' AND r.instance_id=? AND r.status='pending' AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id) AND ` + where + ` ORDER BY r.id`
+		args = append([]any{instanceID}, identityArgs...)
 	}
 	if req.MediaType == "music" {
 		where, identityArgs, e := musicIdentityWhere(tx, instanceID, foreignID, provider, sourceID)
@@ -297,6 +311,12 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
 	if e := preview.Failure(); e != nil {
 		return nil, false, e
 	}
+	if req.MediaType == "book" && req.narration == nil && provider == "" {
+		if err = persistBookBindings(tx, instanceID, foreignID, bookBindings); err != nil {
+			return nil, false, err
+		}
+	}
+
 	for id, row := range legacy {
 		// Revisited pre-upgrade requests retain their approval/import gate.
 		state := "approval"
@@ -385,6 +405,23 @@ func (s *Service) saveDelivery(userID int64, req *CreateRequest, instanceID, for
  lease_token='',lease_until=0,message='',tag_label='',applied_at=NULL,updated_at=CURRENT_TIMESTAMP
  WHERE request_tag_jobs.state='cancelled'`, userID, f, id, id == createdID, userID, f, userID, f)
 			if err != nil {
+				return nil, false, err
+			}
+			// Legacy shared withdrawals had no provenance row. On explicit
+			// re-admission infer only matching cancelled history newer than
+			// the shared request, in the same library and exact stored work.
+			if _, err = tx.Exec(`INSERT INTO book_request_withdrawals(history_id,shared_id,format,superseded)
+ SELECT old.id,shared.id,?,1 FROM request_log old JOIN request_log shared ON shared.id=?
+ JOIN request_dispatch d ON d.request_id=old.id AND d.format=? AND d.state='cancelled'
+ WHERE old.id>shared.id AND old.user_id=? AND old.media_type='book' AND old.status='denied'
+ AND old.deny_reason='Cancelled' AND old.instance_id=shared.instance_id AND old.foreign_id=shared.foreign_id
+ AND NOT EXISTS(SELECT 1 FROM book_request_withdrawals w WHERE w.history_id=old.id AND w.format=d.format)
+ AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=old.id)`, f, id, f, userID); err != nil {
+				return nil, false, err
+			}
+			// A rejoin supersedes the withdrawal of this exact shared format.
+			if _, err = tx.Exec(`UPDATE book_request_withdrawals SET superseded=1
+     WHERE shared_id=? AND format=? AND history_id IN (SELECT id FROM request_log WHERE user_id=?)`, id, f, userID); err != nil {
 				return nil, false, err
 			}
 			_, err = tx.Exec(`INSERT INTO book_request_waiters(request_id,user_id,book_format) VALUES (?,?,?)

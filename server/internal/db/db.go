@@ -179,6 +179,24 @@ CREATE TABLE IF NOT EXISTS book_request_waiters (
     PRIMARY KEY (request_id, user_id)
 );
 
+-- Explicitly verified provider aliases survive projection eviction and restart.
+CREATE TABLE IF NOT EXISTS book_request_identity_bindings (
+    instance_id TEXT NOT NULL REFERENCES service_instances(id) ON DELETE CASCADE,
+    foreign_id TEXT NOT NULL,
+    canonical_foreign_id TEXT NOT NULL,
+    PRIMARY KEY(instance_id,foreign_id,canonical_foreign_id)
+);
+
+-- Withdrawal history remains discoverable, but a rejoin of the very same
+-- shared request supersedes only the admitted format's cancellation.
+CREATE TABLE IF NOT EXISTS book_request_withdrawals (
+    history_id INTEGER NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
+    shared_id INTEGER NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
+    format TEXT NOT NULL,
+    superseded INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(history_id,format)
+);
+
 CREATE TABLE IF NOT EXISTS deleted_book_request_waiters (
     request_id INTEGER NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES deleted_users(id),

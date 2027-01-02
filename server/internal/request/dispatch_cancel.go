@@ -105,6 +105,11 @@ func (s *Service) cancelDelivery(userID, id int64, r *resolvedRequest, admin boo
 			return nil, e
 		}
 		for _, format := range expandBookFormat(requested) {
+			if _, err = tx.Exec(`INSERT INTO book_request_withdrawals(history_id,shared_id,format)
+    SELECT ?,?,format FROM request_dispatch WHERE request_id=? AND format=? AND state!='complete'`, responseID, id, id, format); err != nil {
+				return nil, err
+			}
+
 			if _, err = tx.Exec(`INSERT INTO request_dispatch(request_id,format,state,code,message) SELECT ?,format,CASE WHEN state='complete' THEN state ELSE 'cancelled' END,code,'' FROM request_dispatch WHERE request_id=? AND format=?`, responseID, id, format); err != nil {
 				return nil, err
 			}

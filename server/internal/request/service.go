@@ -655,6 +655,7 @@ type CreateResponse struct {
 	Status               string                `json:"status"`
 	Title                string                `json:"title"`
 	BookFormats          map[string]string     `json:"book_formats,omitempty"`
+	BookMonitoredOnly    map[string]bool       `json:"book_monitored_only,omitempty"`
 	// BookFormatWaits explains, per format, a book_formats entry that reads
 	// "requested" only because the server is finishing it unattended.
 	BookFormatWaits map[string]BookFormatWait `json:"book_format_waits,omitempty"`
@@ -693,6 +694,10 @@ type StatusResponse struct {
 	// after one is requested. Only populated for book status; nil (omitted) for
 	// movies/TV. A stored "both" request covers both formats.
 	BookFormats map[string]string `json:"book_formats,omitempty"`
+	// BookMonitoredOnly marks monitored formats for which this reader has no
+	// current request or subscription. Denied or cancelled history is not interest. Keep legacy BookFormats unchanged for
+	// older clients; the marker lets newer clients register their own interest.
+	BookMonitoredOnly map[string]bool `json:"book_monitored_only,omitempty"`
 	// BookFormatWaits explains, per format, a book_formats entry that reads
 	// "requested" only because the server is finishing it unattended. It is
 	// populated strictly after the live overlay, so a format the library has
@@ -2847,6 +2852,27 @@ func (s *Service) GetUserBookStatus(userID int64, foreignID string) (*StatusResp
 // per-format Chaptarr truth for the selected authorized instance. Live file,
 // queue, and monitored state outrank pending/denied/history labels.
 func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requestedInstanceID string, lookupContext ...string) (*StatusResponse, error) {
+	if len(lookupContext) > 2 {
+		fresh := lookupContext[2] == "true"
+		lookupContext = lookupContext[:2]
+		if fresh {
+			client, id, err := s.resolveChaptarr(userID, requestedInstanceID)
+			if err != nil {
+				return nil, err
+			}
+			if client != nil {
+				projection, err := s.freshLiveBookProjection(client, id)
+				if err != nil {
+					return nil, err
+				}
+				if _, e := projection.Identities.Resolve(foreignID, nil); e == chaptarr.ErrBookIdentityAmbiguous {
+					known := false
+					return &StatusResponse{Status: StatusUnavailable, StatusKnown: &known, StatusUnknownReason: "identity_ambiguous"}, nil
+				}
+			}
+		}
+	}
+
 	if delivery, err := s.activeDeliveryStatus(userID, "book", foreignID, requestedInstanceID); err != nil || delivery != nil {
 		return delivery, err
 	}
@@ -2859,9 +2885,26 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT COALESCE(d.format,r.book_format, 'both'), r.status, COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0), COALESCE(r.park_reason,''), r.requested_at FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE (r.user_id = ? OR r.status = 'pending') AND r.foreign_id = ? AND r.media_type = 'book'"
-	query += " AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)"
-	args := []interface{}{userID, foreignID}
+	query := "SELECT COALESCE(d.format,r.book_format, 'both'), r.status, COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0), COALESCE(r.park_reason,''), r.requested_at FROM request_log r LEFT JOIN request_dispatch d ON d.request_id=r.id WHERE (r.user_id = ? OR r.status = 'pending' OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=? AND bw.book_format IN (COALESCE(d.format,r.book_format,'both'),'both'))) AND r.media_type = 'book'"
+	query += " AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id) AND NOT EXISTS(SELECT 1 FROM book_request_withdrawals w WHERE w.history_id=r.id AND w.format=d.format AND w.superseded=1)"
+	args := []any{userID, userID}
+	if instanceID != "" {
+		where, identityArgs, e := s.bookIdentityWhere(s.db, instanceID, foreignID)
+		if e != nil {
+			if errors.Is(e, chaptarr.ErrBookIdentityAmbiguous) {
+				known := false
+				return &StatusResponse{Status: StatusUnavailable, StatusKnown: &known, StatusUnknownReason: "identity_ambiguous"}, nil
+			}
+			return nil, e
+		}
+		query += " AND ((r.instance_id=? AND " + where + ") OR r.foreign_id=?)"
+		args = append(args, instanceID)
+		args = append(args, identityArgs...)
+		args = append(args, foreignID)
+	} else {
+		query += " AND r.foreign_id=?"
+		args = append(args, foreignID)
+	}
 	if instanceID != "" {
 		if requestedInstanceID != "" {
 			// An explicit selection must never absorb unscoped legacy history from
@@ -2930,6 +2973,7 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 		return nil, fmt.Errorf("read book request status: %w", err)
 	}
 	canonicalForeignID := ""
+	monitoredOnly := map[string]bool{}
 	narrationBookID := 0
 	if client != nil {
 		projection, lerr := s.liveBookProjectionCached(client, instanceID)
@@ -2976,6 +3020,15 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 			loggedStatus, logged := formats[format]
 			if exists && liveStatus != StatusUnavailable {
 				formats[format] = liveStatus
+				if liveStatus == StatusRequested {
+					hasRequest, err := s.bookFormatHasReaderRequest(userID, instanceID, requestedInstanceID, foreignID, canonicalForeignID, format, projection)
+					if err != nil {
+						return nil, err
+					}
+					if !hasRequest {
+						monitoredOnly[format] = true
+					}
+				}
 				continue
 			}
 			if !logged {
@@ -3009,9 +3062,98 @@ func (s *Service) GetUserBookStatusForInstance(userID int64, foreignID, requeste
 	if len(formats) == 0 {
 		return &StatusResponse{Status: StatusUnavailable, NarrationBookID: narrationBookID}, nil
 	}
-	resp := &StatusResponse{BookFormats: formats, BookFormatWaits: waits, CanonicalForeignID: canonicalForeignID, NarrationBookID: narrationBookID}
+	resp := &StatusResponse{BookFormats: formats, BookMonitoredOnly: monitoredOnly, BookFormatWaits: waits, CanonicalForeignID: canonicalForeignID, NarrationBookID: narrationBookID}
 	resp.Status = collapseBookStatuses(formats, collapsed)
 	return resp, nil
+}
+
+// bookFormatHasReaderRequest checks only this reader's current interest, not
+// the shared monitor or queue flags. The selected instance and concrete
+// format remain scoped; a persisted record ID can survive a provider re-key.
+func (s *Service) bookFormatHasReaderRequest(userID int64, instanceID, requestedInstanceID, foreignID, canonicalID, format string, projection *bookLiveProjection) (bool, error) {
+	query := `SELECT COALESCE(r.foreign_id,''), COALESCE(d.canonical_foreign_id,''), COALESCE(NULLIF(d.book_record_id,0),r.book_record_id,0),
+        r.status, COALESCE(d.state,''), COALESCE(r.instance_id,''), EXISTS(SELECT 1 FROM book_request_waiters current WHERE current.request_id=r.id AND current.user_id=? AND current.book_format IN (?, 'both'))
+        FROM request_log r LEFT JOIN request_dispatch d ON d.request_id = r.id
+        WHERE r.media_type='book' AND COALESCE(d.format,r.book_format,'both') IN (?, 'both')
+          AND ((r.user_id=? AND NOT EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=r.user_id))
+               OR EXISTS(SELECT 1 FROM book_request_waiters bw WHERE bw.request_id=r.id AND bw.user_id=? AND bw.book_format IN (?, 'both')))
+          AND NOT EXISTS(SELECT 1 FROM request_narrations n WHERE n.request_id=r.id)
+ AND NOT EXISTS(SELECT 1 FROM book_request_withdrawals w WHERE w.history_id=r.id AND w.format=d.format AND w.superseded=1)`
+	args := []any{userID, format, format, userID, userID, format}
+	if instanceID != "" {
+		if requestedInstanceID != "" {
+			query += " AND r.instance_id=?"
+		} else {
+			query += " AND (r.instance_id=? OR r.instance_id IS NULL)"
+		}
+		args = append(args, instanceID)
+	} else if requestedInstanceID != "" {
+		query += " AND r.instance_id=?"
+		args = append(args, requestedInstanceID)
+	}
+	aliases := map[string]bool{}
+	if instanceID != "" {
+		_, identityArgs, e := s.bookIdentityWhere(s.db, instanceID, foreignID)
+		if e != nil {
+			return false, e
+		}
+		for _, v := range identityArgs {
+			if id, ok := v.(string); ok {
+				aliases[id] = true
+			}
+		}
+	}
+	query += " ORDER BY r.id DESC"
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return false, fmt.Errorf("query reader book interest: %w", err)
+	}
+	defer rows.Close()
+	matches := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		if id == foreignID || id == canonicalID {
+			return true
+		}
+		if projection != nil {
+			bound, e := projection.Identities.Resolve(id, nil)
+			return e == nil && bound != "" && (bound == foreignID || bound == canonicalID)
+		}
+		return false
+	}
+	ended := false
+	for rows.Next() {
+		var selected, canonical, status, state, rowInstance string
+		var recordID int
+		var subscribed bool
+		if err := rows.Scan(&selected, &canonical, &recordID, &status, &state, &rowInstance, &subscribed); err != nil {
+			return false, err
+		}
+		matched := matches(selected) || matches(canonical) ||
+			(rowInstance == instanceID && (aliases[selected] || aliases[canonical]))
+		if rec, ok := projection.recordByID(recordID); ok && rec.Format == format && matches(rec.ForeignID) {
+			matched = true
+		}
+		if !matched {
+			continue
+		}
+		if state == "complete" && !ended && subscribed {
+			return true, nil
+		}
+		if status == StatusDenied || state == "cancelled" {
+			ended = true
+			continue
+		}
+		if status != StatusPending && status != StatusRequested {
+			continue
+		}
+		// Only a real pending subscription may supersede newer ended history.
+		if !ended || (status == StatusPending && state != "complete" && subscribed) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 const bookLiveProjectionTTL = 15 * time.Second
@@ -5046,10 +5188,36 @@ func (s *Service) DenyRequest(adminID, requestID int64, reason string) error {
 			if subscriber.UserID == r.userID {
 				continue
 			}
+			// A shared reader's completed sibling has its own terminal result.
+			// Record a denial only for formats which this decision cancels.
+			deniedFormat := subscriber.BookFormat
+			var dispatchCount int
+			if err = tx.QueryRow(`SELECT COUNT(*) FROM request_dispatch WHERE request_id=?`, requestID).Scan(&dispatchCount); err != nil {
+				return err
+			}
+			if dispatchCount > 0 {
+				deniedFormat = ""
+				for _, f := range expandBookFormat(subscriber.BookFormat) {
+					var cancelled bool
+					if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM request_dispatch WHERE request_id=? AND format=? AND state='cancelled')`, requestID, f).Scan(&cancelled); err != nil {
+						return err
+					}
+					if cancelled {
+						if deniedFormat == "" {
+							deniedFormat = f
+						} else {
+							deniedFormat = BookFormatBoth
+						}
+					}
+				}
+				if deniedFormat == "" {
+					continue
+				}
+			}
 			if _, err := tx.Exec(
 				`INSERT INTO request_log (user_id, tmdb_id, foreign_id, book_format, instance_id, media_type, title, status, deny_reason, approved_by, decided_at)
 				 VALUES (?, 0, ?, ?, ?, 'book', ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-				subscriber.UserID, r.foreignID, subscriber.BookFormat, sqlNullStr(r.instanceID), r.title, StatusDenied, sqlNullStr(reason), adminID,
+				subscriber.UserID, r.foreignID, deniedFormat, sqlNullStr(r.instanceID), r.title, StatusDenied, sqlNullStr(reason), adminID,
 			); err != nil {
 				return fmt.Errorf("store waiter denial: %w", err)
 			}

@@ -197,6 +197,10 @@ class BookRequestStatusDetail {
   final RequestStatus status;
   final Map<BookRequestFormat, RequestStatus> formats;
 
+  /// Explicit server proof that the record is monitored but this reader has
+  /// no request. Missing on older servers: retain the old fail-safe behavior.
+  final Set<BookRequestFormat> monitoredOnly;
+
   /// Per-format explanations for a [RequestStatus.requested] the library cannot
   /// back with a record yet. Empty on older servers, which is why a missing
   /// wait must never be read as "definitely not waiting" — only as "no reason
@@ -216,6 +220,7 @@ class BookRequestStatusDetail {
     this.narrationBookId,
     this.status = RequestStatus.unavailable,
     this.formats = const {},
+    this.monitoredOnly = const {},
     this.formatWaits = const {},
     this.ownership,
     this.isKnown = true,
@@ -260,6 +265,7 @@ class BookRequestStatusDetail {
                     entry.key: entry.value,
               }
             : formats,
+        monitoredOnly: identityAmbiguous ? const {} : monitoredOnly,
         formatWaits: formatWaits,
         ownership: identityAmbiguous ? null : ownership,
         isKnown: isKnown && ownershipStatusKnown && !identityAmbiguous,
@@ -285,16 +291,18 @@ class BookRequestStatusDetail {
     if (owned?.downloaded ?? false) return RequestStatus.available;
 
     final server = formats[format];
+    if (monitoredOnly.contains(format) && server == RequestStatus.requested) {
+      return isKnown ? RequestStatus.unavailable : null;
+    }
     if (server == RequestStatus.available ||
         server == RequestStatus.downloading ||
         server == RequestStatus.requested ||
         server == RequestStatus.partial) {
       return server == RequestStatus.partial ? RequestStatus.requested : server;
     }
+    if (server == RequestStatus.pending) return server;
     if (owned?.monitored ?? false) return RequestStatus.requested;
-    if (server == RequestStatus.pending || server == RequestStatus.denied) {
-      return server;
-    }
+    if (server == RequestStatus.denied) return server;
     if (!isKnown) return null;
     return RequestStatus.unavailable;
   }
@@ -1009,12 +1017,14 @@ class RequestService {
     String? instanceId,
     String? title,
     String? searchTerm,
+    bool fresh = false,
   }) async {
     try {
       final resp = await _backendDio.get(
         '/api/requests/book-status',
         queryParameters: {
           'foreign_id': foreignId,
+          if (fresh) 'fresh': true,
           if (title?.isNotEmpty == true) 'title': title,
           if (searchTerm?.isNotEmpty == true) 'q': searchTerm,
           if (instanceId != null && instanceId.isNotEmpty)
@@ -1081,7 +1091,21 @@ class RequestService {
       final canonical = rawCanonical is String && rawCanonical.trim().isNotEmpty
           ? rawCanonical.trim()
           : null;
+      final monitoredOnly = <BookRequestFormat>{};
+      final monitoredRaw = data['book_monitored_only'];
+      if (monitoredRaw is Map) {
+        for (final format in [
+          BookRequestFormat.ebook,
+          BookRequestFormat.audiobook
+        ]) {
+          if (monitoredRaw[format.value] == true &&
+              formats[format] == RequestStatus.requested) {
+            monitoredOnly.add(format);
+          }
+        }
+      }
       return BookRequestStatusDetail(
+        monitoredOnly: monitoredOnly,
         narrationBookId: data['narration_book_id'] as int?,
         status: status ?? RequestStatus.unavailable,
         formats: formats,
@@ -1097,7 +1121,7 @@ class RequestService {
 
   /// Saved intent is independent of library availability and never waits on Chaptarr.
   Future<Map<String, dynamic>?> bookDeliveryStatus(String foreignId,
-      {String? instanceId}) async {
+      {String? instanceId, bool requireCurrentPermission = false}) async {
     try {
       final response = await _backendDio
           .get('/api/requests/delivery-status', queryParameters: {
@@ -1108,6 +1132,12 @@ class RequestService {
       });
       final data = Map<String, dynamic>.from(response.data as Map);
       return data['success'] == true ? data : null;
+    } on DioException catch (e) {
+      if (requireCurrentPermission &&
+          {403, 409}.contains(e.response?.statusCode)) {
+        throw RequestSubmissionException(_requestErrorMessage(e));
+      }
+      return null;
     } catch (_) {
       return null;
     }

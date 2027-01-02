@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:cantinarr/features/request/data/request_service.dart'
     hide RequestOptions;
 import 'package:cantinarr/features/request/ui/book_format_panel.dart';
+import 'package:cantinarr/features/request/ui/request_options_sheet.dart' show LibraryChoice;
+import 'package:cantinarr/features/request/data/book_ownership.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -309,10 +311,13 @@ class _RequestFlowAdapter implements HttpClientAdapter {
 /// Accepts a request and then serves a status read that has not caught up (or
 /// has moved on), reproducing Chaptarr truth that lags a just-accepted add.
 class _LaggingStatusAdapter implements HttpClientAdapter {
-  _LaggingStatusAdapter({required this.postBody, required this.afterBody});
+  _LaggingStatusAdapter({required this.postBody, required this.afterBody,
+    this.beforeBody = const {'status': 'unavailable'}});
 
   final Map<String, dynamic> postBody;
   final Map<String, dynamic> afterBody;
+  final Map<String, dynamic> beforeBody;
+  List<Map<String, dynamic>>? delivery;
   var posts = 0;
   var _submitted = false;
 
@@ -323,14 +328,14 @@ class _LaggingStatusAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     if (options.path == '/api/requests/delivery-status') {
-      return ResponseBody.fromString('{}', 404);
+      return delivery == null ? ResponseBody.fromString('{}', 404) : _json({'success': true, 'delivery': delivery});
     }
     if (options.method == 'POST') {
       posts++;
       _submitted = true;
       return _json(postBody);
     }
-    return _json(_submitted ? afterBody : {'status': 'unavailable'});
+    return _json(_submitted ? afterBody : beforeBody);
   }
 
   ResponseBody _json(Map<String, dynamic> body) => ResponseBody.fromString(
@@ -367,7 +372,392 @@ Future<void> _waitForRequest(
   expect(adapter.responses, contains(foreignId));
 }
 
+class _SameScreenAdapter implements HttpClientAdapter {
+  ResponseBody _jsonResponse(Map<String, dynamic> body) =>
+      ResponseBody.fromString(jsonEncode(body), 200, headers: {
+        'content-type': ['application/json']
+      });
+  _SameScreenAdapter(this.first);
+  final String first;
+  String get other => first == 'ebook' ? 'audiobook' : 'ebook';
+  int posts = 0;
+  bool denied = false;
+  bool failed = false;
+  List<Map<String, dynamic>> get delivery => [
+        if (posts > 0)
+          {
+            'request_id': 1,
+            'format': first,
+            'state': denied ? 'cancelled' : 'approval'
+          },
+        if (posts > 1) {'request_id': 2, 'format': other, 'state': 'approval'},
+      ];
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    if (options.method == 'POST') {
+      posts++;
+      return _jsonResponse({
+        'success': true,
+        'request_id': posts,
+        'status': 'pending',
+        'book_formats': {
+          for (final d in delivery) d['format'] as String: 'pending'
+        },
+        'delivery': delivery
+      });
+    }
+    if (options.path == '/api/requests/delivery-status') {
+      return _jsonResponse({'success': true, 'delivery': delivery});
+    }
+    if (failed) return ResponseBody.fromString('{}', 403);
+    return _jsonResponse({
+      'status': 'requested',
+      'book_formats': {'ebook': 'requested', 'audiobook': 'requested'},
+      'book_monitored_only': {
+        if (posts == 0 || denied) first: true,
+        if (posts < 2) other: true
+      }
+    });
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
 void main() {
+  for (final format in ['ebook', 'audiobook']) {
+    for (final denied in [false, true]) {
+      testWidgets('shared rejoin terminal outcome $format denied=$denied', (
+        tester,
+      ) async {
+        final other = format == 'ebook' ? 'audiobook' : 'ebook';
+        final state = <String, dynamic>{
+          'status': 'requested',
+          'book_formats': {format: 'requested', other: 'requested'},
+          'book_monitored_only': {format: true},
+        };
+        final adapter =
+            _LaggingStatusAdapter(
+                beforeBody: state,
+                afterBody: state,
+                postBody: {
+                  'request_id': 1,
+                  'status': 'pending',
+                  'book_formats': {format: 'pending'},
+                  'delivery': [
+                    {'request_id': 1, 'format': format, 'state': 'approval'},
+                  ],
+                },
+              )
+              ..delivery = [
+                {'request_id': 2, 'format': format, 'state': 'cancelled'},
+                {'request_id': 4, 'format': other, 'state': 'complete'},
+              ];
+        final service = RequestService(
+          backendDio: Dio(BaseOptions(baseUrl: 'http://localhost'))
+            ..httpClientAdapter = adapter,
+        );
+        var tick = 0;
+        Widget panel() => ProviderScope(
+          overrides: [requestQuotasSupportedProvider.overrideWithValue(false)],
+          child: MaterialApp(
+            home: Scaffold(
+              body: BookFormatPanel(
+                foreignId: 'fb',
+                title: 'Fixture',
+                service: service,
+                refreshTick: tick,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpWidget(panel());
+        await tester.pumpAndSettle();
+        await tester.tap(_row(format));
+        await tester.pumpAndSettle();
+        expect(adapter.posts, 1);
+        expect(tester.widget<InkWell>(_row(format)).onTap, isNull);
+        state['book_monitored_only'] = denied
+            ? {format: true}
+            : <String, bool>{};
+        adapter.delivery = [
+          {
+            'request_id': 1,
+            'format': format,
+            'state': denied ? 'cancelled' : 'complete',
+          },
+          {'request_id': 4, 'format': other, 'state': 'complete'},
+        ];
+        tick++;
+        await tester.pumpWidget(panel());
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<InkWell>(_row(format)).onTap,
+          denied ? isNotNull : isNull,
+        );
+        expect(tester.widget<InkWell>(_row(other)).onTap, isNull);
+        expect(
+          find.descendant(
+            of: _row(format),
+            matching: find.text('Pending Approval'),
+          ),
+          findsNothing,
+        );
+      });
+    }
+  }
+
+  for (final both in [false, true]) {
+    for (final failure in ['status403', 'ambiguous', 'saved403']) {
+      final ambiguous = failure == 'ambiguous';
+      testWidgets(
+        'chooser revalidates original target both=$both failure=$failure',
+        (tester) async {
+          final adapter = _ChooserGateAdapter(
+            ambiguous,
+            savedForbidden: failure == 'saved403',
+          );
+          final service = RequestService(
+            backendDio: Dio(BaseOptions(baseUrl: 'http://localhost'))
+              ..httpClientAdapter = adapter,
+          );
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                requestQuotasSupportedProvider.overrideWithValue(false),
+              ],
+              child: MaterialApp(
+                home: Scaffold(
+                  body: BookFormatPanel(
+                    foreignId: 'fb',
+                    title: 'Fixture',
+                    instanceId: 'one',
+                    chooseRequestLibrary: true,
+                    defaultRequestLibraryId: 'one',
+                    requestLibraries: const [
+                      LibraryChoice(id: 'one', name: 'One'),
+                      LibraryChoice(id: 'two', name: 'Two'),
+                    ],
+                    service: service,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(
+            both
+                ? find.byKey(const ValueKey('book-request-both'))
+                : _row('ebook'),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            find.widgetWithText(ElevatedButton, 'Request'),
+            findsOneWidget,
+          );
+          adapter.blocked = true;
+          await tester.tap(find.widgetWithText(ElevatedButton, 'Request'));
+          await tester.pumpAndSettle();
+          expect(adapter.posts, 0);
+          expect(adapter.checks, greaterThanOrEqualTo(2));
+          expect(tester.widget<InkWell>(_row('ebook')).onTap, isNull);
+        },
+      );
+    }
+  }
+
+  for (final first in ['ebook', 'audiobook']) {
+    testWidgets(
+        'same-screen request both preserves original per-format ID: $first',
+        (tester) async {
+      final adapter = _SameScreenAdapter(first);
+      final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+        ..httpClientAdapter = adapter;
+      final service = RequestService(backendDio: dio);
+      var tick = 0;
+      Widget panel() => ProviderScope(
+          overrides: [requestQuotasSupportedProvider.overrideWithValue(false)],
+          child: MaterialApp(
+              home: Scaffold(
+                  body: BookFormatPanel(
+            foreignId: 'fb',
+            title: 'Fixture',
+            service: service,
+            refreshTick: tick,
+            ownership: const BookOwnership(
+                ebook: FormatOwnership(monitored: true),
+                audiobook: FormatOwnership(monitored: true)),
+          ))));
+      await tester.pumpWidget(panel());
+      await tester.pumpAndSettle();
+      await tester.tap(_row(first));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('book-request-both')));
+      await tester.pumpAndSettle();
+      expect(adapter.posts, 2);
+      expect(find.descendant(of: _row(first), matching: find.text('Pending Approval')), findsOneWidget);
+      expect(find.descendant(of: _row(adapter.other), matching: find.text('Pending Approval')), findsOneWidget);
+      expect(find.text('Cancel request (eBook)'), findsOneWidget);
+      expect(find.text('Cancel request (Audiobook)'), findsOneWidget);
+      adapter.denied = true;
+      tick++;
+      await tester.pumpWidget(panel());
+      await tester.pumpAndSettle();
+      expect(tester.widget<InkWell>(_row(first)).onTap, isNotNull);
+      expect(tester.widget<InkWell>(_row(adapter.other)).onTap, isNull);
+      adapter.failed = true;
+      tick++;
+      await tester.pumpWidget(panel());
+      await tester.pumpAndSettle();
+      expect(tester.widget<InkWell>(_row(first)).onTap, isNull);
+      expect(
+          tester
+              .widget<TextButton>(
+                  find.byKey(const ValueKey('book-request-both')))
+              .onPressed,
+          isNull);
+      adapter.failed = false;
+      tick++;
+      await tester.pumpWidget(panel());
+      await tester.pumpAndSettle();
+      expect(tester.widget<InkWell>(_row(first)).onTap, isNotNull);
+      expect(tester.widget<InkWell>(_row(adapter.other)).onTap, isNull);
+    });
+  }
+
+
+  for (final first in ['ebook', 'audiobook']) {
+    final other = first == 'ebook' ? 'audiobook' : 'ebook';
+    for (final state in ['approval', 'cancelled']) {
+      testWidgets(
+          '$first $state preserves other-format interest and permits rejoining ended requests',
+          (tester) async {
+        final adapter = _DeferredStatusAdapter(delivery: [
+          {
+            'request_id': 1,
+            'format': first,
+            'state': state,
+            'can_cancel': state == 'approval'
+          }
+        ]);
+        final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+          ..httpClientAdapter = adapter;
+        await tester.pumpWidget(_panel(RequestService(backendDio: dio),
+            ownership: const BookOwnership(
+                ebook: FormatOwnership(monitored: true),
+                audiobook: FormatOwnership(monitored: true))));
+        await _waitForRequest(tester, adapter, 'fb');
+        adapter.complete('fb', {
+          'status': 'requested',
+          'book_formats': {'ebook': 'requested', 'audiobook': 'requested'},
+          'book_monitored_only': {
+            other: true,
+            if (state == 'cancelled') first: true
+          },
+        });
+        await tester.pumpAndSettle();
+        expect(tester.widget<InkWell>(_row(other)).onTap, isNotNull);
+        if (state == 'cancelled') {
+          expect(tester.widget<InkWell>(_row(first)).onTap, isNotNull);
+        } else {
+          expect(tester.widget<InkWell>(_row(first)).onTap, isNull);
+        }
+      });
+    }
+  }
+  for (final denialId in [1, 3]) {
+  testWidgets('rejoining an older shared request supersedes withdrawal history, then denial $denialId', (tester) async {
+    const monitored = {
+      'status': 'requested',
+      'book_formats': {'ebook': 'requested'},
+      'book_monitored_only': {'ebook': true},
+    };
+    final adapter = _LaggingStatusAdapter(
+      beforeBody: monitored,
+      afterBody: monitored,
+      postBody: {
+        'request_id': 1,
+        'status': 'pending',
+        'book_formats': {'ebook': 'pending'},
+      },
+    )..delivery = [
+        {'request_id': 2, 'format': 'ebook', 'state': 'cancelled'}
+      ];
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+      ..httpClientAdapter = adapter;
+    final service = RequestService(backendDio: dio);
+    var tick = 0;
+    Widget panel() => ProviderScope(
+      overrides: [requestQuotasSupportedProvider.overrideWithValue(false)],
+      child: MaterialApp(home: Scaffold(body: BookFormatPanel(
+        foreignId: 'fb', title: 'Fixture', service: service, refreshTick: tick,
+        ownership: const BookOwnership(ebook: FormatOwnership(monitored: true)),
+      ))),
+    );
+    await tester.pumpWidget(panel());
+    await tester.pumpAndSettle();
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNotNull);
+    await tester.tap(_row('ebook'));
+    await tester.pumpAndSettle();
+    expect(adapter.posts, 1);
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNull);
+    adapter.delivery = [
+      {'request_id': denialId, 'format': 'ebook', 'state': 'cancelled'}
+    ];
+    tick++;
+    await tester.pumpWidget(panel());
+    await tester.pumpAndSettle();
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNotNull);
+  });
+
+  }
+
+  testWidgets('monitored-only ebook can register reader interest exactly once',
+      (tester) async {
+    const monitored = {
+      'status': 'requested',
+      'book_formats': {'ebook': 'requested'},
+      'book_monitored_only': {'ebook': true},
+    };
+    final adapter = _LaggingStatusAdapter(
+      beforeBody: monitored,
+      afterBody: monitored, // stale read after the request was accepted
+      postBody: {
+        'status': 'requested',
+        'book_formats': {'ebook': 'requested'},
+      },
+    );
+    final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+      ..httpClientAdapter = adapter;
+    await tester.pumpWidget(_panel(RequestService(backendDio: dio),
+      ownership: const BookOwnership(ebook: FormatOwnership(monitored: true))));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: _row('ebook'), matching: find.text('Monitored')), findsNothing);
+    expect(find.descendant(of: _row('ebook'), matching: find.text('Request')), findsOneWidget);
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNotNull);
+    await tester.tap(_row('ebook'));
+    await tester.pumpAndSettle();
+    expect(adapter.posts, 1);
+    expect(find.descendant(of: _row('ebook'), matching: find.text('Requested')), findsOneWidget);
+    expect(tester.widget<InkWell>(_row('ebook')).onTap, isNull);
+    await tester.tap(_row('ebook'));
+    await tester.pumpAndSettle();
+    expect(adapter.posts, 1);
+  });
+
+  test('monitored-only proof does not reopen an unresolved or downloaded format', () async {
+    final service = _service({
+      'status': 'requested',
+      'book_formats': {'ebook': 'requested'},
+      'book_monitored_only': {'ebook': true},
+    });
+    final detail = await service.checkBookStatusDetail('fixture-book');
+    expect(detail.isRequestable(BookRequestFormat.ebook), isTrue);
+    expect(detail.withOwnership(const BookOwnership(ebook: FormatOwnership(downloaded: true))).isRequestable(BookRequestFormat.ebook), isFalse);
+    expect(detail.withOwnership(const BookOwnership(ebook: FormatOwnership(monitored: true)), ownershipStatusKnown: false).isRequestable(BookRequestFormat.ebook), isFalse);
+  });
+
   for (final audioStatus in ['available', 'requested', 'unavailable']) {
     testWidgets('listening requires available audio ($audioStatus)',
         (tester) async {
@@ -1307,6 +1697,7 @@ Widget _panel(
   RequestService service, {
   bool ownershipStatusKnown = true,
   String foreignId = 'fb',
+  BookOwnership? ownership,
 }) =>
     ProviderScope(overrides: [requestQuotasSupportedProvider.overrideWithValue(false)], child: MaterialApp(
       home: Scaffold(
@@ -1315,6 +1706,7 @@ Widget _panel(
           title: 'Flock',
           service: service,
           ownershipStatusKnown: ownershipStatusKnown,
+          ownership: ownership,
         ),
       ),
     ));
@@ -1362,6 +1754,8 @@ class _WaitingSubmitAdapter implements HttpClientAdapter {
 /// in-flight submissions; GETs (status checks) answer immediately.
 class _HeldSubmitAdapter implements HttpClientAdapter {
   final submissionOrder = <String>[];
+  bool holdSaved = false;
+  final saved = Completer<void>();
   final _held = <String, Completer<void>>{};
 
   @override
@@ -1371,6 +1765,7 @@ class _HeldSubmitAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     if (options.path == '/api/requests/delivery-status') {
+      if (holdSaved) await saved.future;
       return ResponseBody.fromString('{}', 404);
     }
     if (options.method != 'POST') {
@@ -1412,6 +1807,43 @@ class _HeldSubmitAdapter implements HttpClientAdapter {
 }
 
 void _concurrencyTests() {
+  for (final first in ['ebook', 'audiobook']) {
+    testWidgets('single checked library allows independent taps $first',
+        (tester) async {
+      final adapter = _HeldSubmitAdapter();
+      final second = first == 'ebook' ? 'audiobook' : 'ebook';
+      final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
+        ..httpClientAdapter = adapter;
+      await tester.pumpWidget(ProviderScope(
+        overrides: [requestQuotasSupportedProvider.overrideWithValue(false)],
+        child: MaterialApp(home: Scaffold(body: BookFormatPanel(
+          foreignId: 'fb', title: 'Fixture', instanceId: 'one',
+          chooseRequestLibrary: true,
+          requestLibraries: const [LibraryChoice(id: 'one', name: 'One')],
+          service: RequestService(backendDio: dio),
+        ))),
+      ));
+      await tester.pumpAndSettle();
+      adapter.holdSaved = true;
+      await tester.tap(_row(first));
+      for (var n = 0; n < 50 && adapter.submissionOrder.isEmpty; n++) {
+        await tester.pump(const Duration(milliseconds: 1));
+      }
+      expect(adapter.submissionOrder, [first]);
+      await tester.tap(_row(first), warnIfMissed: false);
+      await tester.tap(_row(second));
+      for (var n = 0; n < 50 && adapter.submissionOrder.length < 2; n++) {
+        await tester.pump(const Duration(milliseconds: 1));
+      }
+      expect(adapter.submissionOrder, [first, second]);
+      adapter.release(first);
+      adapter.release(second);
+      adapter.saved.complete();
+      await tester.pumpAndSettle();
+    });
+  }
+
+
   testWidgets(
       'submitting one format leaves the other row tappable and both requests fly',
       (tester) async {
@@ -1498,4 +1930,55 @@ void _concurrencyTests() {
     adapter.release('ebook');
     await tester.pumpAndSettle();
   });
+}
+
+class _ChooserGateAdapter implements HttpClientAdapter {
+  _ChooserGateAdapter(this.ambiguous, {this.savedForbidden = false});
+  final bool ambiguous, savedForbidden;
+  bool blocked = false;
+  int posts = 0, checks = 0;
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    ResponseBody json(Map<String, dynamic> body) => ResponseBody.fromString(
+      jsonEncode(body),
+      200,
+      headers: {
+        'content-type': ['application/json'],
+      },
+    );
+    if (options.method == 'POST') {
+      posts++;
+      return json({'success': true, 'status': 'pending'});
+    }
+    if (options.path == '/api/requests/delivery-status') {
+      if (blocked && savedForbidden) return ResponseBody.fromString('{}', 403);
+      return json({'success': true, 'delivery': []});
+    }
+    checks++;
+    if (blocked && savedForbidden) {
+      return json({
+        'status': 'unavailable',
+        'book_formats': {'ebook': 'unavailable', 'audiobook': 'unavailable'},
+      });
+    }
+    if (blocked && !ambiguous) return ResponseBody.fromString('{}', 403);
+    if (blocked) {
+      return json({
+        'status': 'unavailable',
+        'status_known': false,
+        'status_unknown_reason': 'identity_ambiguous',
+      });
+    }
+    return json({
+      'status': 'unavailable',
+      'book_formats': {'ebook': 'unavailable', 'audiobook': 'unavailable'},
+    });
+  }
+
+  @override
+  void close({bool force = false}) {}
 }
