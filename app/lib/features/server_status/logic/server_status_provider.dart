@@ -22,11 +22,17 @@ final _statusSourceProvider =
 final serverStatusAvailableProvider =
     Provider<bool>((ref) => ref.watch(_statusSourceProvider) != null);
 
+/// Whether the last read failed. Another server starts afresh.
+final serverStatusFailedProvider = StateProvider<bool>((ref) {
+  ref.watch(_statusSourceProvider);
+  return false;
+});
+
 /// The current status, null while unknown or when no status page is connected.
 ///
-/// Uptime Kuma sends no events, so this asks once a minute while the app is in
-/// the foreground, and at once when it returns there. The server shares one
-/// read among everyone who asks.
+/// Uptime Kuma sends no events, so this asks once a minute while a screen shows
+/// the status and the app is in the foreground, and at once when that becomes
+/// so again. The server shares one read among everyone who asks.
 class ServerStatusNotifier extends StateNotifier<ServerStatus?>
     with WidgetsBindingObserver {
   ServerStatusNotifier(this._ref) : super(null) {
@@ -37,8 +43,16 @@ class ServerStatusNotifier extends StateNotifier<ServerStatus?>
 
   static const interval = Duration(minutes: 1);
 
+  /// How long an answer stays without a newer one. This rides out a missed read
+  /// or two, but yesterday's outage must not show as today's.
+  static const keepFor = Duration(minutes: 3);
+
   final Ref _ref;
   Timer? _timer;
+  Timer? _expiry;
+  DateTime? _readAt;
+  bool _watched = true;
+  bool _foreground = true;
   int _epoch = 0;
 
   bool get _hasSource => _ref.read(_statusSourceProvider) != null;
@@ -48,40 +62,63 @@ class ServerStatusNotifier extends StateNotifier<ServerStatus?>
     // Cleared before the refetch: another server's status must never keep
     // showing here, even when the refetch fails.
     state = null;
-    _start();
-  }
-
-  void _start() {
     _timer?.cancel();
     _timer = null;
-    if (!_hasSource) return;
-    unawaited(refresh());
-    _timer = Timer.periodic(interval, (_) => refresh());
+    _update();
   }
 
-  /// Reads the status again. Returns whether it could be read; a failure keeps
-  /// the last known status rather than inventing an outage.
-  Future<bool> refresh() async {
-    if (!_hasSource) return false;
-    final epoch = ++_epoch;
-    try {
-      final status = await _ref.read(serverStatusApiProvider).fetch();
-      if (mounted && epoch == _epoch) {
-        state = status.configured ? status : null;
-      }
-      return true;
-    } catch (_) {
-      return false;
+  /// Whether any screen shows the status.
+  void setWatched(bool watched) {
+    _watched = watched;
+    _update();
+  }
+
+  void _update() {
+    if (!_watched || !_foreground || !_hasSource) {
+      _timer?.cancel();
+      _timer = null;
+    } else if (_timer == null) {
+      unawaited(refresh());
+      _timer = Timer.periodic(interval, (_) => refresh());
     }
+  }
+
+  /// Reads the status again. A failure keeps the last known status for a while
+  /// rather than inventing an outage.
+  Future<void> refresh() async {
+    if (!_hasSource) return;
+    final epoch = ++_epoch;
+    ServerStatus? status;
+    try {
+      status = await _ref.read(serverStatusApiProvider).fetch();
+    } catch (_) {
+      // Reported below.
+    }
+    if (!mounted || epoch != _epoch) return;
+    _ref.read(serverStatusFailedProvider.notifier).state = status == null;
+    if (status == null) return;
+    state = status.configured ? status : null;
+    _readAt = _ref.read(serverStatusClockProvider)();
+    _expiry?.cancel();
+    _expiry = Timer(keepFor, () => state = null);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      if (_timer == null) _start();
+      // Timers stand still while a phone sleeps, so look at the clock too.
+      final readAt = _readAt;
+      if (readAt != null &&
+          _ref.read(serverStatusClockProvider)().difference(readAt) >=
+              keepFor) {
+        this.state = null;
+        _ref.read(serverStatusFailedProvider.notifier).state = false;
+      }
+      _foreground = true;
+      _update();
     } else if (state != AppLifecycleState.inactive) {
-      _timer?.cancel();
-      _timer = null;
+      _foreground = false;
+      _update();
     }
   }
 
@@ -89,14 +126,21 @@ class ServerStatusNotifier extends StateNotifier<ServerStatus?>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
+    _expiry?.cancel();
     super.dispose();
   }
 }
 
+final serverStatusClockProvider =
+    Provider<DateTime Function()>((_) => DateTime.now);
+
 final serverStatusProvider =
-    StateNotifierProvider<ServerStatusNotifier, ServerStatus?>(
-  ServerStatusNotifier.new,
-);
+    StateNotifierProvider<ServerStatusNotifier, ServerStatus?>((ref) {
+  final notifier = ServerStatusNotifier(ref);
+  ref.onCancel(() => notifier.setWatched(false));
+  ref.onResume(() => notifier.setWatched(true));
+  return notifier;
+});
 
 /// The incidents this device closed on Discover. They stay readable on the
 /// status screen.
@@ -106,7 +150,7 @@ final dismissedIncidentsProvider =
 );
 
 /// Incidents that still belong on Discover.
-final openIncidentsProvider = Provider<List<ServerIncident>>((ref) {
+final openIncidentsProvider = Provider.autoDispose<List<ServerIncident>>((ref) {
   final dismissed = ref.watch(dismissedIncidentsProvider);
   final all = ref.watch(serverStatusProvider)?.incidents ?? const [];
   return [

@@ -58,13 +58,24 @@ func newKuma(t *testing.T, page, beats string) *kuma {
 	return k
 }
 
+// summaryAt asks handler while address is the connected page.
+func summaryAt(t *testing.T, handler *Handler, address string) Summary {
+	t.Helper()
+	handler.address = func() (string, error) { return address, nil }
+	got, err := handler.summary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
 func beats(plex, requests string) string {
 	return `{"heartbeatList": {"2": [{"status": 0}, {"status": ` + plex + `}], "4": [{"status": ` + requests + `}]}, "uptimeList": {}}`
 }
 
 func TestSummaryReportsServicesAndIncidents(t *testing.T) {
 	k := newKuma(t, pageJSON, beats("1", "1"))
-	got := NewHandler(nil).summary(k.URL + "/status/home")
+	got := summaryAt(t, NewHandler(nil), k.URL+"/status/home")
 
 	if !got.Configured || got.State != StateUp {
 		t.Fatalf("summary = %+v, want configured and up", got)
@@ -103,14 +114,14 @@ func TestOverallState(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			k := newKuma(t, pageJSON, beats(tc.plex, tc.requests))
-			if got := NewHandler(nil).summary(k.URL + "/status/home"); got.State != tc.want {
+			if got := summaryAt(t, NewHandler(nil), k.URL+"/status/home"); got.State != tc.want {
 				t.Fatalf("state = %q, want %q", got.State, tc.want)
 			}
 		})
 	}
 	t.Run("no heartbeat yet", func(t *testing.T) {
 		k := newKuma(t, pageJSON, `{"heartbeatList": {}}`)
-		got := NewHandler(nil).summary(k.URL + "/status/home")
+		got := summaryAt(t, NewHandler(nil), k.URL+"/status/home")
 		if got.State != StateUnknown || got.Services[0].State != StateUnknown {
 			t.Fatalf("summary = %+v, want unknown rather than up", got)
 		}
@@ -127,7 +138,7 @@ func TestSummaryReadsMaintenanceAndTheOlderIncidentShape(t *testing.T) {
 	     "timeslotList": [{"startDate": "2026-12-30 14:00:00", "endDate": "2026-12-30 16:00:00"}]},
 	    {"id": 2, "title": "Until further notice", "description": "", "timezoneOffset": "+01:00", "status": "under-maintenance", "timeslotList": []}
 	  ]}`, `{"heartbeatList": {"2": [{"status": 1}]}}`)
-	got := NewHandler(nil).summary(k.URL + "/status/home")
+	got := summaryAt(t, NewHandler(nil), k.URL+"/status/home")
 
 	if got.State != StateMaintenance || len(got.Incidents) != 1 || got.Incidents[0].Title != "Single" {
 		t.Fatalf("summary = %+v", got)
@@ -142,7 +153,7 @@ func TestSummaryReadsMaintenanceAndTheOlderIncidentShape(t *testing.T) {
 }
 
 func TestSummaryIsOffWithoutAnAddress(t *testing.T) {
-	got := NewHandler(nil).summary("")
+	got := summaryAt(t, NewHandler(nil), "")
 	if got.Configured || got.Services == nil || got.Incidents == nil || got.Maintenance == nil {
 		t.Fatalf("summary = %+v, want an unconfigured summary with empty lists", got)
 	}
@@ -160,14 +171,14 @@ func TestHandlerFailsClosedWhenInstancesCannotBeRead(t *testing.T) {
 func TestSummarySharesReadsAndRecoversFromAFailedOne(t *testing.T) {
 	k := newKuma(t, pageJSON, beats("1", "1"))
 	address := k.URL + "/status/home"
-	handler := NewHandler(nil)
+	handler := NewHandler(func() (string, error) { return address, nil })
 	now := time.Now()
 	handler.now = func() time.Time { return now }
 
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Add(1)
-		go func() { defer wg.Done(); handler.summary(address) }()
+		go func() { defer wg.Done(); _, _ = handler.summary() }()
 	}
 	wg.Wait()
 	if n := k.reads.Load(); n != 1 {
@@ -177,20 +188,20 @@ func TestSummarySharesReadsAndRecoversFromAFailedOne(t *testing.T) {
 	// An unreadable page is unknown: never "all fine", never an outage.
 	k.failing.Store(true)
 	now = now.Add(freshFor)
-	if got := handler.summary(address); !got.Configured || got.State != StateUnknown || len(got.Services) != 0 {
+	if got := summaryAt(t, handler, address); !got.Configured || got.State != StateUnknown || len(got.Services) != 0 {
 		t.Fatalf("summary of an unreadable page = %+v", got)
 	}
 	k.failing.Store(false)
 	now = now.Add(failedFor)
-	if got := handler.summary(address); got.State != StateUp {
+	if got := summaryAt(t, handler, address); got.State != StateUp {
 		t.Fatalf("state = %q after the page returned", got.State)
 	}
 
 	// A page that was just removed or replaced never answers from the cache.
-	if handler.summary("").Configured {
+	if summaryAt(t, handler, "").Configured {
 		t.Fatal("a removed page still answers from the cache")
 	}
-	if got := handler.summary(k.URL + "/status/other"); got.State != StateUnknown {
+	if got := summaryAt(t, handler, k.URL+"/status/other"); got.State != StateUnknown {
 		t.Fatalf("another page answered with the first one's state: %+v", got)
 	}
 }
@@ -233,5 +244,59 @@ func TestValidateRejectsWhatIsNotAStatusPage(t *testing.T) {
 	}
 	if base, slug, err := split("https://x.example/kuma/status/home"); err != nil || base != "https://x.example/kuma" || slug != "home" {
 		t.Fatalf("split with a path prefix = %q, %q, %v", base, slug, err)
+	}
+}
+
+// The administrator can remove or replace the page while it is being read, or
+// while requests wait for that read. Nobody gets the former page after that,
+// and it is not read again.
+func TestHandlerDropsAPageThatChangedWhileItWasRead(t *testing.T) {
+	for _, next := range []string{"", "other"} {
+		t.Run("next="+next, func(t *testing.T) {
+			former := newKuma(t, pageJSON, beats("1", "1"))
+			other := newKuma(t, strings.ReplaceAll(pageJSON, `"Plex"`, `"Music"`), beats("1", "1"))
+			reading, answer := make(chan struct{}, 9), make(chan struct{})
+			slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reading <- struct{}{}
+				<-answer
+				former.Config.Handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(slow.Close)
+
+			var address atomic.Value
+			address.Store(slow.URL + "/status/home")
+			handler := NewHandler(func() (string, error) { return address.Load().(string), nil })
+			bodies := make(chan string, 4)
+			get := func() {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+				bodies <- rec.Body.String()
+			}
+			go get()
+			<-reading
+			for range 3 {
+				go get()
+			}
+			time.Sleep(50 * time.Millisecond)
+			if next == "" {
+				address.Store("")
+			} else {
+				address.Store(other.URL + "/status/home")
+			}
+			close(answer)
+			for range 4 {
+				if body := <-bodies; strings.Contains(body, "Plex") {
+					t.Errorf("the former page was served: %s", body)
+				}
+			}
+			if n := former.reads.Load(); n != 1 {
+				t.Errorf("the former page was read %d times, want 1", n)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			if got := rec.Body.String(); strings.Contains(got, "Music") != (next != "") {
+				t.Errorf("next read = %s", got)
+			}
+		})
 	}
 }

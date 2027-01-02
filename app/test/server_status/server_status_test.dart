@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -84,6 +85,97 @@ void main() {
     await _close(tester);
   });
 
+  testWidgets('asks nothing while no screen shows the status', (tester) async {
+    final server = _Server();
+    await _pump(tester, server);
+    _router.go('/movies');
+    await _settle(tester);
+    final before = server.reads;
+    await tester.pump(const Duration(minutes: 10));
+    await _settle(tester);
+    expect(server.reads, before, reason: 'nobody looks at the answer');
+
+    // Back on Discover it is current again, and keeps asking.
+    _router.go('/');
+    await _settle(tester);
+    expect(server.reads, before + 1);
+    expect(find.text('Slow streams'), findsOneWidget);
+    await tester.pump(ServerStatusNotifier.interval);
+    await _settle(tester);
+    expect(server.reads, before + 2);
+    await _close(tester);
+  });
+
+  testWidgets('a short visit elsewhere keeps the notice in place',
+      (tester) async {
+    final server = _Server();
+    await _pump(tester, server);
+    _router.go('/movies');
+    await _settle(tester);
+    server.hold = Completer<void>();
+    _router.go('/');
+    await tester.pumpAndSettle();
+    expect(find.text('Slow streams'), findsOneWidget);
+    server.hold!.complete();
+    await _settle(tester);
+    await _close(tester);
+  });
+
+  testWidgets('a status nobody could confirm stops showing', (tester) async {
+    final server = _Server();
+    await _pump(tester, server);
+    server.offline = true;
+    for (var minute = 0; minute < 5; minute++) {
+      await tester.pump(ServerStatusNotifier.interval);
+      await _settle(tester);
+    }
+    expect(find.text('Slow streams'), findsNothing);
+
+    server.offline = false;
+    await tester.pump(ServerStatusNotifier.interval);
+    await _settle(tester);
+    expect(find.text('Slow streams'), findsOneWidget);
+    await _close(tester);
+  });
+
+  for (final onScreen in [false, true]) {
+    testWidgets(
+        'returning after a while does not show the old status '
+        '(status screen: $onScreen)', (tester) async {
+      final server = _Server();
+      await _pump(tester, server);
+      if (onScreen) {
+        _router.go('/status');
+        await _settle(tester);
+      }
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      // A phone that sleeps runs no timers, so only its clock moves.
+      server.asleep = const Duration(hours: 8);
+      server.hold = Completer<void>();
+      for (final state in [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.pump();
+      expect(find.text('Slow streams'), findsNothing);
+      expect(find.text('Could not read the server status.'), findsNothing,
+          reason: 'nothing has failed yet');
+      server.hold!.complete();
+      await _settle(tester);
+      expect(find.text('Slow streams'), findsOneWidget);
+      await _close(tester);
+    });
+  }
+
   testWidgets('an outage comes before maintenance and incidents',
       (tester) async {
     final server = _Server()
@@ -163,6 +255,17 @@ void main() {
     expect(find.text('Could not read the server status.'), findsOneWidget);
     expect(find.text('Plex'), findsOneWidget,
         reason: 'the last known state stays readable');
+
+    // Until nobody can say any more whether it still holds.
+    await tester.pump(ServerStatusNotifier.keepFor);
+    await _settle(tester);
+    expect(find.text('Plex'), findsNothing);
+    expect(find.text('Could not read the server status.'), findsOneWidget);
+    server.offline = false;
+    await tester.pump(ServerStatusNotifier.interval);
+    await _settle(tester);
+    expect(find.text('Plex'), findsOneWidget);
+    expect(find.text('Could not read the server status.'), findsNothing);
     await _close(tester);
   });
 
@@ -225,6 +328,8 @@ Future<void> _pump(WidgetTester tester, _Server server,
       ),
     ),
     GoRoute(path: '/status', builder: (_, __) => const ServerStatusScreen()),
+    GoRoute(
+        path: '/movies', builder: (_, __) => const Scaffold(body: Text('M'))),
   ]);
   final dio = Dio(BaseOptions(baseUrl: 'http://localhost'))
     ..httpClientAdapter = server;
@@ -233,6 +338,8 @@ Future<void> _pump(WidgetTester tester, _Server server,
     overrides: [
       authProvider.overrideWith(() => _Auth(_state(connected: connected))),
       backendClientProvider.overrideWithValue(dio),
+      serverStatusClockProvider.overrideWithValue(
+          () => tester.binding.clock.now().add(server.asleep)),
     ],
     child: MaterialApp.router(routerConfig: _router),
   ));
@@ -275,6 +382,8 @@ class _Auth extends AuthNotifier {
 class _Server implements HttpClientAdapter {
   int reads = 0;
   bool offline = false;
+  Completer<void>? hold;
+  Duration asleep = Duration.zero;
   final Map<String, dynamic> body = {
     'configured': true,
     'state': 'up',
@@ -297,6 +406,7 @@ class _Server implements HttpClientAdapter {
   Future<ResponseBody> fetch(RequestOptions options,
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
     if (options.path == '/api/server-status') reads++;
+    await hold?.future;
     return ResponseBody.fromString(
         jsonEncode(offline ? {'error': 'unavailable'} : body),
         offline ? 503 : 200,

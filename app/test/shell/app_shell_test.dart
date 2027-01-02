@@ -17,6 +17,7 @@ import 'package:cantinarr/features/auth/logic/auth_provider.dart';
 import 'package:cantinarr/features/downloads/data/downloads_activity.dart';
 import 'package:cantinarr/features/downloads/logic/downloads_activity_provider.dart';
 import 'package:cantinarr/features/media_access/ui/media_access_guide.dart';
+import 'package:cantinarr/features/server_status/data/server_status.dart';
 import 'package:cantinarr/features/shell/ui/app_shell.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -777,14 +778,19 @@ void main() {
     semantics.dispose();
   });
 
-  for (final connected in [true, false]) {
+  for (final (connected, compact) in [
+    (true, false),
+    (false, false),
+    (true, true),
+  ]) {
     testWidgets(
         connected
-            ? 'the drawer opens the server status for a requester'
+            ? 'the drawer opens the server status for a requester '
+                '(compact: $compact)'
             : 'the drawer hides the server status without a status page',
         (tester) async {
-      final semantics = tester.ensureSemantics();
-      tester.view.physicalSize = const Size(390, 844);
+      tester.view.physicalSize =
+          compact ? const Size(1200, 844) : const Size(390, 844);
       tester.view.devicePixelRatio = 1;
       addTearDown(() {
         tester.view.resetPhysicalSize();
@@ -825,22 +831,34 @@ void main() {
                       id: 2, username: 'guest', role: 'user'),
                 ))),
             backendClientProvider.overrideWithValue(_fakeDio()),
+            serverStatusApiProvider.overrideWithValue(_PartlyDownStatusApi()),
           ],
           child: MaterialApp.router(routerConfig: router),
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byIcon(Icons.menu));
+      await tester.tap(compact
+          ? find.byTooltip('Collapse sidebar')
+          : find.byIcon(Icons.menu));
       await tester.pumpAndSettle();
-      final entry = find.bySemanticsIdentifier('nav-action-server-status');
-      expect(entry, connected ? findsOneWidget : findsNothing);
+      final item = compact
+          ? find.byTooltip('Server status')
+          : find.widgetWithText(ListTile, 'Server status');
+      expect(item, connected ? findsOneWidget : findsNothing);
       if (connected) {
-        await tester.tap(find.text('Server status'));
+        expect(
+            find.descendant(
+                of: item,
+                matching: find.byWidgetPredicate((widget) =>
+                    widget is Semantics &&
+                    widget.properties.label == 'Some things are not working')),
+            findsOneWidget,
+            reason: 'the dot says how the server is doing');
+        await tester.tap(item);
         await tester.pumpAndSettle();
         expect(router.state.uri.path, '/status');
         expect(find.text('Status page'), findsOneWidget);
       }
-      semantics.dispose();
       // Unmounting ends the status poll.
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -2596,6 +2614,12 @@ AuthState _longInstanceNameState() {
     ),
     user: UserProfile(id: 1, username: 'admin', role: 'admin'),
   );
+}
+
+class _PartlyDownStatusApi implements ServerStatusApi {
+  @override
+  Future<ServerStatus> fetch() async =>
+      const ServerStatus(health: ServerHealth.partial);
 }
 
 class _FakeAuthNotifier extends AuthNotifier {

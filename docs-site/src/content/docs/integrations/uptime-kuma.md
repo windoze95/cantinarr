@@ -30,7 +30,7 @@ To explain a problem, use **Create Incident** on the status page in Uptime Kuma.
 
 ## Refresh
 
-The app reads the status every minute while it is open in the foreground. Several people looking at the same time share one read of Uptime Kuma. A service can take a moment longer to change, because Uptime Kuma checks at its own interval and may retry before it reports an outage.
+The app reads the status every minute while it is on screen. When it cannot reach your server, it shows the last status for up to three minutes. Several people looking at the same time share one read of Uptime Kuma. A service can take a moment longer to change, because Uptime Kuma checks at its own interval and may retry before it reports an outage.
 
 ## When the status is missing or unknown
 

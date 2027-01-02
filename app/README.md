@@ -186,7 +186,7 @@ Refreshes run only while the tab is visible and the app is foregrounded (10 seco
 
 With an Uptime Kuma instance connected (`server_status` in `/api/config`), every account gets **Server status** in the drawer with a dot for the overall state, and `/status` with maintenance, incidents posted on the status page and each service. One line above Discover shows the most important thing: an outage, then maintenance, then an incident. Incidents can be closed per device and return when edited; they stay on `/status`. Links in them open externally and other Markdown marks are removed.
 
-The app reads `/api/server-status` every minute while foregrounded and on return, and sends nothing without a connected instance. A failed read keeps the last status; switching servers clears it. Unfamiliar states read as Unknown, never as working.
+The app reads `/api/server-status` every minute while a screen shows the status and the app is in the foreground, at once when that becomes so again, and never without a connected instance. A failed read keeps the last status for up to three minutes; switching servers clears it. Unfamiliar states read as Unknown, never as working.
 
 ### AI assistant
 

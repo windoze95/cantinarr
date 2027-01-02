@@ -133,25 +133,31 @@ func newHTTPClient() *http.Client {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "private, no-store")
-	address, err := h.address()
+	summary, err := h.summary()
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = io.WriteString(w, `{"error":"temporarily unavailable, retry shortly"}`)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(h.summary(address))
+	_ = json.NewEncoder(w).Encode(summary)
 }
 
 // summary returns the current state. An unreadable page is an unknown state,
 // never an error: it must not look like an outage of the services themselves.
-func (h *Handler) summary(address string) Summary {
-	if address == "" {
-		return emptySummary(false)
-	}
+// The address is asked again after every wait, so a page that was removed or
+// replaced meanwhile is neither read nor served.
+func (h *Handler) summary() (Summary, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	address, err := h.address()
+	if err != nil {
+		return Summary{}, err
+	}
+	if address == "" {
+		return emptySummary(false), nil
+	}
 	if h.cachedFor == address && h.now().Before(h.validUntil) {
-		return h.cached
+		return h.cached, nil
 	}
 	// The read belongs to everyone waiting for it, so one client leaving
 	// must not cut it short and cache a failure for the rest.
@@ -161,7 +167,14 @@ func (h *Handler) summary(address string) Summary {
 		summary, keep = emptySummary(true), failedFor
 	}
 	h.cachedFor, h.cached, h.validUntil = address, summary, h.now().Add(keep)
-	return summary
+	current, err := h.address()
+	if err != nil {
+		return Summary{}, err
+	}
+	if current != address {
+		return emptySummary(current != ""), nil
+	}
+	return summary, nil
 }
 
 // Validate reads the page once, for the instance form's connection test.

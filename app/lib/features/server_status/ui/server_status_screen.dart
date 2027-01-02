@@ -16,32 +16,15 @@ import 'server_status_presentation.dart';
 
 /// Everything the connected status page says, for every account: whether it
 /// works, what the owner posted about it, and each service by name.
-class ServerStatusScreen extends ConsumerStatefulWidget {
+class ServerStatusScreen extends ConsumerWidget {
   const ServerStatusScreen({super.key});
 
   @override
-  ConsumerState<ServerStatusScreen> createState() => _ServerStatusScreenState();
-}
-
-class _ServerStatusScreenState extends ConsumerState<ServerStatusScreen> {
-  bool _failed = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _refresh());
-  }
-
-  Future<void> _refresh() async {
-    if (!mounted || !ref.read(serverStatusAvailableProvider)) return;
-    final read = await ref.read(serverStatusProvider.notifier).refresh();
-    if (mounted) setState(() => _failed = !read);
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final available = ref.watch(serverStatusAvailableProvider);
     final status = ref.watch(serverStatusProvider);
+    final failed = ref.watch(serverStatusFailedProvider);
+    Future<void> refresh() => ref.read(serverStatusProvider.notifier).refresh();
     return Scaffold(
       appBar: AppBar(title: Text(context.l10n.serverStatusTitle)),
       body: CenteredContent(
@@ -53,19 +36,19 @@ class _ServerStatusScreenState extends ConsumerState<ServerStatusScreen> {
                       textAlign: TextAlign.center),
                 ),
               )
-            : status == null && !_failed
+            : status == null && !failed
                 ? const Center(
                     child: CircularProgressIndicator(color: AppTheme.accent))
                 : RefreshIndicator(
-                    onRefresh: _refresh,
+                    onRefresh: refresh,
                     child: ListView(
                       physics: const AlwaysScrollableScrollPhysics(),
                       padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
                       children: [
-                        if (_failed) ...[
+                        if (failed) ...[
                           ErrorBanner(
                             message: context.l10n.serverStatusCouldNotRefresh,
-                            onRetry: () => unawaited(_refresh()),
+                            onRetry: () => unawaited(refresh()),
                           ),
                           const SizedBox(height: 16),
                         ],

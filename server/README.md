@@ -930,7 +930,7 @@ Any signed-in account may read it. The source is the default `uptimekuma` instan
 
 The response is `{ "configured", "state", "services": [{ "name", "state" }], "incidents": [{ "id", "title", "content", "style", "created_at", "updated_at" }], "maintenance": [{ "id", "title", "description", "ends_at" }] }`. `state` is `up`, `partial`, `down`, `maintenance` or `unknown`; a service is `up`, `down`, `maintenance`, `checking` or `unknown`. `content` may hold Markdown. An unreadable page returns 200 with `state: "unknown"` and empty lists, never an invented outage. Without an instance the answer is `{ "configured": false, ... }`, and `GET /api/config` carries `server_status: false` so clients do not ask.
 
-The server reads the page's two public JSON endpoints over the internal/unproxied transport without following redirects. All clients share one read, kept for 30 seconds (10 after a failure).
+The server reads the page's two public JSON endpoints over the internal/unproxied transport without following redirects. All clients share one read, kept for 30 seconds (10 after a failure). A page that is removed or replaced during a read is not served.
 
 ### Push & notification preferences (user)
 ```
