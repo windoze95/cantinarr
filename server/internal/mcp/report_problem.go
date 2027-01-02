@@ -21,6 +21,9 @@ const toolReportProblem = "report_problem"
 // cannot see. The text reaches requesters, so it names no instance.
 var ErrReportLibraryForbidden = errors.New("that library is not available to you")
 
+// ErrReportingOff refuses a report while an administrator has reporting off.
+var ErrReportingOff = errors.New("problem reporting is turned off on this server")
+
 // ProblemReport is one problem with a title, as the person described it.
 // Details and Title are untrusted text.
 type ProblemReport struct {
@@ -42,7 +45,9 @@ type ProblemReport struct {
 type ProblemReporter interface {
 	// ReportingAllowed reports whether people may report problems right now.
 	ReportingAllowed() bool
-	// ReportProblem records the report for userID and returns its status.
+	// ReportProblem records the report for userID and returns its status. It
+	// checks the switches and the library again, because looking up the title
+	// took time.
 	ReportProblem(userID int64, report ProblemReport) (status string, err error)
 }
 
@@ -54,6 +59,12 @@ func (s *ToolServer) SetProblemReporter(reporter ProblemReporter) {
 
 func (s *ToolServer) reportingAllowed() bool {
 	return s.problemReporter != nil && s.problemReporter.ReportingAllowed()
+}
+
+// CanReportProblems reports whether report_problem works for this role right
+// now, so a chat offers it only then.
+func (s *ToolServer) CanReportProblems(role string) bool {
+	return s.reportingAllowed() && s.IsToolEnabled(toolReportProblem) && reportProblemTool.AllowedForRole(role)
 }
 
 var problemCategories = []string{"wrong_content", "bad_copy", "wrong_audio", "other"}
@@ -129,8 +140,9 @@ func (s *ToolServer) reportProblem(ctx context.Context, input json.RawMessage, u
 	if err := json.Unmarshal(input, &params); err != nil {
 		return nil, fmt.Errorf("parse input: %w", err)
 	}
+	const reportingOff = "Problem reporting is turned off on this server."
 	if !s.reportingAllowed() {
-		return notReported("Problem reporting is turned off on this server."), nil
+		return notReported(reportingOff), nil
 	}
 	if userID <= 0 || s.request == nil || s.registry == nil {
 		return notReported("A report needs a signed-in person."), nil
@@ -197,6 +209,9 @@ func (s *ToolServer) reportProblem(ctx context.Context, input json.RawMessage, u
 	status, err := s.problemReporter.ReportProblem(userID, report)
 	if errors.Is(err, ErrReportLibraryForbidden) {
 		return notReported("That library is not available to this account."), nil
+	}
+	if errors.Is(err, ErrReportingOff) {
+		return notReported(reportingOff), nil
 	}
 	if err != nil {
 		return nil, err

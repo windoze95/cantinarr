@@ -19,7 +19,7 @@ func TestSystemPromptResolvesLooseLibraryReferences(t *testing.T) {
 		"ask only when several fit or none do",
 		"Never quietly answer from a different library",
 	} {
-		if !strings.Contains(systemPrompt(auth.RoleAdmin), want) {
+		if !strings.Contains(systemPrompt(auth.RoleAdmin, true), want) {
 			t.Fatalf("system prompt is missing loose-library-reference guidance %q", want)
 		}
 	}
@@ -34,7 +34,7 @@ func TestSystemPromptUsesExplicitIntentAndSameTurnProfileApply(t *testing.T) {
 		"Do not apply when the user only asks for diagnosis, options, or a recommendation",
 		"records durable before/after history",
 	} {
-		if !strings.Contains(systemPrompt(auth.RoleAdmin), want) {
+		if !strings.Contains(systemPrompt(auth.RoleAdmin, true), want) {
 			t.Fatalf("system prompt is missing same-turn profile safety guidance %q", want)
 		}
 	}
@@ -49,14 +49,14 @@ func TestSystemPromptKeepsServerManagementToAdministrators(t *testing.T) {
 		"list_arr_instances", "preview_profile_change", "upsert_custom_format",
 		"Radarr", "Sonarr", "Chaptarr", "Lidarr",
 	}
-	admin := systemPrompt(auth.RoleAdmin)
+	admin := systemPrompt(auth.RoleAdmin, true)
 	for _, name := range adminOnly {
 		if !strings.Contains(admin, name) {
 			t.Errorf("administrator instructions lost %q", name)
 		}
 	}
 	for _, role := range []string{auth.RoleUser, "unknown", ""} {
-		prompt := systemPrompt(role)
+		prompt := systemPrompt(role, true)
 		for _, name := range adminOnly {
 			if strings.Contains(prompt, name) {
 				t.Errorf("role %q instructions mention %q", role, name)

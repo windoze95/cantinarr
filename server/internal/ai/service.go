@@ -97,6 +97,7 @@ func NewService(apiKey, model string, toolServer *mcp.ToolServer) *Service {
 // tool activity back through cb. It returns the final transcript (including
 // tool_use/tool_result blocks) so the caller can persist conversation state.
 func (s *Service) SendMessage(ctx context.Context, history transcript, chatCtx ChatContext, cb StreamCallbacks) (transcript, error) {
+	canReport := s.toolServer.CanReportProblems(chatCtx.Role)
 	params := anthropic.MessageNewParams{
 		Model:     s.model,
 		MaxTokens: maxTokens,
@@ -106,7 +107,7 @@ func (s *Service) SendMessage(ctx context.Context, history transcript, chatCtx C
 		CacheControl: anthropic.NewCacheControlEphemeralParam(),
 		System: []anthropic.TextBlockParam{
 			// Static prompt carries the cache breakpoint so tools + prompt cache together.
-			{Text: systemPrompt(chatCtx.Role), CacheControl: anthropic.NewCacheControlEphemeralParam()},
+			{Text: systemPrompt(chatCtx.Role, canReport), CacheControl: anthropic.NewCacheControlEphemeralParam()},
 			// Volatile context goes after the breakpoint to keep the prefix stable.
 			{Text: dynamicContext(chatCtx)},
 		},
@@ -118,7 +119,7 @@ func (s *Service) SendMessage(ctx context.Context, history transcript, chatCtx C
 	}
 
 	finalHistory := cloneTranscript(history)
-	watch := newCarouselWatch(chatCtx.Role)
+	watch := newCarouselWatch(chatCtx.Role, canReport)
 	for iteration := 0; iteration < maxToolIterations; iteration++ {
 		if iteration == maxToolIterations-1 {
 			params.ToolChoice = anthropic.ToolChoiceUnionParam{OfNone: &anthropic.ToolChoiceNoneParam{}}

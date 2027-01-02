@@ -161,6 +161,10 @@ func TestReportProblemFollowsTheAdministratorsSwitches(t *testing.T) {
 	if text := callReport(t, server, callCtx, input); !strings.Contains(text, "not available to this account") {
 		t.Fatalf("forbidden library = %q", text)
 	}
+	reporter.err = ErrReportingOff
+	if text := callReport(t, server, callCtx, input); !strings.HasPrefix(text, "NOT REPORTED. ") || !strings.Contains(text, "turned off") {
+		t.Fatalf("reporting turned off during the call = %q", text)
+	}
 	reporter.err = errors.New("database is locked")
 	if _, err := server.ExecuteTool(context.Background(), "report_problem", json.RawMessage(input), callCtx); err == nil {
 		t.Fatal("a report that was not saved must not read as success")

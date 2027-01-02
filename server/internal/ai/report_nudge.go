@@ -23,11 +23,11 @@ const reportNudge = "System reminder: your answer told the user that a problem w
 // without calling the tool, and the person then waits for a fix nobody knows
 // about.
 type reportWatch struct {
-	// requester is set for everyone who is not an administrator; only their
-	// instructions offer reporting.
-	requester bool
-	reported  bool
-	nudged    bool
+	// offered is set when this chat's instructions offer reporting: never for
+	// an administrator, and for nobody while reporting is off.
+	offered  bool
+	reported bool
+	nudged   bool
 }
 
 // observe records the outcome report_problem returned.
@@ -39,7 +39,7 @@ func (w *reportWatch) observe(structured any) {
 
 // owes reports whether finalText claims a report this turn did not make.
 func (w *reportWatch) owes(finalText string) bool {
-	return w.requester && !w.reported && !w.nudged && reportClaim.MatchString(finalText)
+	return w.offered && !w.reported && !w.nudged && reportClaim.MatchString(finalText)
 }
 
 // nudge returns the reminder and holds back later text. The user has already

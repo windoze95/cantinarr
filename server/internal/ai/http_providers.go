@@ -153,14 +153,15 @@ func (s *openAIService) SendMessage(ctx context.Context, history transcript, cha
 	if s.publicOpenAIModelContract && openAIResponsesToolsRequired(s.model) {
 		return s.responsesAdapter().SendMessage(ctx, history, chatCtx, cb)
 	}
+	canReport := s.toolServer.CanReportProblems(chatCtx.Role)
 	messages := []openai.ChatCompletionMessageParamUnion{
-		openai.SystemMessage(systemPrompt(chatCtx.Role) + "\n\n" + dynamicContext(chatCtx)),
+		openai.SystemMessage(systemPrompt(chatCtx.Role, canReport) + "\n\n" + dynamicContext(chatCtx)),
 	}
 	messages = append(messages, toOpenAIMessages(history)...)
 	tools := toOpenAITools(s.toolServer.GetToolsForRole(chatCtx.Role))
 	finalHistory := cloneTranscript(history)
 	effort := s.reasoningEffort
-	watch := newCarouselWatch(chatCtx.Role)
+	watch := newCarouselWatch(chatCtx.Role, canReport)
 
 	for iteration := 0; iteration < maxToolIterations; iteration++ {
 		params := openAIInteractiveParams(s.model, messages, tools, iteration == maxToolIterations-1, effort)
@@ -526,10 +527,11 @@ func (s *geminiService) SendMessage(ctx context.Context, history transcript, cha
 		return finalHistory, fmt.Errorf("gemini client: %w", s.clientErr)
 	}
 
+	canReport := s.toolServer.CanReportProblems(chatCtx.Role)
 	contents := toGeminiContents(history)
 	tools := toGeminiTools(s.toolServer.GetToolsForRole(chatCtx.Role))
-	system := &genai.Content{Parts: []*genai.Part{genai.NewPartFromText(systemPrompt(chatCtx.Role) + "\n\n" + dynamicContext(chatCtx))}}
-	watch := newCarouselWatch(chatCtx.Role)
+	system := &genai.Content{Parts: []*genai.Part{genai.NewPartFromText(systemPrompt(chatCtx.Role, canReport) + "\n\n" + dynamicContext(chatCtx))}}
+	watch := newCarouselWatch(chatCtx.Role, canReport)
 
 	for iteration := 0; iteration < maxToolIterations; iteration++ {
 		useTools := iteration != maxToolIterations-1

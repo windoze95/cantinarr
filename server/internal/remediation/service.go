@@ -205,6 +205,9 @@ func (s *Service) ReportingAllowed() bool {
 
 // ReportProblem is the chat's entry to CreateUserIssue.
 func (s *Service) ReportProblem(userID int64, report mcp.ProblemReport) (string, error) {
+	if !s.ReportingAllowed() {
+		return "", mcp.ErrReportingOff
+	}
 	resp, err := s.CreateUserIssue(userID, &CreateIssueRequest{
 		InstanceID:    report.InstanceID,
 		MediaType:     report.MediaType,

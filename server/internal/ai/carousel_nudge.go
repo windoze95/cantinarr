@@ -46,8 +46,8 @@ type carouselWatch struct {
 	report reportWatch
 }
 
-func newCarouselWatch(role string) *carouselWatch {
-	return &carouselWatch{report: reportWatch{requester: !isAdministrator(role)}}
+func newCarouselWatch(role string, canReport bool) *carouselWatch {
+	return &carouselWatch{report: reportWatch{offered: canReport && !isAdministrator(role)}}
 }
 
 // observe records one successful tool execution. structured is the tool's
@@ -92,12 +92,16 @@ func hasMediaItems(structured any) bool {
 // shouldNudge reports whether a leg that finished with plain text should be
 // answered with a one-time reminder instead of ending the turn. finalText is
 // the leg's assistant text. A complaint about a title owes a report, not
-// posters.
+// posters. Nobody reads the text after the carousel reminder, so it owes
+// nothing.
 func (w *carouselWatch) shouldNudge(finalText string) bool {
+	if w.nudged {
+		return false
+	}
 	if w.report.owes(finalText) {
 		return true
 	}
-	if w.report.reported || w.report.nudged || w.nudged || w.displayed || !w.sourceItems {
+	if w.report.reported || w.report.nudged || w.displayed || !w.sourceItems {
 		return false
 	}
 	return strings.TrimSpace(finalText) != ""

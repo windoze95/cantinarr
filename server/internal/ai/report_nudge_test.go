@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,15 @@ import (
 	"github.com/windoze95/cantinarr-server/internal/db"
 	"github.com/windoze95/cantinarr-server/internal/mcp"
 )
+
+// reportSwitch is a problem reporter of which only the switch is asked.
+type reportSwitch bool
+
+func (on reportSwitch) ReportingAllowed() bool { return bool(on) }
+
+func (reportSwitch) ReportProblem(int64, mcp.ProblemReport) (string, error) {
+	return "", errors.New("not reached")
+}
 
 func TestReportWatchDecisionTable(t *testing.T) {
 	const claim = "I've reported this to the administrator."
@@ -38,7 +48,7 @@ func TestReportWatchDecisionTable(t *testing.T) {
 		{"administrator", auth.RoleAdmin, nil, claim, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := newCarouselWatch(tc.role)
+			w := newCarouselWatch(tc.role, true)
 			for _, result := range tc.results {
 				w.observe(reportProblemTool, result)
 			}
@@ -58,7 +68,7 @@ func TestReportWatchDecisionTable(t *testing.T) {
 	}
 
 	t.Run("a complaint that was reported owes no carousel", func(t *testing.T) {
-		w := newCarouselWatch(auth.RoleUser)
+		w := newCarouselWatch(auth.RoleUser, true)
 		w.observe("search_movies", []mcp.MediaResultItem{{ID: 101, Title: "Dune Part Three", MediaType: "movie"}})
 		w.observe(reportProblemTool, filed)
 		if w.shouldNudge(claim) {
@@ -83,7 +93,7 @@ func TestReportNudgeShowsOnlyAFailedReport(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var shown string
 			cb := StreamCallbacks{OnText: func(text string) { shown += text }}
-			w := newCarouselWatch(auth.RoleUser)
+			w := newCarouselWatch(auth.RoleUser, true)
 			w.markNudged("I reported it.", &cb)
 			if tc.calls {
 				cb.OnToolStart(reportProblemTool, "")
@@ -106,8 +116,9 @@ func TestOpenAIInteractiveLoopNudgesClaimedReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { database.Close() })
-	// No problem reporter is set, so the tool refuses.
+	// Nothing but the switch is wired, so the tool refuses.
 	toolServer := mcp.NewToolServer(credentials.NewRegistry(database, nil), nil, nil, nil)
+	toolServer.SetProblemReporter(reportSwitch(true))
 	toolServer.SetCallAuthorizer(func(_ context.Context, callCtx mcp.CallContext) (string, error) { return callCtx.Role, nil })
 
 	var requests atomic.Int32
@@ -149,5 +160,65 @@ func TestOpenAIInteractiveLoopNudgesClaimedReport(t *testing.T) {
 	}
 	if want := "I've reported it to the administrator.\n\nSorry, it was not reported after all."; streamed.String() != want {
 		t.Fatalf("streamed = %q, want %q", streamed.String(), want)
+	}
+}
+
+// Nobody reads what the model says after the silent poster reminder, so a claim
+// there is no promise to the user and not worth another model call.
+func TestReportWatchIgnoresTextNobodySaw(t *testing.T) {
+	w := newCarouselWatch(auth.RoleUser, true)
+	w.observe("search_movies", []mcp.MediaResultItem{{ID: 101, Title: "Dune Part Three", MediaType: "movie"}})
+	cb := StreamCallbacks{OnText: func(string) {}}
+	if !w.shouldNudge("Try Dune Part Three.") {
+		t.Fatal("the poster reminder is gone")
+	}
+	w.markNudged("Try Dune Part Three.", &cb)
+	if w.shouldNudge("Noted.") {
+		t.Fatal("shouldNudge = true for text the user never saw")
+	}
+}
+
+// With reporting off there is nothing a reminder could make true. The
+// instructions say so instead of telling the model to report.
+func TestChatOffersNoReportsWhileTheyAreOff(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		allowed, tool bool
+	}{{"reporting turned off", false, true}, {"tool turned off", true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			database, err := db.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { database.Close() })
+			toolServer := mcp.NewToolServer(credentials.NewRegistry(database, nil), nil, nil, nil)
+			toolServer.SetProblemReporter(reportSwitch(tc.allowed))
+			if err := toolServer.SetToolEnabled(reportProblemTool, tc.tool); err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			openAIServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), "call report_problem") {
+					t.Error("the model is told to report")
+				}
+				if !strings.Contains(string(body), "You cannot report problems or pass anything on") {
+					t.Error("the model is not told that it cannot report")
+				}
+				requests.Add(1)
+				writeNudgeTextSSE(w, "leg", "Noted. Please tell the administrator.")
+			}))
+			t.Cleanup(openAIServer.Close)
+			t.Setenv("OPENAI_BASE_URL", openAIServer.URL+"/v1")
+			if _, err := NewOpenAIService("secret", "local-test", "", "", toolServer).SendMessage(
+				context.Background(), transcript{textTranscriptMessage(agentRoleUser, "Dune has no sound")},
+				ChatContext{UserID: 7, Role: auth.RoleUser}, StreamCallbacks{OnText: func(string) {}},
+			); err != nil {
+				t.Fatalf("SendMessage: %v", err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("model requests = %d, want 1", got)
+			}
+		})
 	}
 }

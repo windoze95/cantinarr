@@ -79,8 +79,9 @@ func (s *responsesService) SendMessage(ctx context.Context, history transcript, 
 	finalHistory := cloneTranscript(history)
 	items := s.inputItems(history)
 	tools := s.responseTools(s.toolServer.GetToolsForRole(chatCtx.Role))
-	watch := newCarouselWatch(chatCtx.Role)
-	instructions := systemPrompt(chatCtx.Role) + "\n\n" + dynamicContext(chatCtx)
+	canReport := s.toolServer.CanReportProblems(chatCtx.Role)
+	watch := newCarouselWatch(chatCtx.Role, canReport)
+	instructions := systemPrompt(chatCtx.Role, canReport) + "\n\n" + dynamicContext(chatCtx)
 
 	for iteration := 0; iteration < maxToolIterations; iteration++ {
 		message, _, stop, err := s.responseTurn(ctx, instructions, items, tools, iteration == maxToolIterations-1, httpProviderMaxOutputTokens, cb)

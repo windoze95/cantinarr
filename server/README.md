@@ -1324,7 +1324,7 @@ The registry contains 41 in-app AI tools; 40 are also exposed through `/mcp`. `a
 | `get_request_options` | Show current request choices, libraries, quality profiles, and `request_quotas`; optional `preview` accepts a REST selection (with `foreign_id` for books/music), inheriting the outer media_type and instance_id, and returns cost without reservation |
 | `request_media` | Save requests under the same allowances as REST, with optional instance_id/book_format and TV season_scope or explicit seasons; return structured request_quota_exceeded failures for an affordable retry |
 | `list_my_requests` | User's request history |
-| `report_problem` | File a problem report for a title through the same intake, permission, and admin switches as the app's "Report a problem" sheet; the title and TMDB ID must match, a movie or show must be in the library or requested, and `affected` names the TV scope (`S02E04`, `S02`, or `all`) |
+| `report_problem` | File a problem report for a title through the same intake, permission, and admin switches as the app's "Report a problem" sheet; the title and TMDB ID must match, a movie or show must be in the library or requested, and `affected` names the TV scope (`S02E04`, `S02`, or `all`). While reporting is off it refuses, and the chat tells people to contact the administrator |
 | `display_media` | Curate the visual results carousel (movies/TV verified via TMDB; books verified against the user's own lookup by foreign_book_id) |
 | `get_queue` | Combined arr download queue (admin) |
 | `get_calendar` | Upcoming releases (admin) |
