@@ -324,16 +324,21 @@ Failed-job retries can use a receipt from an earlier successful job in that same
 submissions never silently substitute a different build. If branch ownership or source changed,
 dispatch the current source instead of retrying an obsolete one.
 
-One incident recovery is authorized for TestFlight producer `53224736116`, attempt 1,
-Cantinarr `1.5.0 (460)`. It requires a fresh **Complete TestFlight** dispatch on the reviewed
-single squash directly over the producer's main commit, with green CI on both exact checkouts.
-It expires at **2027-01-09 00:00 UTC** and also stops if main advances, a release branch takes
-ownership, either evidence source disagrees, or another upload could have superseded the build.
-This recovery accepts the one observed Apple upload time only when the exact build query,
-direct record and complete iOS upload history identify the same build. It cannot authorize a
-new upload or production submission. Keep main on the reviewed squash until the verified
-completion receipt is recorded. Remove the incident exception after completion or expiry;
-reconcile any partial writes by reading App Store Connect before deciding on further action.
+For Cantinarr `1.5.0 (460)`, obtain separate maintainer approval before any dispatch.
+Confirm protected `main` is the single reviewed squash directly over the producer's commit,
+both exact checkouts have green CI, and no completion receipt exists. If approved, dispatch
+**Complete TestFlight** on `main` with `producer=53224736116`. Keep `main` on that squash
+through completion. The exception expires at **2027-01-09 00:00 UTC**. A release freeze,
+another possible upload or any change to `main` stops recovery.
+
+This check uses the original first attempt's reviewed job, step times, artifact IDs, ZIP
+sizes and digests, and original CI receipt ID. The previously reviewed high-resolution
+step output ties those IDs to the two uploads even if logs are unavailable. Replacement
+artifacts with identical contents cannot substitute. Apple's upload time was 51 seconds
+after the successful upload step ended. Only that exact instant qualifies, and the unique
+build lookup, direct record and complete iOS build history must agree on the build.
+No other build gets extra time. Reconcile any partial writes in App Store Connect before
+retrying completion. Remove the incident exception after completion or expiry.
 
 ## App catalogs
 
@@ -668,12 +673,13 @@ timeout (45 minutes), a missing audience or unavailable evidence blocks completi
 completion after processing or approval; the job reads existing notes, review and membership
 before writes. Check actual tester access too. Never rerun an already recorded completion.
 
-For automatic main beta completion, GitHub can report creation of the two upload artifacts
-one second after their successful steps end. The repair requires the artifact ID in the
-matching attempt's step log and an adjacent, still-running trusted checkout for a rounded
-intent. If attribution is missing or ambiguous, completion stops. All other artifact types
-and workflows keep their existing timing checks. These checks establish publication evidence
-within the trusted workflow; they cannot prove binary origin on a compromised signing runner.
+For automatic main betas and ordinary manual retries, GitHub can report creation of the
+two upload artifacts up to one second after their successful steps end. A late artifact
+requires its ID and size in the matching attempt's upload step log. For a late intent,
+the adjacent trusted checkout must still be running. Missing logs, an unrecognized log
+format or ambiguous attribution stop completion. Previews, candidates, production and
+other artifact types keep their existing timing checks. These checks cannot prove binary
+origin on a compromised signing runner.
 
 Recording and production both require the original upload and its exact `ios-beta-<run>-1`
 completion. Old schema-1 receipts and combined records remain historical evidence; they do

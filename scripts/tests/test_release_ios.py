@@ -114,12 +114,17 @@ class Evidence(unittest.TestCase):
                 z.writestr(f"deploy/{number}_{label}.txt",
                            f"{at[:-1]}.9140070Z Artifact {artifact['name']} has been successfully uploaded! "
                            f"Final size is {artifact['size_in_bytes']} bytes. Artifact ID is {artifact['id']}\n")
+
+        def command(*args):
+            if args[:2] == ("git", "log"):
+                return b"docs/store-release.md\0"
+            return logs.getvalue() if args[-1].endswith("/logs") else self.command(*args)
+
         with (
             patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run",
                        GITHUB_WORKFLOW_REF=f"{ev.REPO}/.github/workflows/testflight-complete.yml@{ev.MAIN}"),
             patch.object(rc, "branch_state", return_value={"main": SHA}),
-            patch.object(rc, "command", side_effect=lambda *args: logs.getvalue()
-                         if args[-1].endswith("/logs") else self.command(*args)),
+            patch.object(rc, "command", side_effect=command),
         ):
             self.assertEqual(ev.upload(21, 1, False)["channel"], "beta")
             for row, changes in (
@@ -154,8 +159,79 @@ class Evidence(unittest.TestCase):
                 ev.upload(21, 1, False)
             with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"), self.assertRaises(rc.ReleaseError):
                 ev.upload(21, 1, False)
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=SHA):
+                self.assertEqual(ev.upload(21, 1, False, recover_main=True)["channel"], "beta")
+                with patch.object(logs, "getvalue", return_value=wrong_step_logs.getvalue()), \
+                        self.assertRaises(rc.ReleaseError):
+                    ev.upload(21, 1, False, recover_main=True)
             self.artifacts[0]["created_at"], self.artifacts[1]["created_at"] = START, END
             self.assertEqual(ev.upload(21, 1, False)["channel"], "beta")
+
+    def test_manual_retry_rounding_excludes_candidates_and_production(self):
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
+                        GITHUB_WORKFLOW_REF=f"{ev.REPO}/.github/workflows/testflight-complete.yml@{ev.MAIN}"):
+            self.job["steps"] = [dict(s, number=n) for n, s in enumerate(self.job["steps"], 1)]
+            self.artifacts[1]["created_at"] = "2026-05-10T10:01:01Z"
+            log = (f"2026-05-10T10:01:00.91Z Artifact ios-release-record-1 has been successfully uploaded! "
+                   f"Final size is {len(self.files[2])} bytes. Artifact ID is 2")
+            with patch.object(ev, "upload_log_attribution", return_value={"Record upload": log}) as logs:
+                with self.assertRaises(rc.ReleaseError):
+                    ev.upload(21, 1, False, recover_main=True)
+                logs.assert_called_once()
+                with self.assertRaises(rc.ReleaseError):
+                    rc.select_record("ios", 21)
+                logs.assert_called_once()
+
+    def test_incident_recovery_rejects_substitutes_even_with_identical_bytes(self):
+        rid = ev.RECOVERY_RUN
+        self.run_record.update(id=rid, event="push")
+        self.job.update(id=164830004155, run_id=rid, started_at="2027-01-02T01:02:30Z",
+                        completed_at="2027-01-02T01:10:04Z")
+        for step, number, start, end in zip(self.job["steps"], (7, 8, 21, 22),
+                                            ("03:21", "03:22", "08:26", "09:52"),
+                                            ("03:22", "03:32", "09:52", "09:53")):
+            step.update(number=number, started_at=f"2027-01-02T01:{start}Z", completed_at=f"2027-01-02T01:{end}Z")
+        main = dict(RECORD, channel="beta", ref=ev.MAIN, sha=SHA, ci_head=SHA, version="1.5.0",
+                    build_number="460", run_id=rid)
+        self.artifacts.clear()
+        self.add("ios-intent-1", "2027-01-02T01:03:23Z", main)
+        intent = self.artifacts[0]
+        intent.update(id=18436023022, workflow_run=dict(id=rid, head_sha=SHA))
+        receipt = dict(intent, id=18436412908, name="ios-release-record-1", created_at="2027-01-02T01:09:54Z")
+        self.artifacts.append(receipt)
+        raw = self.files[1]
+
+        def command(*args):
+            if args[0] == "gh":
+                self.assertTrue(args[-1].endswith("/zip"), "Incident recovery must not require retained logs")
+                return raw
+            return b"" if args[:2] == ("git", "log") else self.command(*args)
+
+        with (
+            patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=SOURCE,
+                       GITHUB_WORKFLOW_REF=f"{ev.REPO}/.github/workflows/testflight-complete.yml@{ev.MAIN}"),
+            patch.object(ev, "RECOVERY_BASE", SHA),
+            patch.object(ev, "RECOVERY_ZIP", (len(raw), intent["digest"])),
+            patch.object(ev, "require_recovery_squash"),
+            patch.object(rc, "branch_state", return_value={"main": SOURCE}),
+            patch.object(rc, "command", side_effect=command),
+        ):
+            self.assertEqual(ev.upload(rid, 1, False, recover_main=True)["build_number"], "460")
+            for row, changes in (
+                (intent, dict(id=123)), (receipt, dict(id=124)),
+                (intent, dict(created_at="2027-01-02T01:03:22Z")),
+                (receipt, dict(created_at="2027-01-02T01:09:53Z")),
+                (receipt, dict(size_in_bytes=len(raw) + 1)),
+                (self.job, dict(id=125)), (self.job, dict(completed_at="2027-01-02T01:10:05Z")),
+                (self.job["steps"][0], dict(number=6)),
+                (self.job["steps"][1], dict(completed_at="2027-01-02T01:03:33Z")),
+                (self.job["steps"][2], dict(started_at="2027-01-02T01:08:25Z")),
+                (self.job["steps"][3], dict(number=23)),
+            ):
+                with self.subTest(changes=changes), patch.dict(row, changes), self.assertRaises(rc.ReleaseError):
+                    ev.upload(rid, 1, False, recover_main=True)
+            with patch.object(ev, "RECOVERY_ZIP", (len(raw), "sha256:" + "0" * 64)), self.assertRaises(rc.ReleaseError):
+                ev.upload(rid, 1, False, recover_main=True)
 
     def test_trigger_cannot_redirect_or_replay_an_attempt(self):
         self.assertTrue(beta.triggered_upload(self.run_record, self.run_record))
@@ -195,6 +271,13 @@ class Evidence(unittest.TestCase):
             ev.upload(21, 1, True)
         self.approvals.append(dict(state="approved", user={"login": "windoze95"}, environments=[{"name": "mobile-preview"}]))
         self.assertEqual(ev.upload(21, 1, True)["sha"], SOURCE)
+        with (
+            patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
+                       GITHUB_WORKFLOW_REF=f"{ev.REPO}/.github/workflows/testflight-complete.yml@{ev.MAIN}"),
+            patch.dict(self.artifacts[1], created_at="2026-05-10T10:01:01Z"),
+            self.assertRaises(rc.ReleaseError),
+        ):
+            ev.upload(21, 1, True)
         self.pr["merge_commit_sha"] = SHA
         with self.assertRaises(rc.ReleaseError):
             ev.upload(21, 1, True)
@@ -268,6 +351,30 @@ class Evidence(unittest.TestCase):
 
 
 class RecoveryHistory(unittest.TestCase):
+    def test_original_ci_rejects_replacement_checkout_receipt(self):
+        run = dict(id=53224736099, run_attempt=1, head_sha=SHA, head_branch="main", event="push",
+                   path=".github/workflows/ci.yml", repository=dict(full_name=ev.REPO),
+                   status="completed", conclusion="success")
+        job = dict(name="Test catalog", run_id=run["id"], head_sha=SHA, conclusion="success",
+                   steps=[job_step("Record CI evidence")])
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("ci-source.json", json.dumps({"sha": SHA}))
+        raw = buf.getvalue()
+        item = dict(name="ci-source-1", id=18435612974, expired=False, workflow_run=run, created_at=START,
+                    size_in_bytes=len(raw), digest="sha256:" + hashlib.sha256(raw).hexdigest())
+        source = dict(channel="beta", ref=ev.MAIN, sha=SHA, ci_head=SHA)
+        with (
+            patch.dict(os.environ, GITHUB_REPOSITORY=ev.REPO),
+            patch.object(rc, "api", return_value={"workflow_runs": [run]}),
+            patch.object(rc, "pages", return_value=[{"jobs": [job], "artifacts": [item]}]),
+            patch.object(rc, "command", return_value=raw),
+        ):
+            ev.verify_ci(source, original=True)
+            item["id"] += 1
+            with self.assertRaises(rc.ReleaseError):
+                ev.verify_ci(source, original=True)
+
     def test_single_reviewed_squash_and_per_commit_documentation_rule(self):
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -561,6 +668,9 @@ class Beta(unittest.TestCase):
         for direct, inventory, other in (
             (exact, "2027-01-02T01:10:42Z", []),
             ("2027-01-02T01:10:44Z", exact, []),
+            ("2027-01-01T17:10:43.0000001-08:00", exact, []),
+            (exact, "2027-01-02T06:40:43.001+05:30", []),
+            (exact, "2027-01-02T01:10:43-08:00", []),
             (exact, exact, [{"id": "other", "attributes": dict(version="601", uploadedDate=exact)}]),
             (exact, exact, [{"id": "other", "attributes": dict(version="599", uploadedDate=exact)}]),
         ):
@@ -578,7 +688,9 @@ class Beta(unittest.TestCase):
         with self.assertRaises(rc.ReleaseError):
             self.finish()
         self.assertFalse(self.calls)
-        with patch.object(self, "get_all", side_effect=lambda path: [dict(id="b", attributes=self.attrs)]
+        self.attrs["uploadedDate"] = "2027-01-01T17:10:43-08:00"
+        inventory = dict(self.attrs, uploadedDate="2027-01-02T06:40:43.000+0530")
+        with patch.object(self, "get_all", side_effect=lambda path: [dict(id="b", attributes=inventory)]
                           if path.startswith("/v1/builds?") else original(path)):
             self.assertEqual(beta.finish(self, self.record, "Verified notes", 0, lambda: None,
                                          recover_main=True, exact_recovery=True), "b")

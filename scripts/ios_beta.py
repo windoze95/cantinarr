@@ -19,7 +19,9 @@ GROUP = "c0601f06-139f-4d1d-b95a-210f717af8b7"
 
 def upload_time_matches(record, uploaded, *, exact_recovery=False):
     if exact_recovery:
-        return uploaded in ("2027-01-02T01:10:43Z", "2027-01-02T01:10:43+00:00")
+        # fromisoformat truncates fractional seconds beyond six digits.
+        instant = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.0+)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)"
+        return re.fullmatch(instant, uploaded) is not None and date(uploaded) == date("2027-01-02T01:10:43Z")
     return date(record["upload_start"]) <= date(uploaded).replace(microsecond=0) <= date(record["upload_end"])
 
 
