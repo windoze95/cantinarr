@@ -93,6 +93,83 @@ void main() {
     expect(pending.length, 7);
   });
 
+  test('a released read is dropped unless it runs or somebody else waits', () async {
+    final started = <int>[];
+    final pending = <Completer<RequestStatusDetail>>[];
+    final cache = TVCardStatusCache(load: (id, _) {
+      started.add(id);
+      pending.add(Completer<RequestStatusDetail>());
+      return pending.last.future;
+    });
+    addTearDown(cache.dispose);
+    final reads = [for (var id = 1; id <= 20; id++) cache.watch(id)];
+    final shared = cache.watch(20);
+    for (final read in reads) { read.release(); read.release(); }
+    for (var i = 0; i < 5; i++) {
+      pending[i].complete(const RequestStatusDetail(status: RequestStatus.requested));
+      await pumpEventQueue();
+    }
+    expect(started, [1, 2, 3, 4, 20]);
+    expect((await shared.result)?.label, 'Requested');
+    expect(cache.peek(1)?.label, 'Requested');
+  });
+
+  test('an old badge is only kept while changed access would have been heard', () async {
+    var now = DateTime(2026);
+    final cache = TVCardStatusCache(now: () => now, load: (_, __) async =>
+      const RequestStatusDetail(status: RequestStatus.available));
+    addTearDown(cache.dispose);
+    Future<void> read() async { cache.invalidate(); await cache.read(299939); }
+    void wait(int seconds) => now = now.add(Duration(seconds: seconds));
+    // Never connected: good for 30 seconds, like any other answer.
+    await read();
+    wait(29);
+    expect(cache.peek(299939)?.label, 'Available');
+    wait(1);
+    expect(cache.peek(299939), isNull);
+    // Connected since before the answer.
+    cache.setConnected(true);
+    await read();
+    wait(600);
+    expect(cache.peek(299939)?.label, 'Available');
+    // A gap, and a new connection that cannot tell what was missed.
+    cache.setConnected(false);
+    expect(cache.peek(299939), isNull);
+    cache.setConnected(true);
+    expect(cache.peek(299939), isNull);
+    // An app that only lost focus keeps listening; a hidden one may not.
+    await read();
+    cache.didChangeAppLifecycleState(AppLifecycleState.inactive);
+    wait(60);
+    expect(cache.peek(299939)?.label, 'Available');
+    cache.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    cache.didChangeAppLifecycleState(AppLifecycleState.inactive);
+    expect(cache.peek(299939), isNull);
+    cache.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    // Changed access clears even a fresh badge.
+    await read();
+    expect(cache.peek(299939)?.label, 'Available');
+    cache.forget();
+    expect(cache.peek(299939), isNull);
+  });
+
+  testWidgets('changed access clears the corrected TV badge at once', (tester) async {
+    final h = await _harness();
+    h.adapter.statuses[299939] = 'available';
+    await _pump(tester, h, _surface('search'));
+    expect(find.text('Available'), findsOneWidget);
+    final cache = h.container.read(tvCardStatusCacheProvider);
+    h.events.add(const WsEvent(type: 'media_availability_changed', data: {}));
+    await tester.idle();
+    expect(cache.peek(299939), isNull);
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(h.adapter.statusReads, hasLength(2));
+    expect(find.text('Available'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    h.container.dispose();
+  });
+
   test('invalidating cancels old work and fences late mapping responses', () async {
     final old = Completer<RequestStatusDetail>();
     CancelToken? oldToken;

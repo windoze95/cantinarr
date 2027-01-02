@@ -81,7 +81,7 @@ type Service struct {
 	flights        map[string]*lookupFlight
 	catalogs       map[string]cachedCatalog
 	catalogFlights map[string]*catalogFlight
-	changed        func()
+	changed        func(inventoryChanged bool)
 	generation     uint64
 	wake           chan struct{}
 	lookupSlots    chan struct{}
@@ -97,13 +97,20 @@ func NewService(db *sql.DB, store *instance.Store, providers ProviderFactory, lo
 	}
 	return &Service{db: db, store: store, providers: providers, logger: logger, running: map[string]bool{}, cache: map[string]cachedResult{}, flights: map[string]*lookupFlight{}, catalogs: map[string]cachedCatalog{}, catalogFlights: map[string]*catalogFlight{}, wake: make(chan struct{}, 1), lookupSlots: make(chan struct{}, 4), now: time.Now}
 }
-func (s *Service) SetChangedObserver(changed func()) { s.mu.Lock(); s.changed = changed; s.mu.Unlock() }
-func (s *Service) notifyChanged() {
+
+// SetChangedObserver is told about every finished scan, and whether that scan
+// found a different inventory than the one already published.
+func (s *Service) SetChangedObserver(changed func(inventoryChanged bool)) {
+	s.mu.Lock()
+	s.changed = changed
+	s.mu.Unlock()
+}
+func (s *Service) notifyChanged(inventoryChanged bool) {
 	s.mu.Lock()
 	changed := s.changed
 	s.mu.Unlock()
 	if changed != nil {
-		changed()
+		changed(inventoryChanged)
 	}
 }
 func fingerprint(inst *instance.Instance) string {
@@ -249,6 +256,9 @@ func targetKey(targets []target) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
+func unknownResult(scopeRevision string) Result {
+	return Result{ScopeRevision: scopeRevision, Enabled: true, Known: false, Episodes: []Episode{}, Sources: []Source{}}
+}
 func cloneResult(r Result) Result {
 	r.Episodes = append([]Episode{}, r.Episodes...)
 	for i := range r.Episodes {
@@ -274,34 +284,63 @@ func (s *Service) Lookup(ctx context.Context, user int64, q mediaserver.ItemQuer
 	}
 	key := fmt.Sprintf("%d:%s:%d:%d:%d:%s:%s:%t", user, q.MediaType, q.TMDBID, q.TVDBID, q.Year, q.Title, targetKey(targets), fresh)
 	s.mu.Lock()
-	generation := s.generation
 	if c, ok := s.cache[key]; !fresh && ok && s.now().Before(c.until) {
 		s.mu.Unlock()
 		return cloneResult(c.result), nil
 	}
-	if f, ok := s.flights[key]; ok {
-		s.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return empty, ctx.Err()
-		case <-f.done:
-			current, err := s.targets(user)
-			if err != nil {
-				return empty, err
-			}
-			if targetKey(current) != targetKey(targets) {
-				return Result{ScopeRevision: targetKey(current), Enabled: true, Known: false, Episodes: []Episode{}, Sources: []Source{}}, nil
-			}
-			return cloneResult(f.result), f.err
-		}
+	f, running := s.flights[key]
+	if !running {
+		f = &lookupFlight{done: make(chan struct{})}
+		s.flights[key] = f
+		// Readers share this check, so one of them leaving must not end it for
+		// the others or cache its cancellation. lookup sets its own deadline.
+		go s.runLookup(context.WithoutCancel(ctx), key, f, user, q, targets, fresh)
 	}
-	f := &lookupFlight{done: make(chan struct{})}
-	s.flights[key] = f
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return empty, ctx.Err()
+	case <-f.done:
+	}
+	if !running {
+		return cloneResult(f.result), f.err
+	}
+	current, err := s.targets(user)
+	if err != nil {
+		return empty, err
+	}
+	if targetKey(current) != targetKey(targets) {
+		return unknownResult(targetKey(current)), nil
+	}
+	return cloneResult(f.result), f.err
+}
+
+// runLookup completes f. A scan or configuration change that overtakes the
+// check makes its evidence obsolete, so it checks once more against the new
+// inventory. The change may also have taken this user's access away, and a
+// former target must not be asked again. That, and an inventory that keeps
+// changing, is reported as unknown.
+func (s *Service) runLookup(ctx context.Context, key string, f *lookupFlight, user int64, q mediaserver.ItemQuery, targets []target, fresh bool) {
+	s.mu.Lock()
+	generation := s.generation
 	s.mu.Unlock()
 	result, err := s.lookup(ctx, user, q, targets, fresh)
 	s.mu.Lock()
+	overtaken := generation != s.generation
+	generation = s.generation
+	s.mu.Unlock()
+	if overtaken {
+		var current []target
+		if current, err = s.targets(user); err != nil || targetKey(current) != targetKey(targets) {
+			result = unknownResult(targetKey(current))
+		} else {
+			result, err = s.lookup(ctx, user, q, targets, fresh)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if generation != s.generation {
-		result = Result{ScopeRevision: result.ScopeRevision, Enabled: true, Known: false, Episodes: []Episode{}, Sources: []Source{}}
+		result = unknownResult(result.ScopeRevision)
 	}
 	f.result, f.err = result, err
 	delete(s.flights, key)
@@ -312,9 +351,8 @@ func (s *Service) Lookup(ctx context.Context, user int64, q mediaserver.ItemQuer
 		s.cache[key] = cachedResult{cloneResult(result), s.now().Add(30 * time.Second)}
 	}
 	close(f.done)
-	s.mu.Unlock()
-	return result, err
 }
+
 func (s *Service) candidates(i *instance.Instance, q mediaserver.ItemQuery) ([]mediaserver.InventoryItem, error) {
 	var fp string
 	if e := s.db.QueryRow("SELECT config_fingerprint FROM media_availability_scans WHERE instance_id=?", i.ID).Scan(&fp); errors.Is(e, sql.ErrNoRows) {
@@ -465,7 +503,7 @@ func (s *Service) lookup(ctx context.Context, user int64, q mediaserver.ItemQuer
 		return result, e
 	}
 	if targetKey(current) != targetKey(targets) {
-		return Result{ScopeRevision: targetKey(current), Enabled: true, Known: false, Episodes: []Episode{}, Sources: []Source{}}, nil
+		return unknownResult(targetKey(current)), nil
 	}
 	for n, a := range answers {
 		result.Sources = append(result.Sources, a.source)

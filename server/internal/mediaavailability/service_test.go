@@ -3,6 +3,7 @@ package mediaavailability
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/windoze95/cantinarr-server/internal/instance"
 	"github.com/windoze95/cantinarr-server/internal/mediaserver"
 	"sync"
@@ -48,11 +49,12 @@ func (f *inventoryFixture) InventorySince(_ context.Context, _ []string, since t
 	f.mu.Unlock()
 	return f.read()
 }
-func (f *inventoryFixture) InventoryCatalog(context.Context, []string, string) ([]mediaserver.InventoryItem, error) {
+func (f *inventoryFixture) InventoryCatalog(ctx context.Context, _ []string, _ string) ([]mediaserver.InventoryItem, error) {
 	f.catalogCalls.Add(1)
-	return f.read()
+	items, err := f.read()
+	return items, errors.Join(err, ctx.Err())
 }
-func (f *inventoryFixture) VerifyInventory(_ context.Context, libs []string, remote string, q mediaserver.ItemQuery, candidates []mediaserver.InventoryItem) ([]mediaserver.InventoryItem, error) {
+func (f *inventoryFixture) VerifyInventory(ctx context.Context, libs []string, remote string, q mediaserver.ItemQuery, candidates []mediaserver.InventoryItem) ([]mediaserver.InventoryItem, error) {
 	f.verifyCalls.Add(1)
 	f.mu.Lock()
 	f.libs = append([]string{}, libs...)
@@ -66,7 +68,7 @@ func (f *inventoryFixture) VerifyInventory(_ context.Context, libs []string, rem
 			out = append(out, i)
 		}
 	}
-	return out, err
+	return out, errors.Join(err, ctx.Err())
 }
 func (f *inventoryFixture) set(items []mediaserver.InventoryItem, err error, hook func()) {
 	f.mu.Lock()
@@ -92,7 +94,7 @@ func TestScanPublishesAtomicGenerationsAndOnlyFullPrunes(t *testing.T) {
 	f, p := scanFixture(t)
 	p.set([]mediaserver.InventoryItem{movieInventory("one", 1), movieInventory("two", 2)}, nil, nil)
 	var changed atomic.Int32
-	f.svc.SetChangedObserver(func() { changed.Add(1) })
+	f.svc.SetChangedObserver(func(bool) { changed.Add(1) })
 	if e := f.svc.Scan(context.Background(), f.inst.ID); e != nil {
 		t.Fatal(e)
 	}
@@ -231,6 +233,140 @@ func TestLookupRechecksAuthorityAfterProviderRead(t *testing.T) {
 		})
 	}
 }
+
+// A scan publishes every few minutes, so it regularly overtakes a card that is
+// still being checked. That card needs an answer from the new inventory.
+func TestLookupOvertakenByScanChecksAgain(t *testing.T) {
+	for _, indexed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("indexed=%t", indexed), func(t *testing.T) {
+			f, p := scanFixture(t)
+			grantHousehold(t, f)
+			items := []mediaserver.InventoryItem{movieInventory("one", 1)}
+			p.set(items, nil, nil)
+			if indexed {
+				if e := f.svc.Scan(context.Background(), f.inst.ID); e != nil {
+					t.Fatal(e)
+				}
+			}
+			var overtaken atomic.Bool
+			p.set(items, nil, func() {
+				if overtaken.Swap(true) {
+					return
+				}
+				if e := f.svc.Scan(context.Background(), f.inst.ID); e != nil {
+					t.Error(e)
+				}
+			})
+			r, e := f.svc.Lookup(context.Background(), f.user, mediaserver.ItemQuery{MediaType: "movie", TMDBID: 1}, false)
+			if e != nil || !r.Known || !r.Movie {
+				t.Fatalf("scan turned a finished check into unknown: %+v %v", r, e)
+			}
+		})
+	}
+}
+
+// The change that overtakes a check can be the end of this user's access. Then
+// there is nobody left to check again for, and the former target is left alone.
+func TestLookupOvertakenByLostAccessDoesNotAskAgain(t *testing.T) {
+	for _, kind := range []string{"household", "household libraries", "grant", "link", "connection", "scan selection"} {
+		t.Run(kind, func(t *testing.T) {
+			f, p := scanFixture(t)
+			grantHousehold(t, f)
+			if kind == "grant" || kind == "link" {
+				if _, e := f.db.Exec("INSERT INTO user_media_server_accounts(user_id,instance_id,remote_user_id,remote_username) VALUES(?,?,?,?)", f.user, f.inst.ID, "remote", "Alice"); e != nil {
+					t.Fatal(e)
+				}
+				if _, e := f.db.Exec("INSERT INTO user_instance_grants(user_id,instance_id) VALUES(?,?)", f.user, f.inst.ID); e != nil {
+					t.Fatal(e)
+				}
+			}
+			items := []mediaserver.InventoryItem{movieInventory("one", 1)}
+			p.set(items, nil, nil)
+			if e := f.svc.Scan(context.Background(), f.inst.ID); e != nil {
+				t.Fatal(e)
+			}
+			p.set(items, nil, func() {
+				var e error
+				switch kind {
+				case "household":
+					_, e = f.db.Exec("DELETE FROM media_availability_households WHERE user_id=?", f.user)
+				case "household libraries":
+					_, e = f.db.Exec(`UPDATE media_availability_households SET library_ids='["tv"]' WHERE user_id=?`, f.user)
+				case "grant":
+					_, e = f.db.Exec("DELETE FROM user_instance_grants WHERE user_id=?", f.user)
+				case "link":
+					_, e = f.db.Exec("UPDATE user_media_server_accounts SET remote_user_id='different' WHERE user_id=?", f.user)
+				case "connection":
+					f.inst.URL = "http://changed.invalid"
+					e = f.store.Update(f.inst)
+				case "scan selection":
+					f.inst.MediaServerConfig.AvailabilityScan.LibraryIDs = []string{"tv"}
+					e = f.store.Update(f.inst)
+				}
+				if e != nil {
+					t.Error(e)
+				}
+				f.svc.Invalidate("")
+			})
+			r, e := f.svc.Lookup(context.Background(), f.user, mediaserver.ItemQuery{MediaType: "movie", TMDBID: 1}, false)
+			if e != nil || r.Movie || r.Known || len(r.Sources) != 0 {
+				t.Fatalf("lost access leaked: %+v %v", r, e)
+			}
+			if current, e := f.svc.ScopeRevision(f.user); e != nil || r.ScopeRevision != current {
+				t.Fatalf("revision=%q want %q (%v)", r.ScopeRevision, current, e)
+			}
+			if v, c := p.verifyCalls.Load(), p.catalogCalls.Load(); v != 1 || c != 0 {
+				t.Fatalf("former target asked again: verify=%d catalog=%d", v, c)
+			}
+		})
+	}
+}
+
+func TestLookupStaysUnknownWhileInventoryKeepsChanging(t *testing.T) {
+	f, p := scanFixture(t)
+	grantHousehold(t, f)
+	p.set([]mediaserver.InventoryItem{movieInventory("one", 1)}, nil, func() { f.svc.Invalidate("") })
+	r, e := f.svc.Lookup(context.Background(), f.user, mediaserver.ItemQuery{MediaType: "movie", TMDBID: 1}, false)
+	if e != nil || r.Known || r.Movie {
+		t.Fatalf("unsettled inventory reported as known: %+v %v", r, e)
+	}
+}
+
+// The app cancels its unfinished checks whenever it refreshes a page. The next
+// check, or another one already waiting, must not inherit that as unknown.
+func TestCancelledLookupLeavesNoUnknownBehind(t *testing.T) {
+	f, p := scanFixture(t)
+	grantHousehold(t, f)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p.set([]mediaserver.InventoryItem{movieInventory("one", 1)}, nil, func() { once.Do(func() { close(entered) }); <-release })
+	q := mediaserver.ItemQuery{MediaType: "movie", TMDBID: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	left := make(chan error, 1)
+	go func() {
+		_, e := f.svc.Lookup(ctx, f.user, q, false)
+		left <- e
+	}()
+	<-entered
+	cancel()
+	select {
+	case e := <-left:
+		if !errors.Is(e, context.Canceled) {
+			t.Errorf("cancelled lookup returned %v", e)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("cancelled lookup kept its caller waiting")
+	}
+	close(release)
+	r, e := f.svc.Lookup(context.Background(), f.user, q, false)
+	if e != nil || !r.Known || !r.Movie {
+		t.Fatalf("cancelled check answered the next one: %+v %v", r, e)
+	}
+	if p.catalogCalls.Load() != 1 {
+		t.Fatalf("catalog=%d", p.catalogCalls.Load())
+	}
+}
+
 func TestCompleteCatalogProvesAbsentWithoutPerTitleCatalogWalk(t *testing.T) {
 	f, p := scanFixture(t)
 	grantHousehold(t, f)
@@ -322,10 +458,53 @@ func TestFreshTVRefreshesAllCopiesAndRemovedMovieIsRequestable(t *testing.T) {
 		t.Fatalf("changed selection kept accepted scope revision: %+v %v", r, err)
 	}
 }
+
+// Clients check every title again when they hear about a change, so a scan that
+// only confirms the inventory has to stay quiet and keep finished answers.
+func TestScanReportsOnlyRealChanges(t *testing.T) {
+	f, p := scanFixture(t)
+	grantHousehold(t, f)
+	var reported []bool
+	f.svc.SetChangedObserver(func(changed bool) { reported = append(reported, changed) })
+	one, two := movieInventory("one", 1), movieInventory("two", 2)
+	better := two
+	better.Is4K = true
+	for _, step := range []struct {
+		name        string
+		items       []mediaserver.InventoryItem
+		err         error
+		incremental bool
+		changed     bool
+	}{
+		{"first scan", []mediaserver.InventoryItem{one}, nil, false, true},
+		{"nothing recent", nil, nil, true, false},
+		{"same title again", []mediaserver.InventoryItem{one}, nil, true, false},
+		{"same library", []mediaserver.InventoryItem{one}, nil, false, false},
+		{"added", []mediaserver.InventoryItem{two}, nil, true, true},
+		{"better copy", []mediaserver.InventoryItem{better}, nil, true, true},
+		{"failed", nil, errors.New("offline"), true, false},
+		{"replaced", []mediaserver.InventoryItem{one, movieInventory("three", 3)}, nil, false, true},
+		{"removed", []mediaserver.InventoryItem{one}, nil, false, true},
+	} {
+		reported = nil
+		f.svc.cache["finished"] = cachedResult{}
+		p.set(step.items, step.err, nil)
+		if e := f.svc.scan(context.Background(), f.inst.ID, step.incremental); (e != nil) != (step.err != nil) {
+			t.Fatalf("%s: %v", step.name, e)
+		}
+		if len(reported) != 1 || reported[0] != step.changed {
+			t.Errorf("%s: reported=%v want %t", step.name, reported, step.changed)
+		}
+		if _, kept := f.svc.cache["finished"]; kept == step.changed {
+			t.Errorf("%s: finished answers kept=%t", step.name, kept)
+		}
+	}
+}
+
 func TestScanObserverSeesFinalState(t *testing.T) {
 	f, p := scanFixture(t)
 	states := []string{}
-	f.svc.SetChangedObserver(func() {
+	f.svc.SetChangedObserver(func(bool) {
 		status, err := f.svc.Status(f.inst.ID)
 		if err != nil {
 			t.Error(err)

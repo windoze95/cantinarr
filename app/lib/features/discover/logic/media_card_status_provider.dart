@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/network/backend_client.dart';
@@ -11,18 +13,39 @@ import 'cover_4k_badges_provider.dart';
 import 'search_library_status.dart';
 import 'tv_card_status_provider.dart';
 
+/// Who is asking, and which libraries answer. Only a change here makes the last
+/// known badges somebody else's; tokens are deliberately left out.
+final _mediaCardScopeProvider =
+    Provider.family<({String? instanceId, String identity}), MediaType>(
+        (ref, type) => ref.watch(authProvider.select((value) {
+              final connection = value.valueOrNull?.connection;
+              final user = value.valueOrNull?.user;
+              final instanceId = type == MediaType.movie
+                  ? connection?.defaultRadarrInstance?.id
+                  : connection?.defaultSonarrInstance?.id;
+              return (
+                instanceId: instanceId,
+                identity: jsonEncode([
+                  connection?.serverUrl,
+                  user?.id,
+                  user?.role,
+                  user?.permissions,
+                  user?.child,
+                  user?.contentLimits?.toJson(),
+                  for (final instance in connection?.instances ?? [])
+                    [instance.id, instance.isDefault],
+                ]),
+              );
+            })));
+
 /// Both media types use the server projection on scan-capable servers.
 /// Reuses the bounded visible-card cache without copying its scheduling logic.
-final mediaCardStatusCacheProvider = ChangeNotifierProvider.autoDispose
-    .family<TVCardStatusCache, MediaType>((ref, type) {
-  final auth = ref.watch(authProvider);
-  final connection = auth.valueOrNull?.connection;
+/// It outlives its cards: opening a title covers every card, and going back
+/// must not read the whole page again.
+final mediaCardStatusCacheProvider =
+    ChangeNotifierProvider.family<TVCardStatusCache, MediaType>((ref, type) {
+  final id = ref.watch(_mediaCardScopeProvider(type)).instanceId;
   final show4K = ref.watch(cover4KBadgesProvider);
-  final id = type == MediaType.movie
-      ? connection?.defaultRadarrInstance?.id
-      : connection?.defaultSonarrInstance?.id;
-  // The provider watches auth so changes to remote links, household access,
-  // grants and account policy discard results and cancel unfinished reads.
   final service = RequestService(backendDio: ref.watch(backendClientProvider));
   final cache = TVCardStatusCache(
       now: ref.watch(tvCardStatusClockProvider),
@@ -33,10 +56,20 @@ final mediaCardStatusCacheProvider = ChangeNotifierProvider.autoDispose
           cancelToken: token));
   cache.foreground = WidgetsBinding.instance.lifecycleState == null ||
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  // Every return to the app refreshes the session. That alone is no reason to
+  // drop the badges; changed access arrives as media_availability_changed.
+  ref.listen(authProvider, (_, __) => cache.invalidate());
   ref.listen(libraryRefreshTickProvider, (_, __) => cache.invalidate());
   ref.listen(libraryChangedEventsProvider, (_, next) {
-    if (next.valueOrNull != null) cache.invalidate();
+    final event = next.valueOrNull;
+    if (event == null) return;
+    // It also follows a changed inventory and does not say which, so the badges
+    // go in both cases.
+    event.type == 'media_availability_changed'
+        ? cache.forget()
+        : cache.invalidate();
   });
+  followAccessEvents(ref, cache);
   WidgetsBinding.instance.addObserver(cache);
   ref.onDispose(() => WidgetsBinding.instance.removeObserver(cache));
   return cache;
@@ -55,7 +88,9 @@ final mediaCardStatusProvider = FutureProvider.autoDispose
   ref.onCancel(() => timer?.cancel());
   ref.onResume(() =>
       timer = Timer(cache.remainingFreshness(key.$2), ref.invalidateSelf));
-  final result = await cache.read(key.$2);
+  final read = cache.watch(key.$2);
+  ref.onDispose(read.release);
+  final result = await read.result;
   // Replacing the authorization scope cancels its pending cache reads. Their
   // completion is not a backend verdict for the replacement scope.
   if (disposed ||

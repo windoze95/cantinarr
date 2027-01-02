@@ -455,7 +455,7 @@ Status, create, and personal request responses add `availability` (status, certa
 
 TV missing-content requests save canonical episode scope and exclusions, then monitor/search exact current Sonarr episode IDs. Approval review shows the saved missing and initially satisfied scope. New series have automatic monitoring/search disabled. A durable five-minute follower considers newly aired episodes only in explicitly requested seasons, retaining the original approval and season quota. Separate monitoring/search stages preserve uncertain outcomes for reconciliation. Stopping follow-up does not delete files or alter shared Sonarr monitoring. Existing automation outside this request remains independent. Unknown episode identities or ordering cannot prove complete coverage; date-only air metadata becomes eligible after its UTC date ends.
 
-Inventory scans never create requests or followers. Daily complete generations reconcile deletions; five-minute incremental checks discover additions and changes. Failed scans preserve old inventory without presenting it as fresh evidence. Recipient or household verification uses current access and real files, with bounded display caching and fresh request checks. Content policy remains enforced at the existing request/title chokepoints. Seerr-compatible request history and arr-specific completion notifications retain their existing semantics.
+Inventory scans never create requests or followers. Daily complete generations reconcile deletions; five-minute incremental checks discover additions and changes. Failed scans preserve old inventory without presenting it as fresh evidence. Recipient or household verification uses current access and real files, with bounded display caching and fresh request checks. A check overtaken by a scan runs once more against the new inventory, but only for targets the user still has access to, and a client that disconnects does not end or cache the check for others. Content policy remains enforced at the existing request/title chokepoints. Seerr-compatible request history and arr-specific completion notifications retain their existing semantics.
 
 ### Requests
 ```
@@ -995,7 +995,7 @@ WS     /api/ws                  # WebSocket (JWT via subprotocol header)
 
 WebSocket events:
 
-- `media_availability_changed` -- payload-free inventory/access invalidation; clients refetch their own authorized availability.
+- `media_availability_changed` -- payload-free inventory/access invalidation, sent after a scan only when it found a different inventory; clients refetch their own authorized availability.
 
 - `config_changed` — payload-free invalidation after Discover visibility or instance/access changes; every session re-fetches `/api/config`.
 - `download_progress` -- admin only, `{ tmdb_id, media_type, progress, status, instance_id }`

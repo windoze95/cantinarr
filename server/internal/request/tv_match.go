@@ -52,6 +52,10 @@ type TVMatch struct {
 	State       string      `json:"state"`
 	Message     string      `json:"message,omitempty"`
 	SeriesID    int         `json:"series_id,omitempty"`
+
+	// source is the TMDB title this match was resolved from, kept so a status
+	// needs no second read of the same metadata. Never serialized.
+	source *tmdb.TVDetails
 }
 
 type tvMatchError struct{ code string }
@@ -194,7 +198,7 @@ func (s *Service) resolveTVMatch(client *sonarr.Client, tmdbID int) (*TVMatch, e
 		if e != nil {
 			return m, e
 		}
-		m.Title = d.Name
+		m.Title, m.source = d.Name, d
 		if client == nil {
 			return m, tvMatchFailure("tv_metadata_unavailable")
 		}
@@ -236,7 +240,7 @@ func (s *Service) resolveTVMatch(client *sonarr.Client, tmdbID int) (*TVMatch, e
 	if e != nil {
 		return m, e
 	}
-	m.Title = d.Name
+	m.Title, m.source = d.Name, d
 	for _, n := range sourceSeasonNumbers(d) {
 		m.SeasonMap[n] = n
 	}
