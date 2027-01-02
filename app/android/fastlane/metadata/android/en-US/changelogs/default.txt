@@ -1,1 +1,3 @@
 On larger tablets, tap the Cantinarr logo to collapse the sidebar to icons and make more room for browsing. Tap it again to bring back the labels. The app remembers your choice.
+
+Request the eBook and audiobook separately without waiting for the first request to refresh. Confirm a library choice only while that format remains eligible.
